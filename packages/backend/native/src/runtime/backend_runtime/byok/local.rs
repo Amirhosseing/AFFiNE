@@ -4,10 +4,10 @@ use sha2::Sha256;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use super::{RuntimeError, RuntimeResult, envelope_key, require_text, token_hash};
+use super::{RuntimeError, RuntimeResult, require_text, token_hash};
 use crate::llm::{
   ByokLocalLeaseOutput, ByokProfileDefinition, CreateByokLocalLeaseInput,
-  byok::{ByokPolicy, SensitiveCredential, local_aad},
+  byok::{ByokPolicy, CredentialEnvelopeKey, SensitiveCredential, local_aad},
   validate_definition,
 };
 
@@ -37,6 +37,7 @@ pub(crate) struct LocalLeaseProvider {
 pub(in super::super) async fn create(
   pool: &PgPool,
   root_secret: &[u8],
+  key: &CredentialEnvelopeKey,
   policy: &ByokPolicy,
   input: CreateByokLocalLeaseInput,
 ) -> RuntimeResult<ByokLocalLeaseOutput> {
@@ -46,7 +47,6 @@ pub(in super::super) async fn create(
     return Err(RuntimeError::invalid_input("providers is required"));
   }
   let lease_id = Uuid::new_v4().to_string();
-  let key = envelope_key(root_secret)?;
   let mut fingerprint =
     Hmac::<Sha256>::new_from_slice(root_secret).map_err(|_| RuntimeError::invalid_state("credential_unavailable"))?;
   fingerprint.update(input.workspace_id.as_bytes());
@@ -238,6 +238,7 @@ mod tests {
       .unwrap()
       .to_pkcs8_pem(Default::default())
       .unwrap();
+    let key = CredentialEnvelopeKey::derive(secret.as_bytes()).unwrap();
     let policy = ByokPolicy::from(Deployment::Cloud, &CopilotByokRuntimeConfig::default());
     let suffix = Uuid::new_v4().simple().to_string();
     let workspace_id = format!("local-byok-workspace-{suffix}");
@@ -246,6 +247,7 @@ mod tests {
     let missing = create(
       &pool,
       secret.as_bytes(),
+      &key,
       &policy,
       CreateByokLocalLeaseInput {
         workspace_id: workspace_id.clone(),
@@ -261,6 +263,7 @@ mod tests {
     let lease = create(
       &pool,
       secret.as_bytes(),
+      &key,
       &policy,
       CreateByokLocalLeaseInput {
         workspace_id,

@@ -485,7 +485,8 @@ impl QuotaGate for CommunityQuotaGate {
     if current_active_seats < 0 || adding_seats < 0 {
       return Err(DomainError::Validation("seat counts must be non-negative".into()));
     }
-    let grant = self.resolve_workspace_grant(tx, workspace_id, now).await?;
+    let grant =
+      server_types::license::clamp_selfhost_community_grant(self.resolve_workspace_grant(tx, workspace_id, now).await?);
     if grant.limits.seat_limit <= 0 {
       return Err(DomainError::QuotaExceeded {
         kind: "seat_limit",
@@ -631,7 +632,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn community_copilot_policy_checks_byok_and_readonly() {
+  async fn community_copilot_policy_checks_byok_readonly_and_non_commercial_server_copilot() {
     let policy = CommunityCopilotPolicySpi;
     let active_default = AccessGrant {
       tier: LicenseTier::SelfhostDefault,
@@ -653,7 +654,10 @@ mod tests {
       },
       diagnostics: Vec::new(),
     };
-    assert!(policy.check_copilot_allowed(&active_default, false).await.is_ok());
+    assert!(matches!(
+      policy.check_copilot_allowed(&active_default, false).await,
+      Err(DomainError::Forbidden(_))
+    ));
     assert!(policy.check_copilot_allowed(&active_default, true).await.is_ok());
 
     let no_byok = AccessGrant {
@@ -668,9 +672,37 @@ mod tests {
       Err(DomainError::Forbidden(_))
     ));
 
+    // A non-commercial grant that claims unlimited server copilot still gets BYOK only.
+    for tier in [
+      LicenseTier::SelfhostDefault,
+      LicenseTier::SelfhostTeam,
+      LicenseTier::SelfhostEnterprise,
+    ] {
+      let over_claimed = AccessGrant {
+        tier,
+        rights: Rights {
+          commercial: false,
+          copilot_byok: true,
+          unlimited_copilot: true,
+        },
+        ..active_default.clone()
+      };
+      assert!(
+        matches!(
+          policy.check_copilot_allowed(&over_claimed, false).await,
+          Err(DomainError::Forbidden(_))
+        ),
+        "{tier:?}"
+      );
+      assert!(
+        policy.check_copilot_allowed(&over_claimed, true).await.is_ok(),
+        "{tier:?}"
+      );
+    }
+
     let default_grant = server_types::license::default_selfhost_access_grant();
     assert_eq!(default_grant.tier, LicenseTier::SelfhostDefault);
-    if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+    if server_types::license::community_default_public_key().is_some() {
       assert_eq!(default_grant.limits.seat_limit, 10);
       assert_eq!(default_grant.limits.storage_quota_bytes, 107_374_182_400);
       assert!(policy.check_copilot_allowed(&default_grant, true).await.is_ok());

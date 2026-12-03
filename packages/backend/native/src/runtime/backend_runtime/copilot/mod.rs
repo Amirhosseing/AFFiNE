@@ -14,13 +14,15 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use zeroize::Zeroizing;
 
-use super::{BackendRuntime, RuntimeError, RuntimeResult, to_napi_error};
+use affine_core::access_control::ByokExecution;
+
+use super::{BackendRuntime, RuntimeError, RuntimeResult, entitlement::load_byok_grants, to_napi_error};
 use crate::{
   llm::{
-    CopilotExecuteInput, CopilotRouteCheckInput,
+    CopilotAccessProjection, CopilotExecuteInput, CopilotRouteCheckInput,
     route::{self, AuthorizedRouteTargets, ResolvedManagedTarget},
   },
-  runtime::BackendRuntimeConfig,
+  runtime::{BackendRuntimeConfig, Deployment},
 };
 
 pub(super) type ManagedTokenProviderCache = RwLock<HashMap<String, Arc<OnceCell<Arc<dyn TokenProvider>>>>>;
@@ -75,12 +77,19 @@ impl BackgroundEmbeddingProvider {
       return Err(RuntimeError::invalid_state("copilot_disabled"));
     }
     let slot = route::slot("index.embedding").expect("embedding route slot must exist");
-    let access = crate::llm::CopilotAccessProjection {
-      route_allowed: true,
-      managed_tier: route::CopilotManagedTier::Standard,
-      server_byok: true,
-      local_byok: false,
-    };
+    let access = verify_copilot_access_projection(
+      &self.pool,
+      config.deployment,
+      Some(workspace_id),
+      None,
+      CopilotAccessProjection {
+        route_allowed: true,
+        managed_tier: route::CopilotManagedTier::Standard,
+        server_byok: true,
+        local_byok: false,
+      },
+    )
+    .await?;
     let profiles = context::load_profiles(
       &self.pool,
       &config,
@@ -294,14 +303,23 @@ impl BackendRuntime {
     if !config.copilot.enabled {
       return Err(RuntimeError::invalid_state("copilot_disabled"));
     }
+    let pool = self.pool().await?;
+    let access = verify_copilot_access_projection(
+      &pool,
+      config.deployment,
+      input.workspace_id.as_deref(),
+      input.user_id.as_deref(),
+      input.access,
+    )
+    .await?;
     let profiles = context::load_profiles(
-      &self.pool().await?,
+      &pool,
       &config,
       context::ProfileLoadInput {
         workspace_id: input.workspace_id.as_deref(),
         user_id: input.user_id.as_deref(),
         local_lease_id: input.local_lease_id.as_deref(),
-        access: &input.access,
+        access: &access,
       },
     )
     .await?;
@@ -312,7 +330,7 @@ impl BackendRuntime {
       &config.copilot,
       &slot,
       input.built_in_route_id.as_deref(),
-      input.access.managed_tier,
+      access.managed_tier,
       input.managed_target_id.as_deref(),
     )?;
     let target_override = input.target_override.map(|target| route::TargetOverride {
@@ -323,7 +341,7 @@ impl BackendRuntime {
       slot: &slot,
       deployment: config.deployment,
       byok_enabled: config.copilot.byok.enabled,
-      access_available: input.access.route_allowed
+      access_available: access.route_allowed
         || route::quota_policy(&slot, input.built_in_route_id.as_deref()) != route::QuotaPolicy::Metered,
       profiles: &profiles,
       managed_target: managed_target.as_ref(),
@@ -398,4 +416,41 @@ fn reason_name(reason: route::RouteDecisionReason) -> &'static str {
     route::RouteDecisionReason::NoCompatibleTarget => "no_compatible_target",
     route::RouteDecisionReason::ManagedPresetUnavailable => "managed_preset_unavailable",
   }
+}
+
+/// Self-hosted callers cannot claim more than the workspace grant allows: only a commercial grant keeps the claimed
+/// managed route and tier, and BYOK execution needs the stored workspace, owner and actor rights.
+async fn verify_copilot_access_projection(
+  pool: &sqlx::PgPool,
+  deployment: Deployment,
+  workspace_id: Option<&str>,
+  user_id: Option<&str>,
+  claimed: CopilotAccessProjection,
+) -> RuntimeResult<CopilotAccessProjection> {
+  if deployment != Deployment::SelfHosted {
+    return Ok(claimed);
+  }
+  let denied = CopilotAccessProjection {
+    route_allowed: false,
+    managed_tier: route::CopilotManagedTier::Standard,
+    server_byok: false,
+    local_byok: false,
+  };
+  let Some(workspace_id) = workspace_id.map(str::trim).filter(|id| !id.is_empty()) else {
+    return Ok(denied);
+  };
+  let Some(grants) = load_byok_grants(pool, deployment, workspace_id, user_id).await? else {
+    return Ok(denied);
+  };
+  let commercial = grants.workspace.commercial;
+  Ok(CopilotAccessProjection {
+    route_allowed: claimed.route_allowed && commercial,
+    managed_tier: if commercial {
+      claimed.managed_tier
+    } else {
+      route::CopilotManagedTier::Standard
+    },
+    server_byok: claimed.server_byok && grants.allows(deployment, ByokExecution::Server),
+    local_byok: claimed.local_byok && grants.allows(deployment, ByokExecution::Local),
+  })
 }

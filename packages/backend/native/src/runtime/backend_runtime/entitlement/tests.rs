@@ -869,7 +869,7 @@ async fn authoritative_byok_and_mixed_owner_storage_use_current_facts() {
     redis: cloud_config.redis.clone(),
     payment: cloud_config.payment.clone(),
   });
-  let has_community_key = crate::license_v2::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty());
+  let has_community_key = crate::license_v2::community_default_public_key().is_some();
   let access = runtime.get_byok_entitlement_v1(workspace.clone(), None).await.unwrap();
   assert_eq!(access.server, has_community_key);
   assert_eq!(access.local, has_community_key);
@@ -925,13 +925,9 @@ async fn authoritative_byok_and_mixed_owner_storage_use_current_facts() {
   assert!(!selfhost_user_grant.rights.unlimited_copilot);
 
   let no_byok_payload = {
-    use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-    use p256::{
-      ecdsa::{Signature, SigningKey, signature::Signer},
-      pkcs8::DecodePrivateKey,
-    };
     let claims = crate::license_v2::LicenseClaimsV2 {
       format_version: 2,
+      alg: crate::license_v2::LICENSE_V2_ALG.into(),
       kid: "pro-v1".into(),
       license_id: format!("lic-no-byok:{workspace}"),
       audience: "affine-selfhost".into(),
@@ -958,13 +954,7 @@ async fn authoritative_byok_and_mixed_owner_storage_use_current_facts() {
       not_before: (selfhost_now - chrono::Duration::days(1)).to_rfc3339(),
       expires_at: Some((selfhost_now + chrono::Duration::days(30)).to_rfc3339()),
     };
-    let signing_key = SigningKey::from_pkcs8_pem(crate::entitlement::tests::TEST_PRIVATE_KEY).unwrap();
-    let sig: Signature = signing_key.sign(&serde_json::to_vec(&claims).unwrap());
-    serde_json::to_vec(&crate::license_v2::LicenseEnvelopeV2 {
-      claims,
-      signature: BASE64.encode(sig.to_der()),
-    })
-    .unwrap()
+    crate::license_v2::tests::sign_v2(claims)
   };
   sqlx::query(
     "INSERT INTO entitlements(id,target_type,target_id,source,subject_id,plan,status,quantity,signed_payload) \
@@ -978,10 +968,125 @@ async fn authoritative_byok_and_mixed_owner_storage_use_current_facts() {
   .await
   .unwrap();
   let denied = runtime
-    .get_byok_entitlement_v1(workspace.clone(), Some(owner))
+    .get_byok_entitlement_v1(workspace.clone(), Some(owner.clone()))
     .await
     .unwrap();
   assert!(!denied.server && !denied.local);
+
+  // Forged JS CopilotAccessProjection claiming
+  // route_allowed/server_byok/Premium must be intersected & denied in Rust
+  let mut managed_copilot = runtime.config().unwrap().copilot.clone();
+  managed_copilot.enabled = true;
+  let current_cfg = runtime.config().unwrap();
+  *runtime.config.write().unwrap() = std::sync::Arc::new(BackendRuntimeConfig {
+    database_url: current_cfg.database_url.clone(),
+    auth: current_cfg.auth.clone(),
+    invite_quota: current_cfg.invite_quota.clone(),
+    private_key: std::sync::Arc::clone(&current_cfg.private_key),
+    deployment: Deployment::SelfHosted,
+    copilot: managed_copilot,
+    search: current_cfg.search.clone(),
+    redis: current_cfg.redis.clone(),
+    payment: current_cfg.payment.clone(),
+  });
+  let forged_route = runtime
+    .assert_copilot_route(crate::llm::CopilotRouteCheckInput {
+      slot: "chat.default".into(),
+      built_in_route_id: Some("Chat With AFFiNE AI".into()),
+      workspace_id: Some(workspace.clone()),
+      user_id: Some(owner.clone()),
+      local_lease_id: None,
+      access: crate::llm::CopilotAccessProjection {
+        route_allowed: true,
+        managed_tier: crate::llm::route::CopilotManagedTier::Premium,
+        server_byok: true,
+        local_byok: true,
+      },
+      managed_target_id: Some("luna".into()),
+      target_override: None,
+    })
+    .await;
+  assert!(forged_route.is_err(), "forged JS managed route on selfhosted must fail");
+
+  // Unlicensed selfhosted workspace enforces 10-seat and 100 GiB hard clamps at
+  // consumer sites
+  let (free_owner, free_ws) = fixture(&runtime).await;
+  let forged_unlicensed_managed = runtime
+    .assert_copilot_route(crate::llm::CopilotRouteCheckInput {
+      slot: "chat.default".into(),
+      built_in_route_id: Some("Chat With AFFiNE AI".into()),
+      workspace_id: Some(free_ws.clone()),
+      user_id: Some(free_owner.clone()),
+      local_lease_id: None,
+      access: crate::llm::CopilotAccessProjection {
+        route_allowed: true,
+        managed_tier: crate::llm::route::CopilotManagedTier::Premium,
+        server_byok: true,
+        local_byok: true,
+      },
+      managed_target_id: None,
+      target_override: None,
+    })
+    .await;
+  assert!(
+    forged_unlicensed_managed.is_err(),
+    "unlicensed selfhosted must reject forged managed route"
+  );
+
+  let eleven_targets = (1..=10)
+    .map(|idx| crate::runtime::types::RuntimeSeatReservationTarget {
+      email: format!("seat-{idx}-{free_ws}@example.com"),
+    })
+    .collect::<Vec<_>>();
+  let eleventh_decision = runtime
+    .reserve_workspace_seats_v1(crate::runtime::types::RuntimeSeatReservationInput {
+      workspace_id: free_ws.clone(),
+      actor_user_id: free_owner.clone(),
+      targets: eleven_targets,
+    })
+    .await
+    .unwrap();
+  assert!(
+    !eleventh_decision.allowed,
+    "owner + 10 invites = 11 seats must be rejected"
+  );
+  assert_eq!(eleventh_decision.reason.as_deref(), Some("seat_limit"));
+  assert_eq!(eleventh_decision.limit, if has_community_key { 10 } else { 0 });
+
+  if has_community_key {
+    sqlx::query(
+      "INSERT INTO blobs (workspace_id,key,size,mime,status) SELECT $1, 'quota-test-' || n, 104857600, \
+       'application/octet-stream', 'completed' FROM generate_series(1, 1024) AS n",
+    )
+    .bind(&free_ws)
+    .execute(&pool)
+    .await
+    .unwrap();
+  }
+  let storage_denial = runtime
+    .reserve_storage_quota_v1(crate::runtime::types::RuntimeStorageReservationInput {
+      workspace_id: free_ws,
+      user_id: free_owner,
+      key: "over-storage-quota".into(),
+      size: 1,
+      mime: "application/octet-stream".into(),
+      kind: "blob".into(),
+      doc_id: None,
+      name: None,
+      upload_id: None,
+    })
+    .await
+    .unwrap();
+  assert!(!storage_denial.allowed);
+  if has_community_key {
+    assert_eq!(storage_denial.reason.as_deref(), Some("storage_limit"));
+    assert_eq!(storage_denial.limit, Some(107_374_182_400));
+    assert_eq!(storage_denial.current, Some(107_374_182_400));
+  } else {
+    assert_eq!(storage_denial.reason.as_deref(), Some("blob_limit"));
+    assert_eq!(storage_denial.limit, Some(0));
+  }
+
   sqlx::query("DELETE FROM workspace_members WHERE workspace_id=$1 AND role='owner'")
     .bind(&workspace)
     .execute(&pool)

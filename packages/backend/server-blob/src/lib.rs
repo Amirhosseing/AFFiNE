@@ -118,6 +118,15 @@ pub(crate) fn db_error(context: &'static str) -> impl FnOnce(sqlx::Error) -> Dom
   move |err| DomainError::Internal(format!("{context}: {err}"))
 }
 
+async fn lock_user(tx: &mut Transaction<'_, Postgres>, user_id: &str) -> Result<(), DomainError> {
+  sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error("lock quota owner"))?;
+  Ok(())
+}
+
 /// Backend failures are logged here and reach callers only as a fixed
 /// message: their text can name storage endpoints or carry provider responses.
 pub(crate) fn storage_error(err: StorageError) -> DomainError {
@@ -535,6 +544,14 @@ impl BlobService {
       Ok(None) => {
         self.abandon_reservation(workspace_id, key, &reservation_id).await;
         Err(DomainError::Conflict("storage reservation changed".into()))
+      }
+      Err(err @ DomainError::QuotaExceeded { .. }) => {
+        // The completion already released the pending row; the object is ours
+        // while this upload holds the storage lock.
+        if let Err(error) = self.storage.delete(object_key).await {
+          tracing::warn!(workspace_id, key, error = %error, "failed to delete over-quota blob object");
+        }
+        Err(err)
       }
       Err(err) => {
         self.abandon_reservation(workspace_id, key, &reservation_id).await;
@@ -1044,7 +1061,9 @@ impl BlobService {
       }
     }
 
-    let grant = self.quota.resolve_workspace_grant(tx, workspace_id, now).await?;
+    let grant = server_types::license::clamp_selfhost_community_grant(
+      self.quota.resolve_workspace_grant(tx, workspace_id, now).await?,
+    );
     let charged_seats: i64 = sqlx::query_scalar(
       r#"SELECT
         (SELECT count(*) FROM workspace_members WHERE workspace_id=$1 AND state='active')
@@ -1120,7 +1139,9 @@ impl BlobService {
             list.push(wid);
             continue;
           }
-          let other_grant = self.quota.resolve_workspace_grant(tx, &wid, now).await?;
+          let other_grant = server_types::license::clamp_selfhost_community_grant(
+            self.quota.resolve_workspace_grant(tx, &wid, now).await?,
+          );
           if other_grant.billing_subject == server_types::BillingSubject::Owner {
             list.push(wid);
           }
@@ -1181,23 +1202,153 @@ impl BlobService {
     Ok(Admission::Reserved(reservation_id))
   }
 
-  /// Turns this upload's own live reservation into a completed row; `None`
-  /// when the reservation expired or was replaced.
+  /// Turns this upload's own live reservation into a completed row and rotates
+  /// its `reservation_id`; `None` when the reservation expired or was
+  /// replaced. Locks the owner and then the workspace, re-checks the clamped
+  /// grant for the current owner, and on a quota failure deletes the pending row so
+  /// it stops counting against the quota.
   pub(crate) async fn complete_reservation(
     &self,
     workspace_id: &str,
     key: &str,
     reservation_id: &str,
   ) -> Result<Option<DateTime<Utc>>, DomainError> {
-    let mut tx = self.begin_write().await?;
-    let completed: Option<DateTime<Utc>> = sqlx::query_scalar(
-      "UPDATE blobs SET status='completed', reservation_expires_at=NULL WHERE workspace_id=$1 AND key=$2 AND \
-       status='pending' AND deleted_at IS NULL AND reservation_id=$3::uuid AND reservation_expires_at > \
-       clock_timestamp() RETURNING created_at",
+    const OWNER_QUERY: &str =
+      "SELECT user_id FROM workspace_members WHERE workspace_id=$1 AND role='owner' AND state='active' LIMIT 1";
+    // Lock order is `users` then `workspaces`. An owner change between the
+    // unlocked read and the workspace lock restarts the transaction so the new
+    // owner is locked first.
+    let mut locked_tx = None;
+    for _ in 0..3 {
+      let mut tx = self.begin_write().await?;
+      let owner_before_lock: Option<String> = sqlx::query_scalar(OWNER_QUERY)
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx.tx_mut())
+        .await
+        .map_err(db_error("load completion quota owner"))?;
+      if let Some(owner_id) = &owner_before_lock {
+        lock_user(tx.tx_mut(), owner_id).await?;
+      }
+      let locked: Option<String> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx.tx_mut())
+        .await
+        .map_err(db_error("lock completion workspace"))?;
+      if locked.is_none() {
+        let _ = tx.rollback().await;
+        return Ok(None);
+      }
+      let owner_id: Option<String> = sqlx::query_scalar(OWNER_QUERY)
+        .bind(workspace_id)
+        .fetch_optional(&mut **tx.tx_mut())
+        .await
+        .map_err(db_error("reload completion quota owner"))?;
+      if owner_id == owner_before_lock {
+        locked_tx = Some(tx);
+        break;
+      }
+      let _ = tx.rollback().await;
+    }
+    let Some(mut tx) = locked_tx else {
+      return Err(DomainError::Conflict("storage_quota_subject_changed".into()));
+    };
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+      .fetch_one(&mut **tx.tx_mut())
+      .await
+      .map_err(db_error("load completion db clock"))?;
+    let size: Option<i64> = sqlx::query_scalar(
+      "SELECT size::bigint FROM blobs WHERE workspace_id=$1 AND key=$2 AND status='pending' AND deleted_at IS NULL \
+       AND reservation_id=$3::uuid AND reservation_expires_at > $4",
     )
     .bind(workspace_id)
     .bind(key)
     .bind(reservation_id)
+    .bind(now)
+    .fetch_optional(&mut **tx.tx_mut())
+    .await
+    .map_err(db_error("load completion reservation"))?;
+    let Some(size) = size else {
+      let _ = tx.rollback().await;
+      return Ok(None);
+    };
+
+    let grant = server_types::license::clamp_selfhost_community_grant(
+      self
+        .quota
+        .resolve_workspace_grant(tx.tx_mut(), workspace_id, now)
+        .await?,
+    );
+    let charged_seats: i64 = sqlx::query_scalar(
+      r#"SELECT
+        (SELECT count(*) FROM workspace_members WHERE workspace_id=$1 AND state='active')
+        + (SELECT count(*) FROM workspace_invitations WHERE workspace_id=$1
+          AND status::text = ANY($2))"#,
+    )
+    .bind(workspace_id)
+    .bind(server_domain::workspaces::CHARGEABLE_INVITATION_STATUSES.as_slice())
+    .fetch_one(&mut **tx.tx_mut())
+    .await
+    .map_err(db_error("load completion seat usage"))?;
+    let used = server_domain::workspaces::load_effective_storage_usage_in_tx(
+      tx.tx_mut(),
+      self.quota.as_ref(),
+      workspace_id,
+      &grant,
+      now,
+    )
+    .await?;
+    let exceeded = if grant.limits.seat_limit <= 0
+      || charged_seats > i64::from(grant.limits.seat_limit)
+      || grant.expires_at.is_some_and(|expires_at| now >= expires_at)
+    {
+      Some(DomainError::QuotaExceeded {
+        kind: "storage_quota",
+        message: "workspace is in fail-closed readonly state".into(),
+      })
+    } else if size > grant.limits.blob_limit_bytes {
+      Some(DomainError::QuotaExceeded {
+        kind: "blob_limit",
+        message: format!(
+          "blob of {size} bytes exceeds the {} byte limit",
+          grant.limits.blob_limit_bytes
+        ),
+      })
+    } else if used > grant.limits.storage_quota_bytes {
+      Some(DomainError::QuotaExceeded {
+        kind: "storage_quota",
+        message: format!(
+          "workspace storage quota exceeded: {used} > {}",
+          grant.limits.storage_quota_bytes
+        ),
+      })
+    } else {
+      None
+    };
+    if let Some(error) = exceeded {
+      sqlx::query(
+        "DELETE FROM blobs WHERE workspace_id=$1 AND key=$2 AND status='pending' AND reservation_id=$3::uuid",
+      )
+      .bind(workspace_id)
+      .bind(key)
+      .bind(reservation_id)
+      .execute(&mut **tx.tx_mut())
+      .await
+      .map_err(db_error("release over-quota blob reservation"))?;
+      tx.commit()
+        .await
+        .map_err(|err| DomainError::Internal(err.to_string()))?;
+      return Err(error);
+    }
+
+    let completed: Option<DateTime<Utc>> = sqlx::query_scalar(
+      "UPDATE blobs SET status='completed', reservation_id=gen_random_uuid(), reservation_expires_at=NULL WHERE \
+       workspace_id=$1 AND key=$2 AND status='pending' AND deleted_at IS NULL AND reservation_id=$3::uuid AND \
+       reservation_expires_at > $4 RETURNING created_at",
+    )
+    .bind(workspace_id)
+    .bind(key)
+    .bind(reservation_id)
+    .bind(now)
     .fetch_optional(&mut **tx.tx_mut())
     .await
     .map_err(db_error("complete blob reservation"))?;

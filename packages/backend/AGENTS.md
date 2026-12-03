@@ -33,7 +33,7 @@ It excludes `native/` and `server/` and does not join the root `Cargo.toml` work
   - `run.json`: `affine-test-env run-json` writes `{ run_id, sha, lane, selected_targets, skipped_targets_with_reason, timings_ms, status }`.
 
 - `server-types` (library `server_types`): canonical domain types (`DeploymentMode`, `ServerRole`, `LicenseTier`, `BillingSubject`, `Limits`, `Rights`, `AccessGrant`, `DomainError`).
-  It also holds `license` (`LicenseEnvelopeV2` P-256 verification, `Keyring`, bundled `default-selfhost-10s-100g.license.json`, and `default_selfhost_access_grant()`).
+  It also holds `license` (`LicenseEnvelopeV2` hybrid `es256+mldsa87` verification, purpose-separated `Keyring`, the bundled `default-selfhost-10s-100g.license.json` that `build.rs` verifies and masks at compile time, `affine_pro_public_key()` (the `AFFINE_PRO_PUBLIC_KEY` P-256 PEM or `pro-v1` hybrid key that `build.rs` validates and masks), `default_selfhost_access_grant()`, and `clamp_selfhost_community_grant()`, which bounds every non-commercial self-hosted grant to 10 seats, 100 GiB storage, and 100 MiB blobs).
 
 - `server-db` (library `server_db`): single `PgPool` with `min_connections = 0`, `statement_timeout`, `idle_in_transaction_session_timeout = '10s'`, and `application_name = "affine:<channel>:<role>:v2"`.
   It exports `WorkloadTier` admission, `with_long_query_timeout`, `dedicated_session_conn`, `with_query_scope`, `ensure_schema_ready`, `SessionRepository`, and `phase_a_compat::sessions::PhaseASessionRepository`.

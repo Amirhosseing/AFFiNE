@@ -1369,7 +1369,7 @@ mod tests {
           self.0.edition_name()
         }
         fn quota_gate(&self) -> Arc<dyn server_spi::QuotaGate> {
-          if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+          if server_types::license::community_default_public_key().is_some() {
             self.0.quota_gate()
           } else {
             Arc::new(CleanupTestQuotaGate)

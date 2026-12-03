@@ -10,6 +10,7 @@ use affine_core::access_control::{
   AccessContext, AccessGrant, Deployment as CoreDeployment, EntitlementFact, QuotaSubject, TargetType,
   resolve_quota_subject,
 };
+pub(super) use byok::load_byok_grants;
 use chrono::{DateTime, Utc};
 use license::{
   RuntimeInstalledLicense, RuntimeLicenseInstallInput, RuntimeLicenseRefreshInput, installed, lock_license, verify,
@@ -26,7 +27,7 @@ use super::{
   BackendRuntime, InvalidationHintV1, RuntimeError, RuntimeResult, entitlement_input_error, parse_quantity,
   parse_target_type, payment::has_paid_ai_subscription,
 };
-use crate::{AFFINE_PRO_PUBLIC_KEY, license_import::normalize_license, runtime::Deployment};
+use crate::{affine_pro_public_key, license_import::normalize_license, runtime::Deployment};
 
 pub(super) async fn load_decision_time(
   tx: &mut Transaction<'_, Postgres>,
@@ -116,7 +117,7 @@ fn resolve_grant(
       target_type,
       workspace_id: Some(workspace_id),
       now,
-      license_public_key: AFFINE_PRO_PUBLIC_KEY,
+      license_public_key: affine_pro_public_key(),
     },
     &facts,
   )

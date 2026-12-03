@@ -6,8 +6,7 @@ use aes_gcm::{
   aes::Aes256,
 };
 use chrono::{DateTime, Duration, Utc};
-use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey, signature::Signer as _};
-use p256::pkcs8::{EncodePublicKey as _, LineEnding};
+use p256::ecdsa::{DerSignature, Signature, signature::Signer as _};
 use serde_json::json;
 use server_db::{DbConfig, ServerDb, WorkloadTier};
 use server_domain::events::NoopEventPublisher;
@@ -15,12 +14,13 @@ use server_domain::selfhost_license::{
   RemoteHealthOutcome, RemoteLicensePayload, ReqwestSelfhostLicenseClient, SelfhostLicenseClient,
   SelfhostLicenseService,
 };
+use server_domain::workspaces::{WorkspaceRole, WorkspaceService};
 use server_spi::{CommunityQuotaGate, QuotaGate};
-use server_types::DomainError;
 use server_types::license::{
-  DEFAULT_SELFHOST_LICENSE_BYTES, Keyring, LICENSE_AUDIENCE_SELFHOST, LicenseClaimsV1, LicenseClaimsV2,
-  LicenseEnvelopeV1, LicenseEnvelopeV2, LicenseLimitsV2, LicenseRightsV2, LicenseScopeV2, PRO_KID,
+  HybridSigningKey, Keyring, LICENSE_AUDIENCE_SELFHOST, LICENSE_V2_ALG, LicenseClaimsV1, LicenseClaimsV2,
+  LicenseEnvelopeV1, LicenseLimitsV2, LicenseRightsV2, LicenseScopeV2, PRO_KID, default_selfhost_license_bytes,
 };
+use server_types::{AccessGrant, BillingSubject, DomainError, LicenseTier, Limits, Rights};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Postgres, Transaction};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -48,17 +48,21 @@ async fn lock_workspace_license_in_tx(
   Ok(())
 }
 
-fn test_keypair(seed: u8) -> (SigningKey, String) {
-  let signing_key = SigningKey::from_slice(&[seed; 32]).unwrap();
-  let pem = VerifyingKey::from(&signing_key)
-    .to_public_key_pem(LineEnding::LF)
-    .unwrap();
-  (signing_key, pem)
+/// Seat limit of the bundled default grant: 10 with the community key, 0 (fail closed) without it.
+fn default_seat_limit() -> i32 {
+  server_types::license::default_selfhost_access_grant().limits.seat_limit
 }
 
-fn sign_v2_license(signing_key: &SigningKey, license_id: &str, ws_id: &str, tier: &str, seats: i32) -> Vec<u8> {
+fn test_keypair(seed: u8) -> (HybridSigningKey, String) {
+  let signing_key = HybridSigningKey::from_seed(PRO_KID, seed);
+  let public_key = signing_key.public_key_string();
+  (signing_key, public_key)
+}
+
+fn sign_v2_license(signing_key: &HybridSigningKey, license_id: &str, ws_id: &str, tier: &str, seats: i32) -> Vec<u8> {
   let claims = LicenseClaimsV2 {
     format_version: 2,
+    alg: LICENSE_V2_ALG.to_owned(),
     kid: PRO_KID.to_owned(),
     license_id: license_id.to_owned(),
     audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -85,16 +89,10 @@ fn sign_v2_license(signing_key: &SigningKey, license_id: &str, ws_id: &str, tier
     not_before: (Utc::now() - Duration::days(2)).to_rfc3339(),
     expires_at: Some((Utc::now() + Duration::days(365)).to_rfc3339()),
   };
-  let canonical = serde_json::to_vec(&claims).unwrap();
-  let sig: DerSignature = signing_key.sign(&canonical);
-  serde_json::to_vec(&LicenseEnvelopeV2 {
-    claims,
-    signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.as_bytes()),
-  })
-  .unwrap()
+  signing_key.sign_claims_v2(&claims).unwrap()
 }
 
-fn sign_v1_license(signing_key: &SigningKey, license_id: &str, ws_id: &str, seats: i32) -> Vec<u8> {
+fn sign_v1_license(signing_key: &HybridSigningKey, license_id: &str, ws_id: &str, seats: i32) -> Vec<u8> {
   let claims = LicenseClaimsV1 {
     format_version: 1,
     license_id: license_id.to_owned(),
@@ -110,7 +108,7 @@ fn sign_v1_license(signing_key: &SigningKey, license_id: &str, ws_id: &str, seat
   let canonical_str = std::str::from_utf8(&canonical).unwrap();
   assert!(!canonical_str.contains("\"recurring\""));
   assert!(canonical_str.find("\"workspaceId\"") < canonical_str.find("\"audience\""));
-  let sig: DerSignature = signing_key.sign(&canonical);
+  let sig: DerSignature = signing_key.es256_signing_key().sign(&canonical);
   serde_json::to_vec(&LicenseEnvelopeV1 {
     claims,
     signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.as_bytes()),
@@ -118,7 +116,7 @@ fn sign_v1_license(signing_key: &SigningKey, license_id: &str, ws_id: &str, seat
   .unwrap()
 }
 
-fn sign_legacy_aes_license(signing_key: &SigningKey, license_id: &str, ws_id: &str, seats: i32) -> Vec<u8> {
+fn sign_legacy_aes_license(signing_key: &HybridSigningKey, license_id: &str, ws_id: &str, seats: i32) -> Vec<u8> {
   let expires_at = Utc::now() + Duration::days(180);
   let payload = serde_json::to_string_pretty(&json!({
     "entity": "acme",
@@ -139,7 +137,7 @@ fn sign_legacy_aes_license(signing_key: &SigningKey, license_id: &str, ws_id: &s
   let iv = [9u8; 12];
   let mut message = iv.to_vec();
   message.extend_from_slice(payload.as_bytes());
-  let sig: Signature = signing_key.sign(&message);
+  let sig: Signature = signing_key.es256_signing_key().sign(&message);
   let plaintext = serde_json::to_vec(&json!({
     "payload": payload,
     "signature": hex::encode(sig.to_der()),
@@ -238,8 +236,8 @@ fn license_install_legacy_v1_v2_and_deactivate_dual_write_entitlements() {
     .await
     .unwrap();
 
-    let (signing_key, pro_pem) = test_keypair(0x5A);
-    let keyring = Keyring::with_pro_public_key(pro_pem);
+    let (signing_key, pro_public_key) = test_keypair(0x5A);
+    let keyring = Keyring::with_pro_public_key(pro_public_key);
     let gate = CommunityQuotaGate::with_keyring(keyring.clone());
     let svc = SelfhostLicenseService::new(
       db.clone(),
@@ -250,10 +248,11 @@ fn license_install_legacy_v1_v2_and_deactivate_dual_write_entitlements() {
 
     // 1. Default bundled non-commercial license and commercial instance_default license
     //    must both be rejected on preview and install BEFORE any DB write.
-    assert!(svc.preview_license(DEFAULT_SELFHOST_LICENSE_BYTES).is_err());
-    assert!(svc.install_license(&owner_id, &ws_id, DEFAULT_SELFHOST_LICENSE_BYTES).await.is_err());
+    assert!(svc.preview_license(default_selfhost_license_bytes()).is_err());
+    assert!(svc.install_license(&owner_id, &ws_id, default_selfhost_license_bytes()).await.is_err());
     let inst_default_claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: "inst-default-commercial".to_owned(),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -280,12 +279,7 @@ fn license_install_legacy_v1_v2_and_deactivate_dual_write_entitlements() {
       not_before: (Utc::now() - Duration::days(2)).to_rfc3339(),
       expires_at: Some((Utc::now() + Duration::days(365)).to_rfc3339()),
     };
-    let inst_sig: DerSignature = signing_key.sign(&serde_json::to_vec(&inst_default_claims).unwrap());
-    let inst_default_bytes = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims: inst_default_claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, inst_sig.as_bytes()),
-    })
-    .unwrap();
+    let inst_default_bytes = signing_key.sign_claims_v2(&inst_default_claims).unwrap();
     assert!(svc.preview_license(&inst_default_bytes).is_err());
     assert!(svc.install_license(&owner_id, &ws_id, &inst_default_bytes).await.is_err());
 
@@ -378,6 +372,7 @@ fn license_install_legacy_v1_v2_and_deactivate_dual_write_entitlements() {
     let other_ws_lic = sign_v2_license(&signing_key, "v2-other-ws", "other-ws", "selfhost_team", 30);
     let expired_claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: format!("v2-expired-{ws_id}"),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -404,12 +399,7 @@ fn license_install_legacy_v1_v2_and_deactivate_dual_write_entitlements() {
       not_before: (Utc::now() - Duration::days(31)).to_rfc3339(),
       expires_at: Some((Utc::now() - Duration::days(1)).to_rfc3339()),
     };
-    let expired_sig: DerSignature = signing_key.sign(&serde_json::to_vec(&expired_claims).unwrap());
-    let expired_lic = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims: expired_claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, expired_sig.as_bytes()),
-    })
-    .unwrap();
+    let expired_lic = signing_key.sign_claims_v2(&expired_claims).unwrap();
 
     let bad_attempts: [(&str, Vec<u8>, Option<&str>); 3] = [
       ("tampered", tampered.into_bytes(), None),
@@ -456,7 +446,7 @@ fn license_install_legacy_v1_v2_and_deactivate_dual_write_entitlements() {
     {
       let mut tx = db.pool().begin().await.unwrap();
       let grant = gate.resolve_workspace_grant(&mut tx, &ws_id, Utc::now()).await.unwrap();
-      assert_eq!(grant.limits.seat_limit, 10);
+      assert_eq!(grant.limits.seat_limit, default_seat_limit());
       tx.rollback().await.unwrap();
     }
   });
@@ -520,7 +510,7 @@ fn check_licenses_holds_zero_pool_connections_during_http_and_cas_prevents_resur
     .await
     .unwrap();
 
-    let (signing_key, pro_pem) = test_keypair(0x6B);
+    let (signing_key, pro_public_key) = test_keypair(0x6B);
     let key_a = "KEY-A-10";
     let vk_a = Uuid::new_v4().to_string();
     let env_a = sign_v2_license(&signing_key, key_a, &ws_id, "selfhost_team", 10);
@@ -579,7 +569,7 @@ fn check_licenses_holds_zero_pool_connections_during_http_and_cas_prevents_resur
       Arc::new(CommunityQuotaGate::new()),
       Arc::new(NoopEventPublisher::default()),
     )
-    .with_keyring(Keyring::with_pro_public_key(pro_pem.clone()))
+    .with_keyring(Keyring::with_pro_public_key(pro_public_key.clone()))
     .with_client(mismatch_client);
     let err = svc_mismatch.activate_license(&owner_id, &ws_id, key_a).await.unwrap_err();
     assert!(err.to_string().contains("license_identity_changed"), "got {err}");
@@ -600,7 +590,7 @@ fn check_licenses_holds_zero_pool_connections_during_http_and_cas_prevents_resur
       Arc::new(CommunityQuotaGate::new()),
       Arc::new(NoopEventPublisher::default()),
     )
-    .with_keyring(Keyring::with_pro_public_key(pro_pem.clone()))
+    .with_keyring(Keyring::with_pro_public_key(pro_public_key.clone()))
     .with_client(client);
     svc.activate_license(&owner_id, &ws_id, key_a).await.unwrap();
     sqlx::query("UPDATE installed_licenses SET validated_at = clock_timestamp() - interval '2 hours' WHERE workspace_id = $1")
@@ -717,8 +707,8 @@ fn quota_gate_enforces_entitlement_time_windows_and_multi_candidate_arbitration(
       .await
       .unwrap();
 
-    let (signing_key, pro_pem) = test_keypair(0x7C);
-    let gate = CommunityQuotaGate::with_keyring(Keyring::with_pro_public_key(pro_pem));
+    let (signing_key, pro_public_key) = test_keypair(0x7C);
+    let gate = CommunityQuotaGate::with_keyring(Keyring::with_pro_public_key(pro_public_key));
     // Align to millisecond precision matching PG `timestamptz(3)` so exact boundary equality is deterministic.
     let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
     let payload_30 = sign_v2_license(&signing_key, "lic-30", &ws_id, "selfhost_team", 30);
@@ -742,7 +732,7 @@ fn quota_gate_enforces_entitlement_time_windows_and_multi_candidate_arbitration(
     .unwrap();
 
     let mut tx = db.pool().begin().await.unwrap();
-    assert_eq!(gate.resolve_workspace_grant(&mut tx, &ws_id, now).await.unwrap().limits.seat_limit, 10);
+    assert_eq!(gate.resolve_workspace_grant(&mut tx, &ws_id, now).await.unwrap().limits.seat_limit, default_seat_limit());
     assert_eq!(
       gate.resolve_workspace_grant(&mut tx, &ws_id, starts_future).await.unwrap().limits.seat_limit,
       30
@@ -761,7 +751,7 @@ fn quota_gate_enforces_entitlement_time_windows_and_multi_candidate_arbitration(
     assert_eq!(gate.resolve_workspace_grant(&mut tx, &ws_id, now).await.unwrap().limits.seat_limit, 30);
     assert_eq!(
       gate.resolve_workspace_grant(&mut tx, &ws_id, grace_until).await.unwrap().limits.seat_limit,
-      10
+      default_seat_limit()
     );
     tx.rollback().await.unwrap();
 
@@ -776,7 +766,7 @@ fn quota_gate_enforces_entitlement_time_windows_and_multi_candidate_arbitration(
     let mut tx = db.pool().begin().await.unwrap();
     assert_eq!(
       gate.resolve_workspace_grant(&mut tx, &ws_id, row_exp).await.unwrap().limits.seat_limit,
-      10
+      default_seat_limit()
     );
     tx.rollback().await.unwrap();
 
@@ -858,8 +848,8 @@ fn write_transactions_recheck_permission_and_expiry_after_acquiring_lock() {
     .await
     .unwrap();
 
-    let (signing_key, pro_pem) = test_keypair(0x8D);
-    let keyring = Keyring::with_pro_public_key(pro_pem);
+    let (signing_key, pro_public_key) = test_keypair(0x8D);
+    let keyring = Keyring::with_pro_public_key(pro_public_key);
     let svc = SelfhostLicenseService::new(
       db.clone(),
       Arc::new(CommunityQuotaGate::with_keyring(keyring.clone())),
@@ -978,6 +968,7 @@ fn write_transactions_recheck_permission_and_expiry_after_acquiring_lock() {
     let exp_soon = db_now + Duration::milliseconds(150);
     let short_claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: "lic-expiring-mid-lock".to_owned(),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -1004,12 +995,7 @@ fn write_transactions_recheck_permission_and_expiry_after_acquiring_lock() {
       not_before: (db_now - Duration::minutes(2)).to_rfc3339(),
       expires_at: Some(exp_soon.to_rfc3339()),
     };
-    let short_sig: DerSignature = signing_key.sign(&serde_json::to_vec(&short_claims).unwrap());
-    let short_lic = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims: short_claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, short_sig.as_bytes()),
-    })
-    .unwrap();
+    let short_lic = signing_key.sign_claims_v2(&short_claims).unwrap();
 
     let mut lock_tx3 = db.begin_tiered(WorkloadTier::InteractiveWrite).await.unwrap();
     let holder_pid_3: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -1080,8 +1066,8 @@ fn check_licenses_rotates_cursor_past_100_failures_expires_onetime_and_syncs_cha
       .unwrap();
     db.ensure_schema_ready().await.unwrap();
 
-    let (signing_key, pro_pem) = test_keypair(0x9E);
-    let keyring = Keyring::with_pro_public_key(pro_pem);
+    let (signing_key, pro_public_key) = test_keypair(0x9E);
+    let keyring = Keyring::with_pro_public_key(pro_public_key);
     let gate = CommunityQuotaGate::with_keyring(keyring.clone());
 
     let stale_at = Utc::now() - Duration::hours(2);
@@ -1115,6 +1101,7 @@ fn check_licenses_rotates_cursor_past_100_failures_expires_onetime_and_syncs_cha
         let key = "key-onetime-expired";
         let exp_claims = LicenseClaimsV2 {
           format_version: 2,
+          alg: LICENSE_V2_ALG.to_owned(),
           kid: PRO_KID.to_owned(),
           license_id: key.to_owned(),
           audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -1141,12 +1128,7 @@ fn check_licenses_rotates_cursor_past_100_failures_expires_onetime_and_syncs_cha
           not_before: (Utc::now() - Duration::days(61)).to_rfc3339(),
           expires_at: Some((Utc::now() - Duration::hours(1)).to_rfc3339()),
         };
-        let sig: DerSignature = signing_key.sign(&serde_json::to_vec(&exp_claims).unwrap());
-        let exp_bytes = serde_json::to_vec(&LicenseEnvelopeV2 {
-          claims: exp_claims,
-          signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.as_bytes()),
-        })
-        .unwrap();
+        let exp_bytes = signing_key.sign_claims_v2(&exp_claims).unwrap();
         sqlx::query(
           "INSERT INTO installed_licenses (key, workspace_id, quantity, recurring, variant, installed_at, validate_key, validated_at, expired_at, license)
            VALUES ($1, $2, 25, 'lifetime', 'onetime', $3, $4, $3, $5, $6)",
@@ -1178,7 +1160,7 @@ fn check_licenses_rotates_cursor_past_100_failures_expires_onetime_and_syncs_cha
 
     let synced_seats = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
     struct CursorClient {
-      signing_key: SigningKey,
+      signing_key: HybridSigningKey,
       synced_seats: Arc<std::sync::Mutex<Vec<u32>>>,
     }
     #[async_trait::async_trait]
@@ -1247,7 +1229,7 @@ fn check_licenses_rotates_cursor_past_100_failures_expires_onetime_and_syncs_cha
     {
       let mut tx = db.pool().begin().await.unwrap();
       let grant = gate.resolve_workspace_grant(&mut tx, "ws-101", Utc::now()).await.unwrap();
-      assert_eq!(grant.limits.seat_limit, 10);
+      assert_eq!(grant.limits.seat_limit, default_seat_limit());
       tx.rollback().await.unwrap();
     }
 
@@ -1328,8 +1310,8 @@ fn offline_repair_conflict_skip_and_strict_remote_denial_whitelist() {
       .unwrap();
     db.ensure_schema_ready().await.unwrap();
 
-    let (signing_key, pro_pem) = test_keypair(0xAF);
-    let keyring = Keyring::with_pro_public_key(pro_pem);
+    let (signing_key, pro_public_key) = test_keypair(0xAF);
+    let keyring = Keyring::with_pro_public_key(pro_public_key);
     let gate = CommunityQuotaGate::with_keyring(keyring.clone());
     let stale_at = Utc::now() - Duration::hours(2);
 
@@ -1574,6 +1556,7 @@ fn offline_repair_conflict_skip_and_strict_remote_denial_whitelist() {
     .unwrap();
     let no_exp_claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: "lic-no-sig-exp".to_owned(),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -1600,12 +1583,7 @@ fn offline_repair_conflict_skip_and_strict_remote_denial_whitelist() {
       not_before: (Utc::now() - Duration::days(2)).to_rfc3339(),
       expires_at: None,
     };
-    let no_exp_sig: DerSignature = signing_key.sign(&serde_json::to_vec(&no_exp_claims).unwrap());
-    let no_exp_bytes = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims: no_exp_claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, no_exp_sig.as_bytes()),
-    })
-    .unwrap();
+    let no_exp_bytes = signing_key.sign_claims_v2(&no_exp_claims).unwrap();
     sqlx::query(
       "INSERT INTO installed_licenses (key, workspace_id, quantity, recurring, variant, installed_at, validate_key, validated_at, expired_at, license)
        VALUES ('lic-no-sig-exp', $1, 30, 'lifetime', 'onetime', $2, $3, $2, $4, $5)",
@@ -1654,7 +1632,7 @@ fn offline_repair_conflict_skip_and_strict_remote_denial_whitelist() {
           .unwrap()
           .limits
           .seat_limit,
-        10
+        default_seat_limit()
       );
       tx.rollback().await.unwrap();
     }
@@ -1691,8 +1669,8 @@ fn repeated_expired_license_denial_does_not_wipe_new_pending_invites_or_admins()
     })
     .await
     .unwrap();
-    let (signing_key, pro_pem) = test_keypair(77);
-    let keyring = Keyring::with_pro_public_key(pro_pem);
+    let (signing_key, pro_public_key) = test_keypair(77);
+    let keyring = Keyring::with_pro_public_key(pro_public_key);
     let gate = Arc::new(CommunityQuotaGate::with_keyring(keyring.clone()));
     let inv = Arc::new(NoopEventPublisher::default());
 
@@ -1736,6 +1714,7 @@ fn repeated_expired_license_denial_does_not_wipe_new_pending_invites_or_admins()
     let stale_at = Utc::now() - Duration::hours(2);
     let claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: "lic-exp-repeat".to_owned(),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -1762,12 +1741,7 @@ fn repeated_expired_license_denial_does_not_wipe_new_pending_invites_or_admins()
       not_before: (Utc::now() - Duration::days(30)).to_rfc3339(),
       expires_at: Some((Utc::now() + Duration::days(10)).to_rfc3339()),
     };
-    let sig: DerSignature = signing_key.sign(&serde_json::to_vec(&claims).unwrap());
-    let env_bytes = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.as_bytes()),
-    })
-    .unwrap();
+    let env_bytes = signing_key.sign_claims_v2(&claims).unwrap();
     sqlx::query(
       "INSERT INTO installed_licenses (key, workspace_id, quantity, recurring, variant, installed_at, validate_key, validated_at, expired_at, license)
        VALUES ('lic-exp-repeat', $1, 30, 'monthly', 'recurring', $2, $3, $2, $4, $5)",
@@ -1883,4 +1857,131 @@ fn repeated_expired_license_denial_does_not_wipe_new_pending_invites_or_admins()
     );
   });
   drop(lease);
+}
+
+/// A quota gate that grants a non-commercial self-hosted tier more seats and
+/// storage than the community bounds allow.
+struct OverClaimedCommunityQuotaGate;
+
+#[async_trait::async_trait]
+impl QuotaGate for OverClaimedCommunityQuotaGate {
+  async fn resolve_workspace_grant(
+    &self,
+    _tx: &mut Transaction<'_, Postgres>,
+    _workspace_id: &str,
+    _now: DateTime<Utc>,
+  ) -> Result<AccessGrant, DomainError> {
+    Ok(AccessGrant {
+      tier: LicenseTier::SelfhostDefault,
+      billing_subject: BillingSubject::Owner,
+      seat_quantity: Some(50),
+      expires_at: None,
+      limits: Limits {
+        blob_limit_bytes: 1 << 30,
+        storage_quota_bytes: 1 << 50,
+        seat_limit: 50,
+        seat_quota_bytes: None,
+        history_period_seconds: 2_592_000,
+        copilot_action_limit: None,
+      },
+      rights: Rights {
+        commercial: false,
+        copilot_byok: true,
+        unlimited_copilot: true,
+      },
+      diagnostics: Vec::new(),
+    })
+  }
+
+  async fn check_seat_admission(
+    &self,
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    _current_active_seats: i32,
+    _adding_seats: i32,
+    now: DateTime<Utc>,
+  ) -> Result<AccessGrant, DomainError> {
+    self.resolve_workspace_grant(tx, workspace_id, now).await
+  }
+}
+
+#[test]
+fn community_grant_bound_rejects_eleventh_seat_from_over_claimed_quota_gate() {
+  let cluster = test_db_harness::pg::PgCluster::from_env_or_docker().expect("test postgres cluster");
+  let migrations_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../server/migrations");
+  let migrations = test_db_harness::migrations::MigrationSet::load(&migrations_dir).expect("load migrations");
+  let template = cluster.ensure_template(&migrations).expect("ensure template");
+  let lease = cluster
+    .lease(&template, test_db_harness::pg::DEFAULT_LEASE_TTL)
+    .expect("lease test db");
+  let db_url = lease.url().to_owned();
+
+  let rt = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()
+    .unwrap();
+  rt.block_on(async move {
+    let db = ServerDb::connect(DbConfig {
+      database_url: db_url,
+      channel: "canary".into(),
+      role: server_types::ServerRole::Allinone,
+      selfhosted: true,
+      max_connections: 4,
+      statement_timeout_ms: 5_000,
+      tier_permits: [8, 4, 2, 2],
+    })
+    .await
+    .unwrap();
+
+    let ws_id = format!("ws-seat-bound-{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO workspaces (id) VALUES ($1)")
+      .bind(&ws_id)
+      .execute(db.pool())
+      .await
+      .unwrap();
+    // The owner plus eight members hold nine charged seats.
+    let mut owner_id = String::new();
+    for idx in 0..9 {
+      let uid = format!("u-seat-{idx}-{}", Uuid::new_v4().simple());
+      sqlx::query("INSERT INTO users (id, name, email) VALUES ($1, 'Seat', $2)")
+        .bind(&uid)
+        .bind(format!("{uid}@example.test"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+      sqlx::query(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role, state, source) VALUES ($1, $2, $3, $4, 'active', 'legacy')",
+      )
+      .bind(Uuid::new_v4().to_string())
+      .bind(&ws_id)
+      .bind(&uid)
+      .bind(if idx == 0 { "owner" } else { "member" })
+      .execute(db.pool())
+      .await
+      .unwrap();
+      if idx == 0 {
+        owner_id = uid;
+      }
+    }
+
+    let svc = WorkspaceService::new(
+      db.clone(),
+      Arc::new(OverClaimedCommunityQuotaGate),
+      Arc::new(NoopEventPublisher::default()),
+    );
+    // (invitee, admitted): the 10th seat fits the community bound, the 11th does not.
+    for (invitee, admitted) in [("tenth@example.test", true), ("eleventh@example.test", false)] {
+      let result = svc
+        .invite_member(&owner_id, &ws_id, invitee, WorkspaceRole::Member)
+        .await;
+      if admitted {
+        assert!(result.is_ok(), "{invitee}: {result:?}");
+      } else {
+        assert!(
+          matches!(&result, Err(DomainError::Forbidden(msg)) if msg == &format!("no_more_seat:{ws_id}")),
+          "{invitee}: {result:?}"
+        );
+      }
+    }
+  });
 }

@@ -8,8 +8,6 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use chrono::{Duration, Utc};
-use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey, signature::Signer as _};
-use p256::pkcs8::{EncodePublicKey as _, LineEnding};
 use serde_json::{Value, json};
 use server_db::{DbConfig, ServerDb};
 use server_domain::histories::{
@@ -20,10 +18,107 @@ use server_http::{AppState, RuntimeConfig, build_router};
 use server_spi::CommunityExtension;
 use server_types::ServerRole;
 use server_types::license::{
-  Keyring, LICENSE_AUDIENCE_SELFHOST, LicenseClaimsV2, LicenseEnvelopeV2, LicenseLimitsV2, LicenseRightsV2,
-  LicenseScopeV2, PRO_KID,
+  HybridSigningKey, Keyring, LICENSE_AUDIENCE_SELFHOST, LICENSE_V2_ALG, LicenseClaimsV2, LicenseLimitsV2,
+  LicenseRightsV2, LicenseScopeV2, PRO_KID,
 };
 use tower::ServiceExt as _;
+
+/// The bundled default grant, or a writable 10-seat / 100 GiB / 100 MiB grant
+/// when the build has no community public key and the bundled default fails closed.
+fn default_test_grant() -> server_types::AccessGrant {
+  let mut grant = server_types::license::default_selfhost_access_grant();
+  if server_types::license::community_default_public_key().is_none() {
+    grant.seat_quantity = Some(10);
+    grant.limits = server_types::Limits {
+      blob_limit_bytes: 100 * 1024 * 1024,
+      storage_quota_bytes: 100 * 1024 * 1024 * 1024,
+      seat_limit: 10,
+      seat_quota_bytes: None,
+      history_period_seconds: 2_592_000,
+      copilot_action_limit: None,
+    };
+    grant.rights.copilot_byok = true;
+    grant.diagnostics.clear();
+  }
+  grant
+}
+
+/// `CommunityQuotaGate` that resolves installed commercial licenses as usual and
+/// replaces the non-commercial default with [`default_test_grant`].
+struct CommunityTestQuotaGate(server_spi::CommunityQuotaGate);
+
+#[async_trait::async_trait]
+impl server_spi::QuotaGate for CommunityTestQuotaGate {
+  async fn resolve_workspace_grant(
+    &self,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &str,
+    now: chrono::DateTime<Utc>,
+  ) -> Result<server_types::AccessGrant, server_types::DomainError> {
+    let grant = self.0.resolve_workspace_grant(tx, workspace_id, now).await?;
+    Ok(if grant.rights.commercial {
+      grant
+    } else {
+      default_test_grant()
+    })
+  }
+
+  async fn check_seat_admission(
+    &self,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    workspace_id: &str,
+    current_active_seats: i32,
+    adding_seats: i32,
+    now: chrono::DateTime<Utc>,
+  ) -> Result<server_types::AccessGrant, server_types::DomainError> {
+    let grant = self.resolve_workspace_grant(tx, workspace_id, now).await?;
+    if current_active_seats.saturating_add(adding_seats) > grant.limits.seat_limit {
+      return Err(server_types::DomainError::QuotaExceeded {
+        kind: "seat_limit",
+        message: "seat limit exceeded".into(),
+      });
+    }
+    Ok(grant)
+  }
+}
+
+/// `CommunityQuotaGate`, wrapped in [`CommunityTestQuotaGate`] when the build has no community public key.
+fn community_test_quota_gate() -> Arc<dyn server_spi::QuotaGate> {
+  if server_types::license::community_default_public_key().is_some() {
+    Arc::new(server_spi::CommunityQuotaGate::new())
+  } else {
+    Arc::new(CommunityTestQuotaGate(server_spi::CommunityQuotaGate::new()))
+  }
+}
+
+/// `CommunityExtension` with [`community_test_quota_gate`] when the build has no community public key.
+struct CommunityTestExtension(CommunityExtension);
+
+impl server_spi::ServerExtension for CommunityTestExtension {
+  fn edition_name(&self) -> &'static str {
+    self.0.edition_name()
+  }
+  fn quota_gate(&self) -> Arc<dyn server_spi::QuotaGate> {
+    community_test_quota_gate()
+  }
+  fn session_policy(&self) -> Arc<dyn server_spi::SessionPolicyHook> {
+    self.0.session_policy()
+  }
+  fn copilot_policy(&self) -> Arc<dyn server_spi::CopilotPolicySpi> {
+    self.0.copilot_policy()
+  }
+  fn rate_limit_policy(&self) -> Arc<dyn server_spi::RateLimitPolicy> {
+    self.0.rate_limit_policy()
+  }
+}
+
+fn community_test_extension() -> Arc<dyn server_spi::ServerExtension> {
+  if server_types::license::community_default_public_key().is_some() {
+    Arc::new(CommunityExtension::new())
+  } else {
+    Arc::new(CommunityTestExtension(CommunityExtension::new()))
+  }
+}
 
 async fn body_json(resp: axum::response::Response) -> Value {
   let bytes = axum::body::to_bytes(resp.into_body(), 10 * 1024 * 1024).await.unwrap();
@@ -109,7 +204,7 @@ fn doc_sharing_histories_comments_notifications_open_app_and_selfhost_license() 
         role: ServerRole::Allinone,
         ..RuntimeConfig::default()
       },
-      Arc::new(CommunityExtension::new()),
+      community_test_extension(),
     );
     let router = build_router(Arc::clone(&state));
 
@@ -566,13 +661,12 @@ fn doc_sharing_histories_comments_notifications_open_app_and_selfhost_license() 
     assert_eq!(body_json(redeem_replay).await["name"], "INVALID_AUTH_STATE");
 
     // 7. Self-hosted License verification (reject tampered / wrong workspace without overwriting, deactivate falls back to 10s/100g).
-    let signing_key = SigningKey::from_slice(&[0x33; 32]).unwrap();
-    let pro_pem = VerifyingKey::from(&signing_key)
-      .to_public_key_pem(LineEnding::LF)
-      .unwrap();
-    let lic_svc = state.licenses.clone().with_keyring(Keyring::with_pro_public_key(pro_pem));
+    let signing_key = HybridSigningKey::from_seed(PRO_KID, 0x33);
+    let pro_public_key = signing_key.public_key_string();
+    let lic_svc = state.licenses.clone().with_keyring(Keyring::with_pro_public_key(pro_public_key));
     let claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: format!("lic-{ws_id}"),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -599,13 +693,7 @@ fn doc_sharing_histories_comments_notifications_open_app_and_selfhost_license() 
       not_before: (Utc::now() - Duration::days(2)).to_rfc3339(),
       expires_at: Some((Utc::now() + Duration::days(365)).to_rfc3339()),
     };
-    let canonical = serde_json::to_vec(&claims).unwrap();
-    let sig: DerSignature = signing_key.sign(&canonical);
-    let valid_payload = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.as_bytes()),
-    })
-    .unwrap();
+    let valid_payload = signing_key.sign_claims_v2(&claims).unwrap();
 
     let installed = lic_svc.install_license(&owner_id, &ws_id, &valid_payload).await.unwrap();
     assert_eq!(installed.quantity, 50);
@@ -682,7 +770,7 @@ impl server_spi::QuotaGate for TeamOverrideQuotaGate {
     workspace_id: &str,
     now: chrono::DateTime<Utc>,
   ) -> Result<server_types::AccessGrant, server_types::DomainError> {
-    let mut grant = server_spi::CommunityQuotaGate::new()
+    let mut grant = community_test_quota_gate()
       .resolve_workspace_grant(tx, workspace_id, now)
       .await?;
     if self.team_workspace_id.lock().unwrap().as_deref() == Some(workspace_id) {
@@ -699,7 +787,7 @@ impl server_spi::QuotaGate for TeamOverrideQuotaGate {
     adding_seats: i32,
     now: chrono::DateTime<Utc>,
   ) -> Result<server_types::AccessGrant, server_types::DomainError> {
-    server_spi::CommunityQuotaGate::new()
+    community_test_quota_gate()
       .check_seat_admission(tx, workspace_id, current_active_seats, adding_seats, now)
       .await
   }
@@ -983,7 +1071,7 @@ fn doc_acl_owner_protection_pagination_attachments_open_app_and_licenses() {
         _workspace_id: &str,
         _now: chrono::DateTime<Utc>,
       ) -> Result<server_types::AccessGrant, server_types::DomainError> {
-        let mut g = server_types::license::default_selfhost_access_grant();
+        let mut g = default_test_grant();
         g.limits.storage_quota_bytes = self.storage_quota_bytes;
         g.limits.seat_limit = 50;
         Ok(g)
@@ -1372,6 +1460,42 @@ fn doc_acl_owner_protection_pagination_attachments_open_app_and_licenses() {
     .unwrap();
     assert_eq!(remaining_att, 0);
 
+    // Finalizing rotates the reservation id, so the upload's id cannot finalize or abort it again.
+    let reserved = state
+      .comments
+      .reserve_comment_attachment(server_domain::comments::ReserveCommentAttachmentInput {
+        actor_user_id: &owner_id,
+        workspace_id: &ws_id,
+        raw_doc_id: doc_id,
+        key: "att-3",
+        filename: "c.png",
+        mime: "image/png",
+        size: 1_000,
+      })
+      .await
+      .unwrap();
+    state
+      .comments
+      .finalize_comment_attachment(&ws_id, &reserved.storage_doc_id, "att-3", &reserved.reservation_id)
+      .await
+      .unwrap();
+    let (status, rotated): (String, uuid::Uuid) = sqlx::query_as(
+      "SELECT status::text, reservation_id FROM comment_attachments WHERE workspace_id = $1 AND key = 'att-3'",
+    )
+    .bind(&ws_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(status, "completed");
+    assert_ne!(rotated.to_string(), reserved.reservation_id);
+    assert!(matches!(
+      state
+        .comments
+        .finalize_comment_attachment(&ws_id, &reserved.storage_doc_id, "att-3", &reserved.reservation_id)
+        .await,
+      Err(server_types::DomainError::Conflict(_))
+    ));
+
     // 5. Open-App: cross-gen purpose `auth_challenge:open_app_sign_in`, native issues `exchangeCode` without cookie session.
     let sessions_before: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM user_sessions WHERE user_id = $1")
       .bind(&owner_id)
@@ -1425,12 +1549,11 @@ fn doc_acl_owner_protection_pagination_attachments_open_app_and_licenses() {
     );
 
     // 6. Selfhost License: reject instance_default, dual-write installed_licenses + entitlements, remote activate/deactivate.
-    let signing_key = SigningKey::from_slice(&[0x44; 32]).unwrap();
-    let pro_pem = VerifyingKey::from(&signing_key)
-      .to_public_key_pem(LineEnding::LF)
-      .unwrap();
+    let signing_key = HybridSigningKey::from_seed(PRO_KID, 0x44);
+    let pro_public_key = signing_key.public_key_string();
     let claims = LicenseClaimsV2 {
       format_version: 2,
+      alg: LICENSE_V2_ALG.to_owned(),
       kid: PRO_KID.to_owned(),
       license_id: "KEY-TEAM-42".to_owned(),
       audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -1457,13 +1580,7 @@ fn doc_acl_owner_protection_pagination_attachments_open_app_and_licenses() {
       not_before: (Utc::now() - Duration::days(2)).to_rfc3339(),
       expires_at: Some((Utc::now() + Duration::days(365)).to_rfc3339()),
     };
-    let canonical = serde_json::to_vec(&claims).unwrap();
-    let sig: DerSignature = signing_key.sign(&canonical);
-    let commercial_payload = serde_json::to_vec(&LicenseEnvelopeV2 {
-      claims,
-      signature: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.as_bytes()),
-    })
-    .unwrap();
+    let commercial_payload = signing_key.sign_claims_v2(&claims).unwrap();
 
     struct MockLicenseClient {
       envelope: Vec<u8>,
@@ -1516,11 +1633,11 @@ fn doc_acl_owner_protection_pagination_attachments_open_app_and_licenses() {
     let lic_svc = state
       .licenses
       .clone()
-      .with_keyring(Keyring::with_pro_public_key(pro_pem))
+      .with_keyring(Keyring::with_pro_public_key(pro_public_key))
       .with_client(Arc::clone(&mock_client) as Arc<dyn server_domain::selfhost_license::SelfhostLicenseClient>);
 
     let err = lic_svc
-      .install_license(&owner_id, &ws_id, server_types::license::DEFAULT_SELFHOST_LICENSE_BYTES)
+      .install_license(&owner_id, &ws_id, server_types::license::default_selfhost_license_bytes())
       .await
       .unwrap_err();
     assert_eq!(
@@ -1538,7 +1655,7 @@ fn doc_acl_owner_protection_pagination_attachments_open_app_and_licenses() {
 
     assert!(
       lic_svc
-        .install_license(&owner_id, &ws_id, server_types::license::DEFAULT_SELFHOST_LICENSE_BYTES)
+        .install_license(&owner_id, &ws_id, server_types::license::default_selfhost_license_bytes())
         .await
         .is_err()
     );
@@ -1597,7 +1714,7 @@ fn concurrency_delete_user_vs_transfer_and_compaction_fault_tolerance() {
         _workspace_id: &str,
         _now: chrono::DateTime<Utc>,
       ) -> Result<server_types::AccessGrant, server_types::DomainError> {
-        let mut g = server_types::license::default_selfhost_access_grant();
+        let mut g = default_test_grant();
         g.billing_subject = server_spi::BillingSubject::Workspace;
         g.rights.commercial = true;
         Ok(g)

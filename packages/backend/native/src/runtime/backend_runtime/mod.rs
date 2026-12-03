@@ -48,6 +48,7 @@ pub(crate) use search::SEARCH_TEST_LOCK;
 use search::SearchRuntime;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+pub(super) use strict_quota::selfhost_admits_new_object;
 use tokio::sync::Mutex;
 pub(super) use workspace_state::{completed as workspace_lifecycle_completed, ensure_migration_active};
 use zeroize::Zeroizing;

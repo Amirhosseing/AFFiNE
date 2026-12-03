@@ -89,3 +89,52 @@ pub(super) async fn storage_usage(
   .await
   .map_err(|e| RuntimeError::database("load strict storage usage", e))
 }
+
+/// Locks the workspace owner and the workspace, then checks that a new completed object of `size` bytes fits the
+/// clamped self-hosted grant. A workspace without an active owner admits nothing.
+pub(in crate::runtime) async fn selfhost_admits_new_object(
+  tx: &mut Transaction<'_, Postgres>,
+  workspace_id: &str,
+  size: i64,
+) -> RuntimeResult<bool> {
+  let deployment = crate::runtime::Deployment::SelfHosted;
+  let owner_query = "SELECT user_id FROM workspace_members WHERE workspace_id=$1 AND role='owner' AND state='active' \
+                     LIMIT 1";
+  let owner_id: Option<String> = sqlx::query_scalar(owner_query)
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| RuntimeError::database("load backfill quota owner", error))?;
+  let Some(owner_id) = owner_id else {
+    return Ok(false);
+  };
+  sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+    .bind(&owner_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| RuntimeError::database("lock backfill quota owner", error))?;
+  sqlx::query("SELECT id FROM workspaces WHERE id=$1 FOR UPDATE")
+    .bind(workspace_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| RuntimeError::database("lock backfill quota workspace", error))?;
+  let locked_owner_id: Option<String> = sqlx::query_scalar(owner_query)
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| RuntimeError::database("verify backfill quota owner", error))?;
+  if locked_owner_id.as_deref() != Some(owner_id.as_str()) {
+    return Ok(false);
+  }
+  let now = load_decision_time(tx, "load backfill quota decision clock").await?;
+  let subject = resolve_quota_charge(tx, deployment, workspace_id, owner_id, now).await?;
+  let used = storage_usage(tx, workspace_id, &subject, deployment, now).await?;
+  let limits = crate::license_v2::clamp_selfhost_community_grant(deployment, subject.grant).limits;
+  Ok(
+    limits.seat_limit > 0
+      && (0..=limits.blob_limit).contains(&size)
+      && used
+        .checked_add(size)
+        .is_some_and(|total| total <= limits.storage_quota),
+  )
+}

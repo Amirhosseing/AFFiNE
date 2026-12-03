@@ -2110,6 +2110,18 @@ async fn strict_comment_reservation_rejects_hijack_and_cleans_expired_generation
   probe.rollback().await.unwrap();
   hold.release().await.unwrap();
   assert!(finalize.await.unwrap());
+  let finalized_reservation_id: uuid::Uuid = sqlx::query_scalar(
+    "SELECT reservation_id FROM comment_attachments WHERE workspace_id=$1 AND doc_id=$2 AND key='promotion-key'",
+  )
+  .bind(workspace_id)
+  .bind(doc_id)
+  .fetch_one(&pool)
+  .await
+  .unwrap();
+  assert_ne!(
+    finalized_reservation_id,
+    uuid::Uuid::parse_str(&promotion_reservation).unwrap()
+  );
   assert!(!runtime.finalize_storage_reservation_v1(mutation()).await.unwrap());
   let final_locator = crate::runtime::object_storage::types::ObjectLocator::new(
     crate::runtime::object_storage::types::StorageScope::Blob,

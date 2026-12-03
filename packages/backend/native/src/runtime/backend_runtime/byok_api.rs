@@ -19,9 +19,14 @@ impl BackendRuntime {
     let workspace_id = input.workspace_id.clone();
     let config = self.config()?;
     let policy = config.byok_policy();
-    let profile = byok::create(&self.pool().await?, config.private_key.as_bytes(), &policy, input)
-      .await
-      .map_err(to_napi_error)?;
+    let profile = byok::create(
+      &self.pool().await?,
+      &config.byok_envelope_key().map_err(to_napi_error)?,
+      &policy,
+      input,
+    )
+    .await
+    .map_err(to_napi_error)?;
     self.reconcile_embedding_workspace(&workspace_id).await?;
     Ok(profile)
   }
@@ -31,9 +36,14 @@ impl BackendRuntime {
     let workspace_id = input.workspace_id.clone();
     let config = self.config()?;
     let policy = config.byok_policy();
-    let profile = byok::replace(&self.pool().await?, config.private_key.as_bytes(), &policy, input)
-      .await
-      .map_err(to_napi_error)?;
+    let profile = byok::replace(
+      &self.pool().await?,
+      &config.byok_envelope_key().map_err(to_napi_error)?,
+      &policy,
+      input,
+    )
+    .await
+    .map_err(to_napi_error)?;
     self.reconcile_embedding_workspace(&workspace_id).await?;
     Ok(profile)
   }
@@ -42,9 +52,13 @@ impl BackendRuntime {
   pub async fn rotate_byok_credential(&self, input: RotateByokCredentialInput) -> Result<ByokProfileOutput> {
     let workspace_id = input.workspace_id.clone();
     let config = self.config()?;
-    let profile = byok::rotate(&self.pool().await?, config.private_key.as_bytes(), input)
-      .await
-      .map_err(to_napi_error)?;
+    let profile = byok::rotate(
+      &self.pool().await?,
+      &config.byok_envelope_key().map_err(to_napi_error)?,
+      input,
+    )
+    .await
+    .map_err(to_napi_error)?;
     self.reconcile_embedding_workspace(&workspace_id).await?;
     Ok(profile)
   }
@@ -53,18 +67,28 @@ impl BackendRuntime {
   pub async fn probe_byok_profile(&self, input: ProbeByokProfileInput) -> Result<ByokProbeResultOutput> {
     let config = self.config()?;
     let policy = config.byok_policy();
-    byok::probe_profile(&self.pool().await?, config.private_key.as_bytes(), &policy, input)
-      .await
-      .map_err(to_napi_error)
+    byok::probe_profile(
+      &self.pool().await?,
+      &config.byok_envelope_key().map_err(to_napi_error)?,
+      &policy,
+      input,
+    )
+    .await
+    .map_err(to_napi_error)
   }
 
   #[napi]
   pub async fn probe_byok_draft(&self, input: ProbeByokDraftInput) -> Result<ByokProbeResultOutput> {
     let config = self.config()?;
     let policy = config.byok_policy();
-    byok::probe_draft(&self.pool().await?, config.private_key.as_bytes(), &policy, input)
-      .await
-      .map_err(to_napi_error)
+    byok::probe_draft(
+      &self.pool().await?,
+      &config.byok_envelope_key().map_err(to_napi_error)?,
+      &policy,
+      input,
+    )
+    .await
+    .map_err(to_napi_error)
   }
 
   #[napi]
@@ -88,8 +112,14 @@ impl BackendRuntime {
   pub async fn create_byok_local_lease(&self, input: CreateByokLocalLeaseInput) -> Result<ByokLocalLeaseOutput> {
     let config = self.config()?;
     let policy = config.byok_policy();
-    byok::create_local_lease(&self.pool().await?, config.private_key.as_bytes(), &policy, input)
-      .await
-      .map_err(to_napi_error)
+    byok::create_local_lease(
+      &self.pool().await?,
+      config.private_key.as_bytes(),
+      &config.byok_envelope_key().map_err(to_napi_error)?,
+      &policy,
+      input,
+    )
+    .await
+    .map_err(to_napi_error)
   }
 }

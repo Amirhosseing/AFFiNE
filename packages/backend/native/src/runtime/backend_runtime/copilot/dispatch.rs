@@ -172,8 +172,7 @@ pub(super) fn compile_execution(
       )]
     }
     AuthorizedRouteTargets::Byok(candidates) => {
-      let key = CredentialEnvelopeKey::derive(config.private_key.as_bytes())
-        .map_err(|_| RuntimeError::invalid_state("credential_unavailable"))?;
+      let key = config.byok_envelope_key()?;
       candidates
         .iter()
         .map(|candidate| {
@@ -599,7 +598,7 @@ mod tests {
       route::{self, ProfileSource},
     };
     config.private_key = Arc::new(Zeroizing::new("fixture-root-key".into()));
-    let key = CredentialEnvelopeKey::derive(config.private_key.as_bytes()).unwrap();
+    let key = config.byok_envelope_key().unwrap();
     let credential_ref = CredentialRef {
       encrypted: key
         .encrypt(&SensitiveCredential::new("byok-key".as_bytes()), b"fixture")

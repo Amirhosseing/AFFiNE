@@ -263,7 +263,7 @@ fn community_quota_gate_enforces_seats_and_arbitrates_commercial_licenses() {
     let ext = CommunityExtension::new();
     let gate = ext.quota_gate();
     let mut tx = pool.begin().await.expect("begin quota tx");
-    if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+    if server_types::license::community_default_public_key().is_some() {
       let grant = gate
         .check_seat_admission(&mut tx, "ws-1", 9, 1, Utc::now())
         .await
@@ -287,25 +287,21 @@ fn community_quota_gate_enforces_seats_and_arbitrates_commercial_licenses() {
 
     // 2. Commercial pro-v1 instance_default acceptance, workspace > instance_default priority,
     //    and deterministic signed_payload lexicographic tie-breaking independent of updated_at.
-    use base64::Engine as _;
-    use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey, signature::Signer as _};
-    use p256::pkcs8::{EncodePublicKey as _, LineEnding};
     use server_spi::QuotaGate as _;
     use server_types::license::{
-      Keyring, LICENSE_AUDIENCE_SELFHOST, LicenseClaimsV2, LicenseEnvelopeV2, LicenseLimitsV2, LicenseRightsV2,
-      LicenseScopeV2, PRO_KID,
+      HybridSigningKey, Keyring, LICENSE_AUDIENCE_SELFHOST, LICENSE_V2_ALG, LicenseClaimsV2, LicenseLimitsV2,
+      LicenseRightsV2, LicenseScopeV2, PRO_KID,
     };
 
-    let signing_key = SigningKey::from_slice(&[0x33u8; 32]).unwrap();
-    let pro_pem = VerifyingKey::from(&signing_key)
-      .to_public_key_pem(LineEnding::LF)
-      .unwrap();
-    let pro_gate = server_spi::CommunityQuotaGate::with_keyring(Keyring::with_pro_public_key(pro_pem));
+    let signing_key = HybridSigningKey::from_seed(PRO_KID, 0x33);
+    let pro_gate =
+      server_spi::CommunityQuotaGate::with_keyring(Keyring::with_pro_public_key(signing_key.public_key_string()));
     let now = Utc::now();
 
     let sign_v2 = |scope_kind: &str, ws: Option<&str>, seats: i32, blob_mib: i64, id: &str| -> Vec<u8> {
       let claims = LicenseClaimsV2 {
         format_version: 2,
+        alg: LICENSE_V2_ALG.to_owned(),
         kid: PRO_KID.to_owned(),
         license_id: id.to_owned(),
         audience: LICENSE_AUDIENCE_SELFHOST.to_owned(),
@@ -332,12 +328,7 @@ fn community_quota_gate_enforces_seats_and_arbitrates_commercial_licenses() {
         not_before: (now - chrono::Duration::days(2)).to_rfc3339(),
         expires_at: Some((now + chrono::Duration::days(365)).to_rfc3339()),
       };
-      let sig: DerSignature = signing_key.sign(&serde_json::to_vec(&claims).unwrap());
-      serde_json::to_vec(&LicenseEnvelopeV2 {
-        claims,
-        signature: base64::engine::general_purpose::STANDARD.encode(sig.as_bytes()),
-      })
-      .unwrap()
+      signing_key.sign_claims_v2(&claims).unwrap()
     };
 
     // (a) Single 100-seat pro-v1 instance_default commercial entitlement -> returns 100 seats.

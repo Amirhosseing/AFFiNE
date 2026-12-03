@@ -958,17 +958,16 @@ impl WorkspaceService {
       }
 
       let current_charged_seats = count_charged_seats_in_tx(tx.tx_mut(), workspace_id).await?;
-      self
-        .quota_gate
-        .check_seat_admission(
-          tx.tx_mut(),
-          workspace_id,
-          current_charged_seats,
-          candidates.len() as i32,
-          now,
-        )
-        .await
-        .map_err(|err| map_seat_limit_err(workspace_id, err))?;
+      check_clamped_seat_admission(
+        self.quota_gate.as_ref(),
+        tx.tx_mut(),
+        workspace_id,
+        current_charged_seats,
+        candidates.len() as i32,
+        now,
+      )
+      .await
+      .map_err(|err| map_seat_limit_err(workspace_id, err))?;
 
       let mut notified_invitees: Vec<String> = Vec::new();
       for (idx, email, mut invitee_user_id) in candidates {
@@ -1216,11 +1215,16 @@ impl WorkspaceService {
     }
 
     let current_charged_excluding_this = (count_charged_seats_in_tx(tx.tx_mut(), &inv_workspace_id).await? - 1).max(0);
-    self
-      .quota_gate
-      .check_seat_admission(tx.tx_mut(), &inv_workspace_id, current_charged_excluding_this, 1, now)
-      .await
-      .map_err(|err| map_seat_limit_err(&inv_workspace_id, err))?;
+    check_clamped_seat_admission(
+      self.quota_gate.as_ref(),
+      tx.tx_mut(),
+      &inv_workspace_id,
+      current_charged_excluding_this,
+      1,
+      now,
+    )
+    .await
+    .map_err(|err| map_seat_limit_err(&inv_workspace_id, err))?;
 
     let source: String = inv_row.get("kind");
     let inserted = sqlx::query(
@@ -2269,10 +2273,12 @@ impl WorkspaceService {
       ));
     }
 
-    let grant = self
-      .quota_gate
-      .resolve_workspace_grant(tx.tx_mut(), workspace_id, now)
-      .await?;
+    let grant = server_types::license::clamp_selfhost_community_grant(
+      self
+        .quota_gate
+        .resolve_workspace_grant(tx.tx_mut(), workspace_id, now)
+        .await?,
+    );
     if grant.limits.seat_limit <= 0 {
       return Err(DomainError::QuotaExceeded {
         kind: "seat_limit",
@@ -2461,11 +2467,16 @@ impl WorkspaceService {
     let source: String = inv.get("kind");
 
     let current_charged_excluding_this = (count_charged_seats_in_tx(tx.tx_mut(), workspace_id).await? - 1).max(0);
-    self
-      .quota_gate
-      .check_seat_admission(tx.tx_mut(), workspace_id, current_charged_excluding_this, 1, now)
-      .await
-      .map_err(|err| map_seat_limit_err(workspace_id, err))?;
+    check_clamped_seat_admission(
+      self.quota_gate.as_ref(),
+      tx.tx_mut(),
+      workspace_id,
+      current_charged_excluding_this,
+      1,
+      now,
+    )
+    .await
+    .map_err(|err| map_seat_limit_err(workspace_id, err))?;
 
     sqlx::query(
       r#"INSERT INTO workspace_members (id, workspace_id, user_id, role, state, source, created_at, updated_at)
@@ -2858,11 +2869,16 @@ impl WorkspaceService {
         let role = WorkspaceRole::parse(&inv.get::<String, _>("requested_role"))?;
         let source: String = inv.get("kind");
         let current_charged_excl = (count_charged_seats_in_tx(tx.tx_mut(), &ws_id).await? - 1).max(0);
-        self
-          .quota_gate
-          .check_seat_admission(tx.tx_mut(), &ws_id, current_charged_excl, 1, now)
-          .await
-          .map_err(|err| map_seat_limit_err(&ws_id, err))?;
+        check_clamped_seat_admission(
+          self.quota_gate.as_ref(),
+          tx.tx_mut(),
+          &ws_id,
+          current_charged_excl,
+          1,
+          now,
+        )
+        .await
+        .map_err(|err| map_seat_limit_err(&ws_id, err))?;
         sqlx::query(
           r#"INSERT INTO workspace_members (id, workspace_id, user_id, role, state, source, created_at, updated_at)
              VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)
@@ -2943,9 +2959,7 @@ impl WorkspaceService {
     }
 
     let current_charged = count_charged_seats_in_tx(tx.tx_mut(), &ws_id).await?;
-    self
-      .quota_gate
-      .check_seat_admission(tx.tx_mut(), &ws_id, current_charged, 1, now)
+    check_clamped_seat_admission(self.quota_gate.as_ref(), tx.tx_mut(), &ws_id, current_charged, 1, now)
       .await
       .map_err(|err| map_seat_limit_err(&ws_id, err))?;
 
@@ -3535,6 +3549,40 @@ async fn lock_workspace_row(tx: &mut Transaction<'_, Postgres>, workspace_id: &s
     return Err(DomainError::NotFound(format!("workspace {workspace_id} not found")));
   }
   Ok(())
+}
+
+async fn check_clamped_seat_admission(
+  quota_gate: &dyn server_spi::QuotaGate,
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  workspace_id: &str,
+  current_active_seats: i32,
+  adding_seats: i32,
+  now: DateTime<Utc>,
+) -> Result<server_types::AccessGrant, DomainError> {
+  let grant = server_types::license::clamp_selfhost_community_grant(
+    quota_gate
+      .check_seat_admission(tx, workspace_id, current_active_seats, adding_seats, now)
+      .await?,
+  );
+  if grant.limits.seat_limit <= 0 {
+    return Err(DomainError::QuotaExceeded {
+      kind: "seat_limit",
+      message: "workspace is in fail-closed readonly state".to_owned(),
+    });
+  }
+  let projected = current_active_seats
+    .checked_add(adding_seats)
+    .ok_or_else(|| DomainError::Validation("seat count overflow".to_owned()))?;
+  if projected > grant.limits.seat_limit {
+    return Err(DomainError::QuotaExceeded {
+      kind: "seat_limit",
+      message: format!(
+        "workspace seat limit exceeded: {projected} > {}",
+        grant.limits.seat_limit
+      ),
+    });
+  }
+  Ok(grant)
 }
 
 fn map_seat_limit_err(workspace_id: &str, err: DomainError) -> DomainError {

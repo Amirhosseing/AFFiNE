@@ -767,7 +767,7 @@ mod tests {
       assert_eq!(data["currentUser"]["id"], "user-1");
       assert_eq!(data["workspace"]["id"], "ws-1");
       let q = &data["workspace"]["quota"];
-      let has_community_key = server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty());
+      let has_community_key = server_types::license::community_default_public_key().is_some();
       assert_eq!(q["name"], "Pro");
       assert_eq!(q["usedStorageQuota"], 104_857_600);
       assert_eq!(q["memberCount"], 3);
@@ -1149,7 +1149,7 @@ mod tests {
         self.base.edition_name()
       }
       fn quota_gate(&self) -> Arc<dyn server_spi::QuotaGate> {
-        if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+        if server_types::license::community_default_public_key().is_some() {
           self.base.quota_gate()
         } else {
           Arc::new(TenSeatTestQuotaGate)

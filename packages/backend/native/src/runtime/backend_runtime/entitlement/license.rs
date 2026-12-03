@@ -3,9 +3,8 @@ use napi::{Error, Result, Status, bindgen_prelude::Buffer};
 use sqlx::{Postgres, Row, Transaction};
 
 use super::{
-  AFFINE_PRO_PUBLIC_KEY, BackendRuntime, EntitlementWrite, RuntimeEntitlementTarget, RuntimeError, RuntimeResult,
-  apply_transitions, load_decision_time, lock_sources, lock_targets, normalize_license, publish_changes,
-  transition_before, upsert,
+  BackendRuntime, EntitlementWrite, RuntimeEntitlementTarget, RuntimeError, RuntimeResult, apply_transitions,
+  load_decision_time, lock_sources, lock_targets, normalize_license, publish_changes, transition_before, upsert,
 };
 use crate::license_v2::{VerifiedAnyLicense, verify_workspace_commercial_license};
 
@@ -100,7 +99,7 @@ pub(super) async fn lock_license(
 }
 
 pub(super) fn verify(payload: &[u8], workspace_id: &str, now: DateTime<Utc>) -> Result<VerifiedAnyLicense> {
-  verify_workspace_commercial_license(payload, AFFINE_PRO_PUBLIC_KEY, workspace_id, now).map_err(|e| {
+  verify_workspace_commercial_license(payload, crate::affine_pro_public_key(), workspace_id, now).map_err(|e| {
     Error::new(
       if e.is_server_config_error() {
         Status::GenericFailure
@@ -386,7 +385,7 @@ mod tests {
     let now = chrono::DateTime::parse_from_rfc3339("2026-11-22T00:00:00Z")
       .unwrap()
       .with_timezone(&chrono::Utc);
-    let error = super::verify(crate::license_v2::DEFAULT_SELFHOST_LICENSE_BYTES, "ws-123", now).unwrap_err();
+    let error = super::verify(crate::license_v2::default_selfhost_license_bytes(), "ws-123", now).unwrap_err();
     assert_eq!(error.reason, "license_invalid_claims");
   }
 }

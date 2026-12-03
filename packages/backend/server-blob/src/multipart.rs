@@ -905,11 +905,23 @@ impl BlobService {
         } else {
           return Err(DomainError::NotFound(format!("blob_not_found:{ws}:{key}")));
         };
-        if self.complete_reservation(ws, key, rid).await?.is_none() {
-          if promoted_by_us {
-            let _ = storage.delete(&obj_key).await;
+        match self.complete_reservation(ws, key, rid).await {
+          Ok(Some(_)) => {}
+          Ok(None) => {
+            if promoted_by_us {
+              let _ = storage.delete(&obj_key).await;
+            }
+            return Err(blob_invalid("Blob reservation changed"));
           }
-          return Err(blob_invalid("Blob reservation changed"));
+          Err(err) => {
+            if promoted_by_us {
+              let _ = storage.delete(&obj_key).await;
+            }
+            if matches!(err, DomainError::QuotaExceeded { .. }) {
+              let _ = storage.delete(&rok).await;
+            }
+            return Err(err);
+          }
         }
         let _ = storage.delete(&rok).await;
         Ok(key.to_owned())

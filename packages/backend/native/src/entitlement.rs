@@ -463,7 +463,7 @@ pub(crate) mod tests {
   #[test]
   fn community_v2_entitlement_does_not_require_commercial_public_key() {
     let mut input = license_input(
-      crate::license_v2::DEFAULT_SELFHOST_LICENSE_BYTES.to_vec(),
+      crate::license_v2::default_selfhost_license_bytes().to_vec(),
       TEST_WORKSPACE_ID,
     );
     input.public_key = None;
@@ -480,7 +480,7 @@ pub(crate) mod tests {
     })
     .unwrap();
 
-    if crate::license_v2::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+    if crate::license_v2::community_default_public_key().is_some() {
       assert!(resolved.valid);
       assert_eq!(resolved.status, "active");
       assert_eq!(resolved.plan, "selfhost_free");

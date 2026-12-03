@@ -941,10 +941,12 @@ impl CommentService {
       )));
     }
 
-    let grant = self
-      .quota_gate
-      .resolve_workspace_grant(tx.tx_mut(), workspace_id, now)
-      .await?;
+    let grant = server_types::license::clamp_selfhost_community_grant(
+      self
+        .quota_gate
+        .resolve_workspace_grant(tx.tx_mut(), workspace_id, now)
+        .await?,
+    );
     let used = crate::workspaces::load_effective_storage_usage_in_tx(
       tx.tx_mut(),
       self.quota_gate.as_ref(),
@@ -994,8 +996,10 @@ impl CommentService {
     })
   }
 
-  /// Phase 3 (success): promotes a reserved `pending` comment attachment row
-  /// to `completed` and emits `QuotaStorageUsage` invalidation.
+  /// Phase 3 (success): re-checks the clamped workspace grant under the
+  /// workspace lock, promotes a reserved `pending` comment attachment row to
+  /// `completed` with a fresh `reservation_id`, and emits `QuotaStorageUsage`
+  /// invalidation.
   pub async fn finalize_comment_attachment(
     &self,
     workspace_id: &str,
@@ -1010,11 +1014,63 @@ impl CommentService {
       .begin_tiered(WorkloadTier::InteractiveWrite)
       .await
       .map_err(|e| DomainError::Unavailable(format!("begin finalize_comment_attachment: {e}")))?;
+    let locked: Option<String> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+      .bind(workspace_id)
+      .fetch_optional(&mut **tx.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("lock workspace for comment attachment finalize: {e}")))?;
+    if locked.is_none() {
+      return Err(DomainError::NotFound("workspace_not_found".to_owned()));
+    }
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+      .fetch_one(&mut **tx.tx_mut())
+      .await
+      .map_err(|e| DomainError::Internal(format!("finalize_comment_attachment clock: {e}")))?;
+    let size: Option<i64> = sqlx::query_scalar(
+      r#"SELECT size::bigint FROM comment_attachments
+         WHERE workspace_id = $1 AND doc_id = $2 AND key = $3
+           AND reservation_id = $4 AND status = 'pending' AND reservation_expires_at > $5"#,
+    )
+    .bind(workspace_id)
+    .bind(doc_id)
+    .bind(key)
+    .bind(res_uuid)
+    .bind(now)
+    .fetch_optional(&mut **tx.tx_mut())
+    .await
+    .map_err(|e| DomainError::Internal(format!("load comment_attachment reservation: {e}")))?;
+    let Some(size) = size else {
+      return Err(DomainError::Conflict("comment_attachment_reservation_lost".to_owned()));
+    };
+    let grant = server_types::license::clamp_selfhost_community_grant(
+      self
+        .quota_gate
+        .resolve_workspace_grant(tx.tx_mut(), workspace_id, now)
+        .await?,
+    );
+    let used = crate::workspaces::load_effective_storage_usage_in_tx(
+      tx.tx_mut(),
+      self.quota_gate.as_ref(),
+      workspace_id,
+      &grant,
+      now,
+    )
+    .await?;
+    if grant.limits.seat_limit <= 0 || size > grant.limits.blob_limit_bytes || used > grant.limits.storage_quota_bytes {
+      return Err(DomainError::QuotaExceeded {
+        kind: "storage_quota",
+        message: format!(
+          "comment attachment of {size} bytes exceeds the workspace grant: {used} used of {}",
+          grant.limits.storage_quota_bytes
+        ),
+      });
+    }
     let updated = sqlx::query(
       r#"UPDATE comment_attachments
-         SET status = 'completed', reservation_expires_at = NULL
+         SET status = 'completed', reservation_id = gen_random_uuid(), reservation_expires_at = NULL
          WHERE workspace_id = $1 AND doc_id = $2 AND key = $3
-           AND reservation_id = $4 AND status = 'pending'"#,
+           AND reservation_id = $4 AND status = 'pending'
+           AND reservation_expires_at > clock_timestamp()"#,
     )
     .bind(workspace_id)
     .bind(doc_id)

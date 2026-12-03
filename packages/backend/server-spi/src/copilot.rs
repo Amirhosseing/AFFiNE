@@ -21,16 +21,37 @@ pub struct CommunityCopilotPolicySpi;
 #[async_trait::async_trait]
 impl CopilotPolicySpi for CommunityCopilotPolicySpi {
   async fn check_copilot_allowed(&self, grant: &AccessGrant, using_byok: bool) -> Result<(), DomainError> {
-    if using_byok && !grant.rights.copilot_byok {
-      return Err(DomainError::Forbidden(
-        "copilot BYOK requires a license with copilot_byok right".into(),
-      ));
+    let clamped = server_types::license::clamp_selfhost_community_grant(grant.clone());
+    if using_byok {
+      if !clamped.rights.copilot_byok {
+        return Err(DomainError::Forbidden(
+          "copilot BYOK requires a license with copilot_byok right".into(),
+        ));
+      }
+      if clamped.limits.seat_limit <= 0 {
+        return Err(DomainError::QuotaExceeded {
+          kind: "copilot",
+          message: "workspace grant is read-only".into(),
+        });
+      }
+      return Ok(());
     }
-    if grant.limits.seat_limit <= 0 {
+    if clamped.limits.seat_limit <= 0 {
       return Err(DomainError::QuotaExceeded {
         kind: "copilot",
         message: "workspace grant is read-only".into(),
       });
+    }
+    let is_selfhost_non_commercial = clamped.tier == server_types::LicenseTier::SelfhostDefault
+      || (!clamped.rights.commercial
+        && matches!(
+          clamped.tier,
+          server_types::LicenseTier::SelfhostTeam | server_types::LicenseTier::SelfhostEnterprise
+        ));
+    if is_selfhost_non_commercial {
+      return Err(DomainError::Forbidden(
+        "workspace license does not include server copilot entitlement".into(),
+      ));
     }
     Ok(())
   }

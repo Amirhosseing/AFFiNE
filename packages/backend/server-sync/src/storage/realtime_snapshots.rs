@@ -798,7 +798,7 @@ mod tests {
           .is_some_and(|p| p.chars().all(|c| c.is_ascii_lowercase() || c == '_')),
         "plan must be lowercase snake_case, got {user_q}"
       );
-      if server_types::license::COMMUNITY_DEFAULT_PUBLIC_KEY.is_some_and(|k| !k.trim().is_empty()) {
+      if server_types::license::community_default_public_key().is_some() {
         assert_eq!(user_q.get("seatLimit"), Some(&serde_json::json!(10)));
         assert_eq!(user_q.get("storageQuota"), Some(&serde_json::json!(107_374_182_400_i64)));
         assert_eq!(

@@ -1,6 +1,7 @@
 //! PostgreSQL 16 integration tests for multipart blob upload, HMAC proxy token
 //! verification, `max_connections = 1` deadlock freedom, `ArcSwap` dynamic
-//! storage hot reload, expired reservation cleanup, and orphan reconciliation.
+//! storage hot reload, expired reservation cleanup, orphan reconciliation, and
+//! the 100 GiB community storage bound on uploads and their completion.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +32,37 @@ impl QuotaGate for GenerousQuotaGate {
     let mut grant = server_types::license::default_selfhost_access_grant();
     grant.limits.blob_limit_bytes = 50 * 1024 * 1024;
     grant.limits.storage_quota_bytes = 100 * 1024 * 1024;
+    grant.limits.seat_limit = 10;
+    Ok(grant)
+  }
+
+  async fn check_seat_admission(
+    &self,
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    _current_active_seats: i32,
+    _adding_seats: i32,
+    now: DateTime<Utc>,
+  ) -> Result<AccessGrant, DomainError> {
+    self.resolve_workspace_grant(tx, workspace_id, now).await
+  }
+}
+
+/// Claims 1 PiB of storage for the non-commercial self-hosted tier, far past
+/// the 100 GiB community bound.
+struct OverClaimedCommunityQuotaGate;
+
+#[async_trait::async_trait]
+impl QuotaGate for OverClaimedCommunityQuotaGate {
+  async fn resolve_workspace_grant(
+    &self,
+    _tx: &mut Transaction<'_, Postgres>,
+    _workspace_id: &str,
+    _now: DateTime<Utc>,
+  ) -> Result<AccessGrant, DomainError> {
+    let mut grant = server_types::license::default_selfhost_access_grant();
+    grant.limits.blob_limit_bytes = 1 << 20;
+    grant.limits.storage_quota_bytes = 1 << 50;
     grant.limits.seat_limit = 10;
     Ok(grant)
   }
@@ -1301,4 +1333,92 @@ fn assetpack_storage_spec_parses_precomp2_option_and_defaults_true() {
     "StorageBackendSpec::from_app_config_json must reject fs precomp2"
   );
   let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn community_storage_bound_rejects_put_and_upload_completion_past_100_gib() {
+  const COMMUNITY_STORAGE_BYTES: i64 = 100 * 1024 * 1024 * 1024;
+  let lease = leased_0275_database();
+  let db_url = lease.url().to_owned();
+  let rt = tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(2)
+    .enable_all()
+    .build()
+    .unwrap();
+  rt.block_on(async move {
+    let db = connect_db(&db_url, 4).await;
+    seed_workspace(&db, "ws-cap").await;
+    // Fifty `i32::MAX` rows leave exactly 50 bytes below the 100 GiB bound.
+    sqlx::query(
+      "INSERT INTO blobs (workspace_id, key, size, mime, status) SELECT 'ws-cap', 'filler-' || g, 2147483647, \
+       'application/octet-stream', 'completed' FROM generate_series(1, 50) AS g",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(COMMUNITY_STORAGE_BYTES - 50 * i64::from(i32::MAX), 50);
+
+    let tmp_dir = std::env::temp_dir().join(format!("affine-cap-test-{}", uuid::Uuid::new_v4()));
+    let fs = LocalFsBlobStorage::new(tmp_dir.to_str().unwrap(), "blobs")
+      .unwrap()
+      .with_proxy_upload("proxy-hmac-secret-key", None);
+    let svc = BlobService::new(db.clone(), Arc::new(fs), Arc::new(OverClaimedCommunityQuotaGate));
+
+    // Reserve a 10-byte direct upload while it still fits (40 bytes left).
+    let plan = svc
+      .init_blob_upload("ws-cap", "late.bin", 10, "text/plain", "http://localhost:3010", 1500, 1024)
+      .await
+      .expect("init late upload");
+    let url = url::Url::parse(plan.upload_url.as_deref().expect("proxy upload url")).unwrap();
+    let query: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let verified = svc
+      .verify_proxy_upload_request(
+        "ws-cap",
+        "late.bin",
+        "text/plain",
+        10,
+        query["expiresAt"].parse().unwrap(),
+        &query["token"],
+      )
+      .await
+      .expect("verify late upload");
+    svc
+      .write_proxy_upload_object(verified, b"0123456789".to_vec())
+      .await
+      .expect("write late upload");
+
+    // (key, size, admitted): the bound admits usage up to exactly 100 GiB and no further.
+    for (key, size, admitted) in [("fits.bin", 40, true), ("over.bin", 1, false)] {
+      let result = svc.put_blob("ws-cap", key, "application/octet-stream", vec![7; size]).await;
+      if admitted {
+        assert!(result.is_ok(), "{key}: {result:?}");
+      } else {
+        assert!(
+          matches!(&result, Err(DomainError::QuotaExceeded { kind: "storage_quota", .. })),
+          "{key}: {result:?}"
+        );
+      }
+    }
+
+    // Usage that grows past the bound after admission blocks the completion.
+    sqlx::query(
+      "INSERT INTO blobs (workspace_id, key, size, mime, status) VALUES ('ws-cap', 'late-growth', 1, 'a/b', 'completed')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let completion = svc.complete_blob_upload("ws-cap", "late.bin", None, None).await;
+    assert!(
+      matches!(&completion, Err(DomainError::QuotaExceeded { kind: "storage_quota", .. })),
+      "completion past the community storage bound must be rejected: {completion:?}"
+    );
+    let late_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs WHERE workspace_id='ws-cap' AND key='late.bin'")
+      .fetch_one(db.pool())
+      .await
+      .unwrap();
+    assert_eq!(late_rows, 0, "the rejected reservation no longer counts against the quota");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    db.pool().close().await;
+  });
 }
