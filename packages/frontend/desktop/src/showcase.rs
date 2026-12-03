@@ -240,6 +240,7 @@ impl DesktopDocStore {
         Self {
             workspaces,
             active_workspace_idx: 0,
+            default_full_width: false,
             directory,
             docs: BTreeMap::new(),
             folder_rows: Vec::new(),
@@ -384,6 +385,7 @@ impl DesktopDocStore {
                     "Side-by-side Page and Edgeless panes share the same live CRDT PageDocSession."
                         .into(),
                 default_mode: DocMode::Page,
+                page_width: None,
                 tags: vec!["rust".into(), "architecture".into()],
                 is_favorite: true,
                 trashed: false,
@@ -421,6 +423,7 @@ impl DesktopDocStore {
                 title: "Offline Sync Protocol v1".into(),
                 summary: "SQLite storage contract and physical isolation between <spaceId>.db and local drafts.".into(),
                 default_mode: DocMode::Page,
+                page_width: None,
                 tags: vec!["rust".into(), "release".into()],
                 is_favorite: true,
                 trashed: false,
@@ -476,6 +479,7 @@ impl DesktopDocStore {
                 summary: "Edgeless whiteboard diagram of desktop shell modules and CRDT pipelines."
                     .into(),
                 default_mode: DocMode::Edgeless,
+                page_width: None,
                 tags: vec!["design".into(), "architecture".into()],
                 is_favorite: false,
                 trashed: false,
@@ -572,6 +576,7 @@ impl DesktopDocStore {
                     "Daily journal tracking Split View verification and desktop gallery audit."
                         .into(),
                 default_mode: DocMode::Page,
+                page_width: None,
                 tags: vec!["journal".into()],
                 is_favorite: false,
                 trashed: false,
@@ -603,6 +608,7 @@ impl DesktopDocStore {
                     "Archived migration notes queued in Trash for restore or permanent deletion."
                         .into(),
                 default_mode: DocMode::Page,
+                page_width: None,
                 tags: vec!["release".into()],
                 is_favorite: false,
                 trashed: true,

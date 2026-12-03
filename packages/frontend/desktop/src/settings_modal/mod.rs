@@ -10,6 +10,7 @@ use ui::{
 };
 use ui_tokens::{FONT_SANS, ThemeMode};
 
+pub(crate) use controls::page_width_picker;
 use controls::{button, navigation, scroll_area};
 use pages::Page;
 
@@ -374,6 +375,209 @@ mod tests {
                 app.click_point(point(px(4.0), px(4.0)));
                 app.shell(|view, _, _| assert_eq!(view.state.modal, None));
             }
+        }
+    }
+
+    #[test]
+    fn editor_page_width_prefers_document_overrides_in_single_and_split_views() {
+        use crate::doc_store::PageWidth;
+
+        let app = Session::new(1280, 800, ThemeMode::Light);
+        const DOC: &str = "doc-arch";
+        app.shell(|shell, _, cx| {
+            shell
+                .state
+                .navigate_active_pane(DesktopRoute::Doc(DOC.into()));
+            cx.notify();
+        });
+        app.window.request_frame();
+        app.click(Page::Editor.id());
+        let widths = |wide| {
+            app.shell(|shell, _, cx| {
+                shell
+                    .state
+                    .split
+                    .panes
+                    .iter()
+                    .map(|pane| {
+                        let editor = shell
+                            .editor_host()
+                            .pane_entity(pane.id)
+                            .expect("pane editor");
+                        let editor = editor.read(cx);
+                        assert_eq!(editor.is_current_page_full_width(), wide);
+                        editor.flow_layout().expect("page layout").width
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let standard = widths(false)[0];
+        app.click("desktop.settings.page_width.full");
+        assert!(widths(true)[0] > standard);
+        app.click("desktop.settings.close");
+
+        app.click("desktop.topbar.more");
+        app.click("desktop.header.menu.full_width");
+        assert_eq!(widths(false), [standard]);
+        app.click("desktop.topbar.more");
+        app.click("desktop.header.menu.split");
+        assert_eq!(widths(false).len(), 2);
+
+        app.click("desktop.pane.1.topbar.more");
+        app.click("desktop.header.menu.doc_info");
+        app.click("desktop.header.info.page_width.full");
+        assert_eq!(widths(true).len(), 2);
+        app.click("desktop.header.dialog.close");
+
+        app.shell(|shell, _, cx| {
+            shell.state.inspector_tab = Some(crate::DocInspectorTab::Info);
+            cx.notify();
+        });
+        app.window.request_frame();
+        app.click("desktop.inspector.page_width.standard");
+        assert_eq!(widths(false).len(), 2);
+
+        app.shell(|shell, _, cx| {
+            shell.state.open_settings();
+            cx.notify();
+        });
+        app.window.request_frame();
+        app.click(Page::Editor.id());
+        for (button, default) in [("standard", false), ("full", true)] {
+            app.click(&format!("desktop.settings.page_width.{button}"));
+            app.shell(|shell, _, _| {
+                assert_eq!(shell.state.full_width_layout(), default);
+                assert_eq!(
+                    shell.state.store.get_doc(DOC).unwrap().meta.page_width,
+                    Some(PageWidth::Standard)
+                );
+            });
+            assert_eq!(widths(false).len(), 2);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn changing_theme_in_another_tab_preserves_saved_default_page_width() {
+        use crate::{quick_search::QuickCommandId, wasm_entry::TEST_PAGE_WIDTH};
+
+        let tab_a = Session::new(1280, 800, ThemeMode::Light);
+        let tab_b = Session::new(1280, 800, ThemeMode::Light);
+        for tab in [&tab_a, &tab_b] {
+            tab.shell(|shell, _, _| assert!(!shell.state.full_width_layout()));
+        }
+        tab_a.click(Page::Editor.id());
+        tab_a.click("desktop.settings.page_width.full");
+        let stored_width = || TEST_PAGE_WIDTH.with_borrow(Clone::clone);
+        assert_eq!(stored_width().as_deref(), Some("true"));
+
+        tab_b.shell(|shell, window, cx| {
+            shell.run_search_command(QuickCommandId::ToggleTheme, window, cx);
+            assert_eq!(shell.state.theme, ThemeMode::Dark);
+            assert!(!shell.state.full_width_layout());
+        });
+        assert_eq!(stored_width().as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn header_menu_actions_and_visibility_follow_document_and_view_mode() {
+        use crate::{DocInspectorTab, split_view::DocViewMode};
+
+        use ui::PlatformWindow as _;
+
+        let app = Session::new(1280, 800, ThemeMode::Dark);
+        let show = |route| {
+            app.shell(|shell, _, cx| {
+                shell.state.close_modal();
+                shell.state.navigate_active_pane(route);
+                cx.notify();
+            });
+            app.window.request_frame();
+            app.click("desktop.topbar.more");
+        };
+        let has = |id: &str| {
+            app.shell(|_, window, _| {
+                window
+                    .frame_snapshot()
+                    .elements
+                    .contains_key(&format!("desktop.header.menu.{id}"))
+            })
+        };
+        let label = |id: &str| {
+            app.shell(|_, window, _| {
+                window.frame_snapshot().elements[&format!("desktop.header.menu.{id}")]
+                    .text
+                    .clone()
+            })
+        };
+        const DOC: &str = "doc-arch";
+        show(DesktopRoute::Doc(DOC.into()));
+        for id in ["rename", "duplicate", "new_tab", "full_width", "toc"] {
+            assert!(has(id), "{id}");
+        }
+        app.click("desktop.header.menu.rename");
+        let mut window = app.window.clone();
+        let mut input = window.take_input_handler().expect("focused title editor");
+        input.replace_text_in_range(None, "New title");
+        window.set_input_handler(input);
+        app.app.update(|cx| {
+            ui::AnyWindowHandle::from(app.handle)
+                .update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(ui::Keystroke::parse("enter").unwrap(), cx);
+                })
+                .expect("desktop window");
+        });
+        app.window.request_frame();
+        app.shell(|shell, _, _| {
+            assert_eq!(
+                shell.state.store.get_doc(DOC).unwrap().meta.title,
+                "New title"
+            );
+        });
+
+        app.click("desktop.topbar.more");
+        assert_eq!(label("switch_mode").as_deref(), Some("Convert to Edgeless"));
+        app.click("desktop.header.menu.switch_mode");
+        app.shell(|shell, _, _| {
+            assert_eq!(
+                shell.state.store.get_doc(DOC).unwrap().meta.default_mode,
+                DocMode::Edgeless
+            );
+            assert_eq!(
+                shell.state.split.active().active_mode(),
+                DocViewMode::Edgeless
+            );
+        });
+        app.click("desktop.topbar.more");
+        assert!(!has("full_width"));
+        assert!(!has("toc"));
+        assert_eq!(label("switch_mode").as_deref(), Some("Convert to Page"));
+        app.click("desktop.header.menu.switch_mode");
+        app.click("desktop.topbar.more");
+        app.click("desktop.header.menu.toc");
+        app.shell(|shell, _, _| {
+            assert_eq!(shell.state.inspector_tab, Some(DocInspectorTab::Outline));
+            assert_eq!(shell.state.split.active().active_mode(), DocViewMode::Page);
+        });
+
+        let original_tab = app.shell(|shell, _, _| shell.state.split.active().active_tab().id);
+        app.click("desktop.topbar.more");
+        app.click("desktop.header.menu.new_tab");
+        app.shell(|shell, _, _| {
+            assert_ne!(shell.state.split.active().active_tab().id, original_tab);
+            assert_eq!(
+                shell.state.split.active().active_route().doc_id(),
+                Some(DOC)
+            );
+        });
+
+        let journal = app.shell(|shell, _, _| shell.state.store.journal_docs()[0].id.clone());
+        show(DesktopRoute::Doc(journal));
+        for id in ["rename", "duplicate"] {
+            assert!(!has(id), "{id}");
+        }
+        for id in ["switch_mode", "full_width", "toc"] {
+            assert!(has(id), "{id}");
         }
     }
 

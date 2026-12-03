@@ -9,7 +9,7 @@ use affine_store::{
 use anyhow::{Context as _, Result};
 use blocksuite_playground_doc::session::PageDocSession;
 
-use super::{DesktopDocMeta, DocHydrationState, LiveDocEntry};
+use super::{DesktopDocMeta, DocHydrationState, LiveDocEntry, PageWidth};
 
 /// Directory, document entries, and folder rows of a stored workspace.
 pub(crate) struct LoadedWorkspace {
@@ -61,6 +61,7 @@ pub(crate) fn load_workspace(db: WorkspaceDb, client_id: u64) -> Result<LoadedWo
             },
             summary: String::new(),
             default_mode: DocMode::from_wire(props.and_then(|p| p.primary_mode.as_deref())),
+            page_width: PageWidth::from_wire(props.and_then(|p| p.page_width.as_deref())),
             tags: page.tags.clone(),
             is_favorite: props
                 .and_then(|p| p.custom_fields.get("favorite"))

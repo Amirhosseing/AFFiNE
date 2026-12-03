@@ -18,6 +18,8 @@ use crate::{
     split_view::{DesktopRoute, DocViewMode, SplitLayout},
 };
 
+mod doc_width;
+
 /// Active tab of the right inspector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocInspectorTab {
@@ -285,104 +287,6 @@ impl DesktopAppState {
         };
     }
 
-    /// Whether this workspace contains a document that can be opened outside Trash.
-    pub fn is_openable_doc(&self, doc_id: &str) -> bool {
-        is_openable_doc(&self.store, doc_id)
-    }
-
-    pub(crate) fn openable_doc_mode(&self, doc_id: &str) -> Option<DocViewMode> {
-        if !self.is_openable_doc(doc_id) {
-            return None;
-        }
-        self.store
-            .get_doc(doc_id)
-            .map(|entry| match entry.meta.default_mode {
-                DocMode::Page => DocViewMode::Page,
-                DocMode::Edgeless => DocViewMode::Edgeless,
-            })
-    }
-
-    pub(crate) fn reconcile_doc_routes(&mut self) {
-        if self
-            .peek_view
-            .doc_id
-            .as_deref()
-            .is_some_and(|id| !self.is_openable_doc(id))
-        {
-            self.peek_view.close();
-        }
-        let revision = self.store.derived.meta_rev;
-        if self.doc_routes_revision != Some(revision) {
-            let scope = self.current_scope();
-            self.split
-                .retain_doc_routes(&scope, |id| is_openable_doc(&self.store, id));
-            self.doc_routes_revision = Some(revision);
-        }
-        for index in 0..self.split.panes.len() {
-            let pane = &self.split.panes[index];
-            if pane.active_route() == &DesktopRoute::Journals
-                && let Some(id) = self
-                    .journal_doc_id(self.journal_date(pane))
-                    .map(str::to_owned)
-            {
-                self.open_journal_doc(index, id, true);
-            }
-        }
-    }
-
-    pub fn navigate_active_pane(&mut self, route: DesktopRoute) {
-        if route == DesktopRoute::Journals {
-            self.select_journal_date(&self.today_date.clone());
-            return;
-        }
-        let mode = if let Some(doc_id) = route.doc_id() {
-            let Some(mode) = self.openable_doc_mode(doc_id) else {
-                return;
-            };
-            Some(mode)
-        } else {
-            None
-        };
-        let scope = self.current_scope();
-        self.split.active_mut().navigate(scope, route, mode);
-    }
-
-    pub fn open_doc_in_active_pane(&mut self, doc_id: &str) {
-        self.open_doc_in_active_pane_with_mode(doc_id, None);
-    }
-
-    pub fn open_doc_in_active_pane_with_mode(
-        &mut self,
-        doc_id: &str,
-        prefer_mode: Option<DocViewMode>,
-    ) {
-        let Some(default_mode) = self.openable_doc_mode(doc_id) else {
-            return;
-        };
-        let mode = prefer_mode.unwrap_or(default_mode);
-        let scope = self.current_scope();
-        let route = DesktopRoute::Doc(doc_id.to_string());
-        if self.web_chrome || self.split.active_pane != 0 {
-            self.split.active_mut().navigate(scope, route, Some(mode));
-        } else {
-            self.split.active_mut().open_tab(scope, route, mode);
-            self.split.sync_app_tab();
-            self.split.focus_pane(0);
-        }
-    }
-
-    pub fn open_doc_in_split(&mut self, doc_id: &str) {
-        if let Some(mode) = self.openable_doc_mode(doc_id) {
-            self.open_doc_in_split_with_mode(doc_id.to_owned(), mode);
-        }
-    }
-
-    pub(crate) fn open_app_tab(&mut self, mode: DocViewMode) {
-        let scope = self.current_scope();
-        self.split.panes[0].push_tab(scope, DesktopRoute::AllDocs, mode);
-        self.split.sync_app_tab();
-    }
-
     pub(crate) fn duplicate_header_doc(&mut self, doc_id: &str) -> Option<String> {
         use affine_client::ClientError;
         use affine_store::directory::{CreateDocId, CreateDocRequest, DocId};
@@ -418,6 +322,7 @@ impl DesktopAppState {
         meta.is_favorite = false;
         meta.journal_date = None;
         meta.tags.clear();
+        meta.page_width = None;
         meta.updated_at_ms = now;
         let update = page.encode_update_v1().ok()?;
         let request = CreateDocRequest {
@@ -1029,6 +934,7 @@ mod tests {
                 title: "Initial Title".into(),
                 summary: String::new(),
                 default_mode: DocMode::Page,
+                page_width: None,
                 tags: Vec::new(),
                 is_favorite: false,
                 trashed: false,

@@ -16,6 +16,7 @@ use super::{
 use crate::{
     CLOSE_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette,
     doc_store::{DesktopDocMeta, DesktopDocStore},
+    settings_modal::page_width_picker,
     workbench::DesktopShellView,
 };
 
@@ -183,7 +184,29 @@ impl RenderOnce for Properties {
                 div().child(display_time(Some(meta.updated_at_ms))),
                 palette,
             ))
-            .child(property("Tags", tags, palette));
+            .child(property("Tags", tags, palette))
+            .child(
+                property(
+                    "Page width",
+                    page_width_picker(
+                        &self.shell,
+                        &self.doc,
+                        &self.workspace,
+                        (
+                            [
+                                "desktop.inspector.page_width.standard",
+                                "desktop.inspector.page_width.full",
+                            ],
+                            self.parent_snapshot,
+                        ),
+                        state_ref.state.effective_page_full_width(&self.doc),
+                        writable,
+                        palette,
+                    ),
+                    palette,
+                )
+                .items_center(),
+            );
         if self.padding > 0.0 {
             properties = properties.p(px(self.padding));
         }
@@ -499,8 +522,9 @@ fn property(label: &'static str, value: Div, palette: DesktopPalette) -> Div {
         .text_size(px(13.0))
         .child(
             div()
-                .w(px(60.0))
+                .w(px(76.0))
                 .flex_shrink(0.0)
+                .whitespace_nowrap()
                 .text_color(palette.text_muted)
                 .child(label),
         )

@@ -276,6 +276,33 @@ extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+const FULL_WIDTH_LAYOUT_KEY: &str = "affine.desktop.fullWidthLayout";
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = window, js_name = open)]
+    pub(crate) fn open_document_tab(url: &str, target: &str, features: &str);
+
+    #[wasm_bindgen(js_namespace = ["globalThis", "localStorage"], js_name = getItem, catch)]
+    fn get_storage_item(key: &str) -> Result<Option<String>, wasm_bindgen::JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["globalThis", "localStorage"], js_name = setItem, catch)]
+    fn set_storage_item(key: &str, value: &str) -> Result<(), wasm_bindgen::JsValue>;
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn save_full_width_layout(full_width: bool) {
+    let _ = set_storage_item(FULL_WIDTH_LAYOUT_KEY, &full_width.to_string());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_full_width_layout(_full_width: bool) {
+    #[cfg(test)]
+    tests::store_test_page_width(_full_width);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn system_theme(dark: bool) -> ThemeMode {
     if dark {
         ThemeMode::Dark
@@ -349,7 +376,7 @@ pub fn wasm_desktop_main(
     let stored = store
         .as_ref()
         .map(|store| store.stored_workspaces(&web_desktop_workspace_ids()));
-    let (state, local) = match options.build_state(stored.as_ref(), now_ms) {
+    let (mut state, local) = match options.build_state(stored.as_ref(), now_ms) {
         Ok((state, sessions)) => {
             let local = store.map(|store| {
                 // Read the startup bytes before JavaScript releases them. Graphics start later.
@@ -371,6 +398,13 @@ pub fn wasm_desktop_main(
             (state, None)
         }
     };
+    state.set_full_width_layout(matches!(
+        get_storage_item(FULL_WIDTH_LAYOUT_KEY)
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("true")
+    ));
     let platform = std::rc::Rc::new(ui::WebPlatform::new(false));
     ui::Application::with_platform(platform).run(move |cx| {
         if let Err(err) = crate::register_desktop_fonts(cx) {
@@ -424,6 +458,11 @@ pub fn wasm_desktop_main(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn store_test_page_width(full_width: bool) {
+        super::TEST_PAGE_WIDTH.with_borrow_mut(|value| *value = Some(full_width.to_string()));
+    }
+
     use super::*;
 
     #[test]
@@ -451,4 +490,11 @@ mod tests {
         second.set_system_theme(ThemeMode::Light);
         assert_eq!(second.theme, ThemeMode::Light);
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_PAGE_WIDTH: std::cell::RefCell<Option<String>> = const {
+        std::cell::RefCell::new(None)
+    };
 }

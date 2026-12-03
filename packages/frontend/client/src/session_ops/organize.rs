@@ -98,6 +98,31 @@ impl WorkspaceSession {
         Ok(())
     }
 
+    /// Set the page width override and queue the table update for sync and storage.
+    pub fn set_doc_page_width(
+        &mut self,
+        doc_id: &str,
+        page_width: &str,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        self.set_doc_property(doc_id, "pageWidth", Some(Value::from(page_width)), now_ms)
+    }
+
+    /// Set the document's primary mode and queue the table update for sync and storage.
+    pub fn set_doc_primary_mode(
+        &mut self,
+        doc_id: &str,
+        primary_mode: &str,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        self.set_doc_property(
+            doc_id,
+            "primaryMode",
+            Some(Value::from(primary_mode)),
+            now_ms,
+        )
+    }
+
     fn set_doc_property(
         &mut self,
         doc_id: &str,
@@ -252,6 +277,50 @@ fn subtree_row_ids(rows: &[FolderRow], folder_id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "cloud-sync")]
+    #[test]
+    fn document_display_properties_stamp_writes_and_skip_equal_values() {
+        use crate::{EditorDocMode, HostKind, session_ops::RowProof};
+
+        let mut session = WorkspaceSession::new(
+            "workspace",
+            "user",
+            1,
+            HostKind::Native,
+            "server",
+            "https://example.com",
+            1_000,
+        )
+        .unwrap();
+        let (doc, _) = session
+            .create_document("Page", EditorDocMode::Page, None, 1_010)
+            .unwrap();
+        let id = doc.id.as_str();
+        session.drain_stamped_persist_updates();
+
+        type SetProperty = fn(&mut WorkspaceSession, &str, &str, i64) -> ClientResult<bool>;
+        let setters: [SetProperty; 3] = [
+            WorkspaceSession::set_doc_page_width,
+            WorkspaceSession::set_doc_page_width,
+            WorkspaceSession::set_doc_primary_mode,
+        ];
+        let table = WorkspaceDbTableName::DocProperties.local_doc_id();
+        for (set, value) in setters
+            .into_iter()
+            .zip(["fullWidth", "standard", "edgeless"])
+        {
+            assert!(set(&mut session, id, value, 1_020).unwrap());
+            let writes = session.drain_stamped_persist_updates();
+            let [(update, stamp)] = writes.as_slice() else {
+                panic!("Expected one table update, got {}", writes.len());
+            };
+            assert_eq!(update.doc_id, table);
+            assert!(matches!(stamp.proof, RowProof::Pushed(_)));
+            assert!(!set(&mut session, id, value, 1_030).unwrap());
+            assert_eq!(session.pending_persist_count(), 0);
+        }
+    }
 
     fn row(id: &str, parent_id: Option<&str>, folder_type: &str) -> FolderRow {
         FolderRow {

@@ -62,6 +62,14 @@ pub(crate) fn render_pane_content(
                     .into_any_element();
             };
 
+            let effective_full_width = store.effective_page_full_width(&doc_id);
+            if entity.read(cx).is_current_page_full_width() != effective_full_width {
+                entity.update(cx, |editor, cx| {
+                    editor.set_page_full_width(doc_id.as_str(), effective_full_width);
+                    cx.notify();
+                });
+            }
+
             let outline_rail = (show_outline_rail && pane.active_mode() == DocViewMode::Page)
                 .then(|| {
                     render_outline_rail(

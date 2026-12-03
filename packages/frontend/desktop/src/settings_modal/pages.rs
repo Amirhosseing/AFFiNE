@@ -93,23 +93,42 @@ impl SettingsModal {
             Page::Editor => (
                 "Editor settings",
                 "Preferences for creating and editing documents",
-                vec![control_section(
-                    "General",
-                    "New Doc Default Mode",
-                    "Choose how new documents open.",
-                    picker(
-                        &self.shell,
+                vec![
+                    control_section(
+                        "General",
+                        "New Doc Default Mode",
+                        "Choose how new documents open.",
+                        picker(
+                            &self.shell,
+                            palette,
+                            [
+                                ("desktop.settings.mode.page", "Page", PageMode),
+                                ("desktop.settings.mode.edgeless", "Edgeless", Edgeless),
+                            ],
+                            new_doc_default_mode(self.shell.read(app).state()),
+                            |state, mode| state.default_doc_mode = mode,
+                        ),
+                        stacked,
                         palette,
-                        [
-                            ("desktop.settings.mode.page", "Page", PageMode),
-                            ("desktop.settings.mode.edgeless", "Edgeless", Edgeless),
-                        ],
-                        new_doc_default_mode(self.shell.read(app).state()),
-                        |state, mode| state.default_doc_mode = mode,
                     ),
-                    stacked,
-                    palette,
-                )],
+                    control_section(
+                        "Page",
+                        "Default page width",
+                        "Choose the default width for pages.",
+                        picker(
+                            &self.shell,
+                            palette,
+                            [
+                                ("desktop.settings.page_width.standard", "Standard", false),
+                                ("desktop.settings.page_width.full", "Full width", true),
+                            ],
+                            self.shell.read(app).state().full_width_layout(),
+                            crate::DesktopAppState::set_full_width_layout,
+                        ),
+                        stacked,
+                        palette,
+                    ),
+                ],
             ),
             Page::Shortcuts => (
                 "Keyboard shortcuts",

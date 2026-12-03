@@ -13,6 +13,8 @@ use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
     workspace_db::{FolderRow, WorkspaceDb},
 };
+use serde::{Deserialize, Serialize};
+
 use blocksuite_playground_doc::{
     read::PageSnapshot, session::PageDocSession, try_random_client_id,
 };
@@ -84,6 +86,32 @@ impl DesktopCollection {
     }
 }
 
+/// The width override stored in a document's workspace properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageWidth {
+    #[serde(rename = "standard")]
+    Standard,
+    #[serde(rename = "fullWidth")]
+    Full,
+}
+
+impl PageWidth {
+    pub fn from_wire(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("standard") => Some(Self::Standard),
+            Some("fullWidth") => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Full => "fullWidth",
+        }
+    }
+}
+
 /// Projected desktop metadata for a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopDocMeta {
@@ -91,6 +119,7 @@ pub struct DesktopDocMeta {
     pub title: String,
     pub summary: String,
     pub default_mode: DocMode,
+    pub page_width: Option<PageWidth>,
     pub tags: Vec<String>,
     pub is_favorite: bool,
     pub trashed: bool,
@@ -171,6 +200,7 @@ impl WorkspaceBucket {
 pub struct DesktopDocStore {
     pub workspaces: Vec<DesktopWorkspace>,
     pub active_workspace_idx: usize,
+    pub(crate) default_full_width: bool,
     pub directory: WorkspaceDirectory,
     pub docs: BTreeMap<String, LiveDocEntry>,
     pub folder_rows: Vec<FolderRow>,
@@ -458,6 +488,7 @@ mod hydration;
 mod load;
 mod mutations;
 mod navigation;
+mod properties;
 #[cfg(test)]
 pub(crate) use navigation::tests::LocalUpdates;
 mod skeleton;

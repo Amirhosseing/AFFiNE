@@ -205,6 +205,7 @@ impl DesktopDocStore {
                 title,
                 summary: NEW_DOC_SUMMARY.into(),
                 default_mode: mode,
+                page_width: None,
                 tags,
                 is_favorite: false,
                 trashed: false,

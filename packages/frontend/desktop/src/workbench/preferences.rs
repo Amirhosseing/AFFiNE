@@ -3,7 +3,7 @@
 use affine_store::directory::DocMode;
 
 use super::DesktopShellView;
-use crate::state::ThemePreference;
+use crate::{doc_store::PageWidth, state::ThemePreference};
 
 impl DesktopShellView {
     #[cfg(target_arch = "wasm32")]
@@ -17,6 +17,18 @@ impl DesktopShellView {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = before;
         #[cfg(target_arch = "wasm32")]
+        self.save_host_preferences(before);
+    }
+
+    pub(crate) fn save_full_width_preference(&self, before: bool) {
+        let full_width = self.state.full_width_layout();
+        if full_width != before {
+            crate::wasm_entry::save_full_width_layout(full_width);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn save_host_preferences(&self, before: (DocMode, ThemePreference)) {
         if let Some(host) = &self.web_host {
             let mode = self.state.default_doc_mode;
             let theme = self.state.theme_preference;
@@ -39,6 +51,25 @@ impl DesktopShellView {
                 host.save_preferences(mode, theme);
             }
         }
+    }
+
+    pub(crate) fn apply_doc_page_width(
+        &mut self,
+        doc_id: &str,
+        width: PageWidth,
+        cx: &mut ui::Context<Self>,
+    ) {
+        self.sync_editors(cx);
+        if self.state.store.set_doc_page_width(doc_id, width) {
+            self.flush_persistence();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn flush_persistence(&mut self) {
+        self.save_local_workspaces();
+        #[cfg(not(target_family = "wasm"))]
+        let _ = self.save_connected_workspace();
     }
 
     #[cfg(target_arch = "wasm32")]

@@ -96,7 +96,7 @@ impl DesktopShellView {
         Ok(())
     }
 
-    fn save_connected_workspace(&self) -> ClientResult<()> {
+    pub(super) fn save_connected_workspace(&self) -> ClientResult<()> {
         if let Some(connection) = &self.connection {
             (connection.save)()?;
         }

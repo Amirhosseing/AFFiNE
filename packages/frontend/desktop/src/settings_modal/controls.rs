@@ -9,7 +9,10 @@ use ui::{
 };
 
 use super::{MODAL_ID, Page, SIDEBAR_WIDTH};
-use crate::{DesktopAppState, DesktopFlexExt, DesktopPalette, workbench::DesktopShellView};
+use crate::{
+    DesktopAppState, DesktopFlexExt, DesktopPalette, doc_store::PageWidth,
+    workbench::DesktopShellView,
+};
 
 pub(super) fn scroll_area(
     id: &'static str,
@@ -228,12 +231,50 @@ pub(super) fn picker<T: Copy + PartialEq + 'static>(
     segmented(
         choices.into_iter().map(|(id, label, value)| {
             let shell: WeakEntity<DesktopShellView> = shell.downgrade();
-            segment(id, label, selected == value, palette).on_click(move |_, _, app| {
+            segment(id, label, selected == value, true, palette).on_click(move |_, _, app| {
                 let _ = shell.update(app, |view, cx| {
                     let before = (view.state.default_doc_mode, view.state.theme_preference);
+                    let before_full_width = view.state.full_width_layout();
                     apply(&mut view.state, value);
                     view.save_preferences(before);
+                    view.save_full_width_preference(before_full_width);
                     cx.notify();
+                });
+            })
+        }),
+        palette,
+    )
+}
+
+pub(crate) fn page_width_picker(
+    shell: &Entity<DesktopShellView>,
+    doc_id: &str,
+    workspace: &str,
+    ids: ([&'static str; 2], Option<&'static str>),
+    full_width: bool,
+    writable: bool,
+    palette: DesktopPalette,
+) -> Div {
+    let ([standard, full], parent) = ids;
+    segmented(
+        [
+            (standard, "Standard", PageWidth::Standard),
+            (full, "Full width", PageWidth::Full),
+        ]
+        .map(|(id, label, width)| {
+            let selected = (width == PageWidth::Full) == full_width;
+            let item = segment(id, label, selected, writable, palette).snapshot(id, parent);
+            if !writable {
+                return item;
+            }
+            let shell = shell.downgrade();
+            let doc_id = doc_id.to_owned();
+            let workspace = workspace.to_owned();
+            item.on_click(move |_, _, app| {
+                let _ = shell.update(app, |shell, cx| {
+                    if shell.state.store.active_workspace().id == workspace {
+                        shell.apply_doc_page_width(&doc_id, width, cx);
+                    }
                 });
             })
         }),
@@ -382,19 +423,24 @@ fn segment(
     id: &'static str,
     label: &'static str,
     selected: bool,
+    writable: bool,
     palette: DesktopPalette,
 ) -> Stateful<Div> {
     let fill = palette
         .bg_elevated
         .opacity(if selected { 1.0 } else { 0.0 });
-    button(id)
+    let item = button(id)
         .flex_1()
         .justify_center()
         .bg(fill)
-        .hover(move |style| style.bg(if selected { fill } else { palette.bg_hover }))
         .h(px(28.0))
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_primary)
-        .child(label)
+        .child(label);
+    if writable {
+        item.hover(move |style| style.bg(if selected { fill } else { palette.bg_hover }))
+    } else {
+        item.cursor(ui::CursorStyle::Arrow).opacity(0.6)
+    }
 }

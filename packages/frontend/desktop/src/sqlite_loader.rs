@@ -420,6 +420,7 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
             synced: true,
         }],
         active_workspace_idx: 0,
+        default_full_width: false,
         directory,
         docs,
         folder_rows,
@@ -558,7 +559,7 @@ mod tests {
         assert_eq!(stats1.pending_writebacks, 0);
         assert!(store1.get_doc("doc-1").is_some());
         assert!(store1.get_doc("doc-2").is_none());
-        assert_readonly_editor(store1);
+        assert_readonly_editor_and_header(store1);
 
         // 3. External writer opens the same file in WAL mode and writes doc-2 WITHOUT checkpointing.
         ws_db
@@ -649,7 +650,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    fn assert_readonly_editor(store: DesktopDocStore) {
+    fn assert_readonly_editor_and_header(store: DesktopDocStore) {
         use ui_tokens::ThemeMode;
 
         let state =
@@ -666,6 +667,75 @@ mod tests {
                     let editor = shell.editor_host().pane_entity(pane.id).unwrap();
                     assert!(editor.read(cx).page_readonly());
                     assert!(editor.read(cx).edgeless_readonly());
+                })
+                .unwrap();
+        });
+        let click = |id: &str| {
+            let at = app.update(|app| {
+                handle
+                    .update(app, |_, window, _| {
+                        let bounds = window.frame_snapshot().elements[id].bounds;
+                        ui::point(
+                            ui::px(bounds.x + bounds.width / 2.0),
+                            ui::px(bounds.y + bounds.height / 2.0),
+                        )
+                    })
+                    .unwrap()
+            });
+            window.simulate_click(at);
+            window.request_frame();
+            platform.run_until_parked();
+        };
+        click("desktop.topbar.more");
+        app.update(|app| {
+            handle
+                .update(app, |_, window, _| {
+                    for id in [
+                        "rename",
+                        "switch_mode",
+                        "full_width",
+                        "duplicate",
+                        "trash",
+                        "favorite",
+                    ] {
+                        let row =
+                            &window.frame_snapshot().elements[&format!("desktop.header.menu.{id}")];
+                        assert!(!row.interactive, "{id}");
+                    }
+                })
+                .unwrap();
+        });
+        click("desktop.header.menu.doc_info");
+        app.update(|app| {
+            handle
+                .update(app, |shell, window, _| {
+                    let doc = shell
+                        .state
+                        .split
+                        .active()
+                        .active_route()
+                        .doc_id()
+                        .unwrap()
+                        .to_owned();
+                    let frame = window.frame_snapshot();
+                    for width in ["standard", "full"] {
+                        assert!(
+                            !frame.elements[&format!("desktop.header.info.page_width.{width}")]
+                                .interactive
+                        );
+                    }
+                    assert!(
+                        !shell
+                            .state
+                            .store
+                            .set_doc_page_width(&doc, crate::doc_store::PageWidth::Full)
+                    );
+                    assert!(
+                        !shell
+                            .state
+                            .store
+                            .set_doc_default_mode(&doc, DocMode::Edgeless)
+                    );
                 })
                 .unwrap();
         });
@@ -869,7 +939,7 @@ mod tests {
                     primary_mode: Some("edgeless".into()),
                     edgeless_color_theme: None,
                     journal: Some("2026-11-28".into()),
-                    page_width: None,
+                    page_width: Some("fullWidth".into()),
                     is_template: None,
                     integration_type: None,
                     created_by: None,
@@ -922,6 +992,7 @@ mod tests {
         );
         let doc = store.get_doc("doc-edgeless-journal").unwrap();
         assert_eq!(doc.meta.default_mode, DocMode::Edgeless);
+        assert_eq!(doc.meta.page_width, Some(crate::doc_store::PageWidth::Full));
         assert_eq!(doc.meta.journal_date.as_deref(), Some("2026-11-28"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
