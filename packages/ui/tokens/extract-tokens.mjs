@@ -128,6 +128,9 @@ const CORE_ICONS = [
   ['STOP_AI', 'StopAiIcon'],
   ['EXPAND_CLOSE', 'ExpandCloseIcon'],
   ['PRESENTATION', 'PresentationIcon'],
+  // Document properties
+  ['NUMBER', 'NumberIcon'],
+  ['DATE_TIME', 'DateTimeIcon'],
 ];
 
 /**
@@ -1130,6 +1133,8 @@ mod tests {
         assert_eq!(icon_by_name("StopAiIcon"), Some(&STOP_AI));
         assert_eq!(icon_by_name("ExpandCloseIcon"), Some(&EXPAND_CLOSE));
         assert_eq!(icon_by_name("PresentationIcon"), Some(&PRESENTATION));
+        assert_eq!(icon_by_name("NumberIcon"), Some(&NUMBER));
+        assert_eq!(icon_by_name("DateTimeIcon"), Some(&DATE_TIME));
     }
 
     #[test]

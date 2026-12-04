@@ -70,11 +70,8 @@ impl WorkspaceSession {
     pub fn custom_property_definitions(db: &WorkspaceDb) -> Vec<DocCustomPropertyInfoRow> {
         let mut rows = db
             .db_table(INFO)
-            .and_then(|table| table.list_rows::<Value>().ok())
-            .into_iter()
-            .flatten()
-            .filter_map(|row| serde_json::from_value::<DocCustomPropertyInfoRow>(row).ok())
-            .collect::<Vec<_>>();
+            .and_then(|table| table.list_rows::<DocCustomPropertyInfoRow>().ok())
+            .unwrap_or_default();
         rows.sort_by(|a, b| (&a.index, &a.id).cmp(&(&b.index, &b.id)));
         rows
     }
@@ -83,16 +80,25 @@ impl WorkspaceSession {
         db: &WorkspaceDb,
         doc_id: &str,
     ) -> Vec<(DocCustomPropertyInfoRow, String)> {
-        let values = db
+        let definitions = Self::custom_property_definitions(db);
+        let Some(values) = db
             .db_table(VALUES)
-            .and_then(|table| table.get_raw_row(doc_id));
-        Self::custom_property_definitions(db)
+            .and_then(|table| table.get_raw_row(doc_id))
+        else {
+            return definitions
+                .into_iter()
+                .map(|row| (row, String::new()))
+                .collect();
+        };
+        let mut field = String::with_capacity("custom:".len() + 32);
+        field.push_str("custom:");
+        definitions
             .into_iter()
             .map(|row| {
-                let field = format!("custom:{}", row.id);
+                field.truncate("custom:".len());
+                field.push_str(&row.id);
                 let value = values
-                    .as_ref()
-                    .and_then(|values| values.get(&field))
+                    .get(&field)
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
@@ -312,5 +318,68 @@ mod tests {
             WorkspaceSession::custom_property_rows(&reopened, "doc")[0].1,
             expected
         );
+    }
+
+    #[test]
+    fn custom_property_queries_skip_corrupt_and_deleted_rows_and_sort_deterministically() {
+        let mut db = WorkspaceDb::new("workspace", "user", 1);
+        assert!(WorkspaceSession::custom_property_definitions(&db).is_empty());
+        assert!(WorkspaceSession::custom_property_rows(&db, "doc-1").is_empty());
+
+        let valid_rows = [
+            json!({"id": "b", "name": "Beta", "type": "number", "index": "a1"}),
+            json!({"id": "a", "name": "Alpha", "type": "text", "index": "a0"}),
+            json!({"id": "c", "name": "Gamma", "type": "date", "index": "a1"}),
+            json!({"id": "z", "name": "Zeta", "type": "checkbox"}),
+            json!({"id": "deleted", "name": "Deleted", "type": "text", "index": "a2"}),
+        ];
+        for row in valid_rows {
+            db.upsert_db_row(INFO, &row).unwrap();
+        }
+        db.soft_delete_db_row(INFO, "deleted").unwrap();
+
+        let corrupt_rows = [
+            json!({"id": "bad-missing-type", "name": "MissingType"}),
+            json!({"id": "bad-wrong-type", "type": 123, "name": "WrongType"}),
+            json!({"id": "bad-deleted-flag", "type": "text", "isDeleted": "yes"}),
+        ];
+        for row in corrupt_rows {
+            db.upsert_db_row(INFO, &row).unwrap();
+        }
+
+        let defs = WorkspaceSession::custom_property_definitions(&db);
+        let ordered_ids = defs.iter().map(|row| row.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ordered_ids, vec!["z", "a", "b", "c"]);
+
+        db.upsert_db_row(
+            VALUES,
+            &json!({
+                "id": "doc-1",
+                "custom:a": "hello",
+                "custom:b": "42",
+                "custom:c": 12345,
+                "custom:deleted": "ignored"
+            }),
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                "doc-1",
+                vec![("z", ""), ("a", "hello"), ("b", "42"), ("c", "")],
+            ),
+            (
+                "doc-missing",
+                vec![("z", ""), ("a", ""), ("b", ""), ("c", "")],
+            ),
+        ];
+        for (doc_id, expected) in cases {
+            let rows = WorkspaceSession::custom_property_rows(&db, doc_id);
+            let actual = rows
+                .iter()
+                .map(|(row, val)| (row.id.as_str(), val.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "doc_id={doc_id}");
+        }
     }
 }
