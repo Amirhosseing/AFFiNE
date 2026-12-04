@@ -13,8 +13,9 @@ use blocksuite_playground_doc::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DatabaseFlowState, DatabaseUiState, ParsedCellInput, is_editable_column_type, parse_cell_draft,
-    resolve_initial_cell_draft,
+    DatabaseFlowState, DatabaseUiState, ParsedCellInput,
+    authoring_id::DatabaseIdAllocator,
+    is_editable_column_type, next_tag_color, parse_cell_draft, resolve_initial_cell_draft,
     table_selection::{RowSlot, focused_position, grid_position, table_grid},
 };
 
@@ -25,7 +26,16 @@ pub enum TableClipboardCell {
     Options {
         ids: Vec<String>,
         labels: Vec<String>,
+        #[serde(default)]
+        source: Option<TableClipboardColumn>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TableClipboardColumn {
+    page: String,
+    block: String,
+    column: String,
 }
 
 impl TableClipboardCell {
@@ -62,6 +72,7 @@ fn selected_axes(
 }
 
 pub fn copy_table_cells(
+    page_guid: &str,
     state: &DatabaseFlowState,
     block_id: &str,
     data: &DatabaseData,
@@ -111,7 +122,15 @@ pub fn copy_table_cells(
                                                 })
                                         })
                                         .collect();
-                                    TableClipboardCell::Options { ids, labels }
+                                    TableClipboardCell::Options {
+                                        ids,
+                                        labels,
+                                        source: Some(TableClipboardColumn {
+                                            page: page_guid.to_string(),
+                                            block: block_id.to_string(),
+                                            column: id.clone(),
+                                        }),
+                                    }
                                 }
                                 _ => TableClipboardCell::Text(resolve_initial_cell_draft(
                                     data, row, id, ty, offset,
@@ -207,18 +226,15 @@ fn write_cells<'a>(
     now_ms: u64,
 ) -> DocResult<bool> {
     let mut seen = BTreeSet::new();
+    let mut option_ids = None;
+    let mut column_options = BTreeMap::new();
+    let mut new_options = Vec::new();
     let changes: Vec<_> = cells
         .filter_map(|(row, column, ty, cell)| {
             if !is_editable_column_type(ty) || !seen.insert((row, column)) {
                 return None;
             }
             let value = cell.map(TableClipboardCell::plain_text).unwrap_or_default();
-            let option_ids = match cell {
-                Some(TableClipboardCell::Options { ids, labels }) if !ids.is_empty() => {
-                    Some((ids, labels))
-                }
-                _ => None,
-            };
             let parsed = if ty == "title" {
                 let old = &data
                     .rows
@@ -230,9 +246,7 @@ fn write_cells<'a>(
                     return None;
                 }
                 ParsedCellInput::RowTitle(value.to_string())
-            } else if value.is_empty()
-                && (option_ids.is_none() || !matches!(ty, "select" | "multi-select"))
-            {
+            } else if value.is_empty() {
                 let spec = match ty {
                     "rich-text" if cell.is_some() => {
                         if data
@@ -262,20 +276,72 @@ fn write_cells<'a>(
                 let spec = match ty {
                     "checkbox" => DatabaseCellSpec::Bool(value.parse().ok()?),
                     "select" | "multi-select" => {
-                        let options = data
-                            .columns
-                            .iter()
-                            .find(|col| col.id == column)?
-                            .select_options();
-                        let ids = match option_ids {
-                            Some((ids, labels)) => match_copied_options(ids, labels, &options),
-                            None => decode_options(&value, &options, ty == "multi-select")?,
+                        let schema = data.columns.iter().find(|col| col.id == column)?;
+                        let options = column_options
+                            .entry(column)
+                            .or_insert_with(|| schema.select_options());
+                        let labels = match cell {
+                            Some(TableClipboardCell::Options {
+                                ids,
+                                labels,
+                                source,
+                            }) => {
+                                let same_column = source.as_ref().is_some_and(|source| {
+                                    source.page == page.guid()
+                                        && source.block == block_id
+                                        && source.column == column
+                                });
+                                labels
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, label)| !label.is_empty())
+                                    .map(|(index, label)| {
+                                        let id = ids.get(index).filter(|_| same_column);
+                                        (label.as_str(), id.map(String::as_str))
+                                    })
+                                    .collect()
+                            }
+                            _ => option_labels_from_text(&value, options)
+                                .into_iter()
+                                .map(|label| (label, None))
+                                .collect::<Vec<_>>(),
                         };
-                        if ids.is_empty() {
-                            return None;
+                        let mut ids = Vec::new();
+                        for (label, preferred_id) in labels {
+                            let existing = preferred_id
+                                .and_then(|id| {
+                                    options
+                                        .iter()
+                                        .find(|opt| opt.id == id && opt.value == label)
+                                })
+                                .or_else(|| options.iter().find(|opt| opt.value == label));
+                            let id = if let Some(option) = existing {
+                                option.id.clone()
+                            } else {
+                                let option = DatabaseSelectOption {
+                                    id: option_ids
+                                        .get_or_insert_with(|| DatabaseIdAllocator::new(page, data))
+                                        .next("opt"),
+                                    value: label.to_string(),
+                                    color: next_tag_color(options.len()).to_string(),
+                                };
+                                let id = option.id.clone();
+                                options.push(option.clone());
+                                new_options.push((column, option));
+                                id
+                            };
+                            if ty == "select" {
+                                ids.push(id);
+                                break;
+                            }
+                            if !ids.contains(&id) {
+                                ids.push(id);
+                            }
                         }
                         if ty == "select" {
                             DatabaseCellSpec::Text(ids.into_iter().next()?)
+                        } else if ids.is_empty() {
+                            return None;
                         } else {
                             DatabaseCellSpec::MultiSelect(ids)
                         }
@@ -294,6 +360,16 @@ fn write_cells<'a>(
         return Ok(false);
     }
     page.structural_edit(now_ms, move |page| {
+        for (column, option) in new_options {
+            page.upsert_database_select_option(
+                block_id,
+                column,
+                &option.id,
+                &option.value,
+                &option.color,
+                now_ms,
+            )?;
+        }
         for (row, column, value) in changes {
             match value {
                 ParsedCellInput::RowTitle(title) => {
@@ -309,53 +385,25 @@ fn write_cells<'a>(
     .map(|commit| commit.is_some())
 }
 
-fn match_copied_options(
-    ids: &[String],
-    labels: &[String],
-    options: &[DatabaseSelectOption],
-) -> Vec<String> {
-    let mut matched = Vec::new();
-    for (id, label) in ids.iter().zip(labels) {
-        if let Some(option) = options
-            .iter()
-            .find(|option| option.id == *id)
-            .or_else(|| options.iter().find(|option| option.value == *label))
-            && !matched.contains(&option.id)
-        {
-            matched.push(option.id.clone());
-        }
+fn option_labels_from_text<'a>(value: &'a str, options: &[DatabaseSelectOption]) -> Vec<&'a str> {
+    if options.iter().any(|option| option.value == value) {
+        return vec![value];
     }
-    matched
-}
 
-fn decode_options(
-    value: &str,
-    options: &[DatabaseSelectOption],
-    multiple: bool,
-) -> Option<Vec<String>> {
-    let lookup = |name: &str| {
-        options
-            .iter()
-            .find(|option| option.value == name)
-            .or_else(|| options.iter().find(|option| option.id == name))
-    };
-    if let Some(option) = lookup(value) {
-        return Some(vec![option.id.clone()]);
-    }
-    if !multiple {
-        return None;
-    }
     let mut remaining = value.trim();
-    let mut ids = Vec::new();
+    let mut labels = Vec::new();
     while !remaining.is_empty() {
-        let (matched, rest) = remaining
+        let (label, rest) = remaining
             .match_indices(',')
-            .map(|(end, _)| (&remaining[..end], &remaining[end + 1..]))
+            .map(|(end, _)| (remaining[..end].trim_end(), &remaining[end + 1..]))
             .chain(std::iter::once((remaining, "")))
-            .filter_map(|(name, rest)| lookup(name.trim_end()).map(|option| (option, rest)))
-            .next_back()?;
-        ids.push(matched.id.clone());
+            .rfind(|(label, _)| options.iter().any(|opt| opt.value == *label))
+            .unwrap_or_else(|| remaining.split_once(',').unwrap_or((remaining, "")));
+        let label = label.trim_end();
+        if !label.is_empty() {
+            labels.push(label);
+        }
         remaining = rest.trim_start();
     }
-    Some(ids)
+    labels
 }

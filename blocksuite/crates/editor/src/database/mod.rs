@@ -37,7 +37,9 @@ mod table_selection;
 mod title;
 pub use title::DATABASE_TITLE_FONT;
 mod table_clipboard;
-pub use table_clipboard::{TableClipboardCell, copy_table_cells, paste_table_cells};
+pub use table_clipboard::{
+    TableClipboardCell, TableClipboardColumn, copy_table_cells, paste_table_cells,
+};
 mod view_action;
 mod view_config;
 mod view_tabs;

@@ -53,6 +53,8 @@ mod tests_scalar_edgeless_calendar;
 #[cfg(test)]
 mod tests_sideways_scroll_controls;
 #[cfg(test)]
+mod tests_table_clipboard;
+#[cfg(test)]
 mod tests_title_menus_and_keys;
 #[cfg(test)]
 mod tests_view_controls;

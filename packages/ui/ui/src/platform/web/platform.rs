@@ -621,7 +621,13 @@ impl Platform for WebPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        if let Some(text) = item.text()
+        let text = item.text().or_else(|| {
+            item.entries()
+                .iter()
+                .any(|entry| matches!(entry, ClipboardEntry::String(_)))
+                .then(String::new)
+        });
+        if let Some(text) = text
             && let Some(window) = web_sys::window()
         {
             // Fire-and-forget; called synchronously inside the user's input

@@ -11,33 +11,55 @@ pub(super) fn fresh_database_id(
     data: &DatabaseData,
     prefix: &str,
 ) -> String {
-    let mut used: HashSet<&str> = HashSet::new();
-    for col in &data.columns {
-        used.insert(&col.id);
-        if let Some(opts) = col.data.get("options").and_then(|v| v.as_array()) {
-            used.extend(
-                opts.iter()
-                    .filter_map(|opt| opt.get("id").and_then(|v| v.as_str())),
-            );
-        }
-    }
-    used.extend(data.views.iter().map(|view| view.id.as_str()));
-    used.extend(data.rows.iter().map(|row| row.row_id.as_str()));
-    let exists_in_page = |candidate: &str| {
-        prefix == "row"
-            && page
-                .inner()
-                .get_map_value(page.blocks_target(), candidate)
-                .is_ok_and(|value| value.is_some())
-    };
-    let client_id = page.client_id();
-    let mut seq = page.revision().saturating_add(1);
+    let mut ids = DatabaseIdAllocator::new(page, data);
     loop {
-        let candidate = format!("{prefix}-{client_id:x}-{seq:x}");
-        if !used.contains(candidate.as_str()) && !exists_in_page(&candidate) {
+        let candidate = ids.next(prefix);
+        if prefix != "row"
+            || !page
+                .inner()
+                .get_map_value(page.blocks_target(), &candidate)
+                .is_ok_and(|value| value.is_some())
+        {
             return candidate;
         }
-        seq = seq.wrapping_add(1);
+    }
+}
+
+pub(super) struct DatabaseIdAllocator<'a> {
+    used: HashSet<&'a str>,
+    client_id: u64,
+    seq: u64,
+}
+
+impl<'a> DatabaseIdAllocator<'a> {
+    pub(super) fn new(page: &PageDocSession, data: &'a DatabaseData) -> Self {
+        let mut used: HashSet<&str> = HashSet::new();
+        for col in &data.columns {
+            used.insert(&col.id);
+            if let Some(opts) = col.data.get("options").and_then(|v| v.as_array()) {
+                used.extend(
+                    opts.iter()
+                        .filter_map(|opt| opt.get("id").and_then(|v| v.as_str())),
+                );
+            }
+        }
+        used.extend(data.views.iter().map(|view| view.id.as_str()));
+        used.extend(data.rows.iter().map(|row| row.row_id.as_str()));
+        Self {
+            used,
+            client_id: page.client_id(),
+            seq: page.revision().saturating_add(1),
+        }
+    }
+
+    pub(super) fn next(&mut self, prefix: &str) -> String {
+        loop {
+            let candidate = format!("{prefix}-{:x}-{:x}", self.client_id, self.seq);
+            self.seq = self.seq.wrapping_add(1);
+            if !self.used.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
     }
 }
 

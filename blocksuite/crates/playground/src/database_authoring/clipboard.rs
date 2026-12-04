@@ -20,8 +20,12 @@ impl PlaygroundView {
             return false;
         }
         if key == "c" {
+            let Some(page) = self.page() else {
+                return false;
+            };
             let offset = self.utc_offset_resolver();
             if let Some(rows) = database::copy_table_cells(
+                page.guid(),
                 &self.flow.database_state,
                 block_id,
                 data,
@@ -145,7 +149,7 @@ fn encode_tsv(rows: &[Vec<TableClipboardCell>]) -> String {
                 text.push('\t');
             }
             let cell = cell.plain_text();
-            if cell.contains(['\t', '\n', '\r', '"']) {
+            if (row.len() == 1 && cell.is_empty()) || cell.contains(['\t', '\n', '\r', '"']) {
                 text.push('"');
                 text.push_str(&cell.replace('"', "\"\""));
                 text.push('"');
@@ -212,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn quoted_tsv_and_clipboard_metadata_preserve_empty_fields() {
+    fn tsv_and_clipboard_metadata_preserve_empty_fields() {
         for (text, expected) in [
             ("", vec![vec![""]]),
             ("A\n\n", vec![vec!["A"], vec![""]]),
@@ -225,10 +229,16 @@ mod tests {
             assert_eq!(plain(&decode_tsv(text)), expected);
         }
 
-        for input in [
-            vec![vec!["A"], vec![""]],
-            vec![vec![""]],
-            vec![vec!["A", ""], vec!["", ""]],
+        for (input, expected_text) in [
+            (vec![vec!["Ready"]], "Ready"),
+            (vec![vec![""]], "\"\""),
+            (vec![vec!["A"], vec![""]], "A\n\"\""),
+            (vec![vec![""], vec!["B"]], "\"\"\nB"),
+            (vec![vec!["A"], vec![""], vec![""]], "A\n\"\"\n\"\""),
+            (vec![vec![""], vec![""]], "\"\"\n\"\""),
+            (vec![vec!["", ""], vec!["", ""]], "\t\n\t"),
+            (vec![vec!["A", ""], vec!["", ""]], "A\t\n\t"),
+            (vec![vec!["A", "B"], vec!["C", "D"]], "A\tB\nC\tD"),
         ] {
             let rows: Vec<_> = input
                 .iter()
@@ -239,6 +249,12 @@ mod tests {
                 })
                 .collect();
             let text = encode_tsv(&rows);
+            assert_eq!(text, expected_text);
+            let plain_item = ClipboardItem::new_string(text.clone());
+            assert_eq!(
+                plain(&TableClipboard::from_item(&plain_item).unwrap()),
+                input
+            );
             let item = TableClipboard::new_item(rows);
             assert_eq!(item.text().unwrap_or_default(), text);
             assert_eq!(plain(&TableClipboard::from_item(&item).unwrap()), input);

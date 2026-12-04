@@ -59,7 +59,7 @@ pub(super) fn fixture() -> (DocState, String) {
     (doc, db)
 }
 
-struct Table {
+pub(super) struct Table {
     platform: std::rc::Rc<ui::HeadlessPlatform>,
     app: ui::ApplicationHandle,
     win: ui::WindowHandle<PlaygroundView>,
@@ -73,7 +73,7 @@ impl Table {
         Self::open(doc, db, 800)
     }
 
-    fn open(doc: DocState, db: String, height: u32) -> Self {
+    pub(super) fn open(doc: DocState, db: String, height: u32) -> Self {
         let (platform, app, win, input) =
             open_authoring_window(1280, height, PlaygroundOptions::default(), doc);
         let table = Self {
@@ -93,7 +93,7 @@ impl Table {
         self.platform.run_until_parked();
     }
 
-    fn read(&self) -> DatabaseData {
+    pub(super) fn read(&self) -> DatabaseData {
         self.app
             .update(|cx| read_db(self.win.read(cx).unwrap(), &self.db))
     }
@@ -119,21 +119,21 @@ impl Table {
         result
     }
 
-    fn key(&self, key: &str, modifiers: Modifiers) {
+    pub(super) fn key(&self, key: &str, modifiers: Modifiers) {
         self.update(|view, window, cx| {
             view.editor_key_down(&key_event(key, None, modifiers), window, cx)
         });
     }
 
-    fn undo(&self) {
+    pub(super) fn undo(&self) {
         self.key("z", undo_modifiers());
     }
 
-    fn clipboard(&self, f: impl FnOnce(&mut App)) {
+    pub(super) fn clipboard(&self, f: impl FnOnce(&mut App)) {
         self.app.update(f);
     }
 
-    fn select_cell(&self, row: &str, column: &str) {
+    pub(super) fn select_cell(&self, row: &str, column: &str) {
         self.click(|hit| {
             matches!(hit, Hit::EditCell { row_id, column_id, .. }
             if row_id == row && column_id == column)
@@ -141,7 +141,7 @@ impl Table {
         self.key("escape", Modifiers::default());
     }
 
-    fn paste_text(&self, text: &str) {
+    pub(super) fn paste_text(&self, text: &str) {
         self.clipboard(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text.into())));
         self.key("v", undo_modifiers());
     }
@@ -474,210 +474,6 @@ fn paste_grows_from_focus_and_clips_or_tiles_rectangles_in_one_undo_step() {
         }
         table.undo();
         assert_eq!(table.read().cells, before);
-    }
-}
-
-#[test]
-fn table_clipboard_roundtrips_empty_cells_and_restores_them_in_one_undo() {
-    let (mut doc, db) = fixture();
-    let page = doc.workspace.page_mut(HOME_PAGE_ID).unwrap();
-    page.add_database_column(
-        &db,
-        Some("v-table"),
-        DatabaseColumnSpec {
-            id: "source".into(),
-            column_type: "rich-text".into(),
-            name: "Source".into(),
-            data: json!({}),
-        },
-        Some(1),
-        24,
-    )
-    .unwrap();
-    page.set_database_cell_value(
-        &db,
-        "r1",
-        "source",
-        DatabaseCellSpec::RichText("A".into()),
-        25,
-    )
-    .unwrap();
-    page.set_database_cell_value(
-        &db,
-        "r2",
-        "source",
-        DatabaseCellSpec::RichText(String::new()),
-        26,
-    )
-    .unwrap();
-    page.stop_capturing().unwrap();
-    let table = Table::open(doc, db, 800);
-    let before = table.read().cells;
-    let shift = Modifiers {
-        shift: true,
-        ..Default::default()
-    };
-
-    for (source, target_row, target_range, expected) in [
-        (None, "r1", true, ["A", ""]),
-        (None, "r1", false, ["A", ""]),
-        (None, "r2", false, ["Initial note", ""]),
-        (Some("A\n\n"), "r1", false, ["A", ""]),
-        (Some(""), "r2", false, ["Initial note", ""]),
-    ] {
-        if source.is_none() {
-            table.select_cell(target_row, "source");
-            if target_row == "r1" {
-                table.key("down", shift);
-            }
-            table.key("c", undo_modifiers());
-            table.clipboard(|cx| {
-                let item = cx.read_from_clipboard().unwrap();
-                assert_eq!(
-                    item.text().unwrap_or_default(),
-                    if target_row == "r1" { "A\n" } else { "" }
-                );
-                assert!(item.metadata().is_some());
-            });
-        }
-        table.select_cell(target_row, "c-note");
-        if target_range {
-            table.key("down", shift);
-        }
-        if let Some(text) = source {
-            table.paste_text(text);
-        } else {
-            table.key("v", undo_modifiers());
-        }
-        let after = table.read().cells;
-        for (row, note) in ["r1", "r2"].into_iter().zip(expected) {
-            assert_eq!(after[&(row.into(), "c-note".into())].as_str(), Some(note));
-        }
-        table.undo();
-        assert_eq!(table.read().cells, before);
-    }
-}
-
-#[test]
-fn select_and_multi_select_clipboard_preserve_comma_labels_and_option_ids() {
-    for column_type in ["select", "multi-select"] {
-        let (mut doc, db) = fixture();
-        let page = doc.workspace.page_mut(HOME_PAGE_ID).unwrap();
-        page.add_database_column(
-            &db,
-            Some("v-table"),
-            DatabaseColumnSpec {
-                id: "sales".into(),
-                column_type: column_type.into(),
-                name: "Region".into(),
-                data: json!({"options": [
-                    {"id": "combined", "value": "Sales, APAC", "color": "blue"},
-                    {"id": "sales", "value": "Sales", "color": "red"},
-                    {"id": "apac", "value": "APAC", "color": "green"},
-                ]}),
-            },
-            Some(1),
-            25,
-        )
-        .unwrap();
-        page.add_database_column(
-            &db,
-            Some("v-table"),
-            DatabaseColumnSpec {
-                id: "destination".into(),
-                column_type: column_type.into(),
-                name: "Destination".into(),
-                data: json!({"options": [
-                    {"id": "target-combined", "value": "Sales, APAC", "color": "blue"},
-                    {"id": "target-sales", "value": "Sales", "color": "red"},
-                    {"id": "target-apac", "value": "APAC", "color": "green"},
-                ]}),
-            },
-            Some(2),
-            26,
-        )
-        .unwrap();
-        let (source, target) = if column_type == "multi-select" {
-            (
-                DatabaseCellSpec::MultiSelect(vec!["combined".into()]),
-                DatabaseCellSpec::MultiSelect(vec!["sales".into(), "apac".into()]),
-            )
-        } else {
-            (
-                DatabaseCellSpec::Text("combined".into()),
-                DatabaseCellSpec::Text("apac".into()),
-            )
-        };
-        page.set_database_cell_value(&db, "r1", "sales", source, 26)
-            .unwrap();
-        page.set_database_cell_value(&db, "r2", "sales", target, 27)
-            .unwrap();
-        page.stop_capturing().unwrap();
-        let table = Table::open(doc, db, 800);
-        let before = table.read().cells;
-        for (src, dst) in [("r1", "r2"), ("r2", "r1")] {
-            table.select_cell(src, "sales");
-            table.key("c", undo_modifiers());
-            table.select_cell(dst, "sales");
-            table.key("v", undo_modifiers());
-            assert_eq!(
-                table.read().cells[&(dst.into(), "sales".into())],
-                before[&(src.into(), "sales".into())]
-            );
-            table.undo();
-            assert_eq!(table.read().cells, before);
-        }
-        for (src, text, ids) in [
-            ("r1", "Sales, APAC", vec!["target-combined".to_string()]),
-            (
-                "r2",
-                if column_type == "multi-select" {
-                    "Sales,APAC"
-                } else {
-                    "APAC"
-                },
-                if column_type == "multi-select" {
-                    vec!["target-sales".to_string(), "target-apac".to_string()]
-                } else {
-                    vec!["target-apac".to_string()]
-                },
-            ),
-        ] {
-            table.select_cell(src, "sales");
-            table.key("c", undo_modifiers());
-            table.clipboard(|cx| {
-                let item = cx.read_from_clipboard().unwrap();
-                assert_eq!(item.text().as_deref(), Some(text));
-                assert!(item.metadata().is_some());
-            });
-            table.select_cell("r2", "destination");
-            table.key("v", undo_modifiers());
-            let value = if column_type == "multi-select" {
-                DatabaseCellValue::MultiSelect(ids)
-            } else {
-                DatabaseCellValue::Text(ids[0].clone())
-            };
-            assert_eq!(
-                table.read().cells[&("r2".into(), "destination".into())],
-                value
-            );
-            table.undo();
-            assert_eq!(table.read().cells, before);
-            table.select_cell("r2", "destination");
-            table.paste_text(text);
-            assert_eq!(
-                table.read().cells[&("r2".into(), "destination".into())],
-                value
-            );
-            table.undo();
-            assert_eq!(table.read().cells, before);
-        }
-        table.select_cell("r2", "sales");
-        table.paste_text("Sales, APAC");
-        assert_eq!(
-            table.read().cells[&("r2".into(), "sales".into())],
-            before[&("r1".into(), "sales".into())]
-        );
     }
 }
 
