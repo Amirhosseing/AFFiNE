@@ -1,5 +1,5 @@
-//! Docs explorer rows over a large tagged workspace: the per-frame allocations of the row keys,
-//! and the row menu button.
+//! Docs explorer and trash rows over a large workspace: the per-frame allocations of the row keys,
+//! the list spacing, the row menu button, and the explorer controls in short windows.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -74,9 +74,28 @@ struct Shell {
 
 impl Shell {
     fn new(theme: ThemeMode, tags_per_doc: usize) -> Self {
+        Self::open(theme, tags_per_doc, DesktopRoute::AllDocs)
+    }
+
+    fn open(theme: ThemeMode, tags_per_doc: usize, route: DesktopRoute) -> Self {
+        Self::sized(theme, tags_per_doc, route, (1280, 800))
+    }
+
+    fn sized(theme: ThemeMode, tags_per_doc: usize, route: DesktopRoute, size: (u32, u32)) -> Self {
+        Self::with_docs(theme, tags_per_doc, route, size, DOCS)
+    }
+
+    fn with_docs(
+        theme: ThemeMode,
+        tags_per_doc: usize,
+        route: DesktopRoute,
+        (width, height): (u32, u32),
+        docs: usize,
+    ) -> Self {
+        let trash = route == DesktopRoute::Trash;
         let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
         let mut last = String::new();
-        for index in 0..DOCS {
+        for index in 0..docs {
             last = state.store.create_doc(
                 format!("Tagged document {index:04}"),
                 DocMode::Page,
@@ -88,6 +107,9 @@ impl Shell {
                 .iter()
                 .map(|tag| (*tag).to_owned())
                 .collect();
+            if trash {
+                assert!(state.store.trash_doc(&last, 1_900_000_000_000));
+            }
         }
         // A metadata edit after the tag writes builds the views again.
         assert!(
@@ -95,8 +117,8 @@ impl Shell {
                 .store
                 .rename_doc(&last, "Tagged document last", 1_900_000_010_000)
         );
-        state.navigate_active_pane(DesktopRoute::AllDocs);
-        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        state.navigate_active_pane(route);
+        let platform = HeadlessPlatform::new(width, height, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let handle = app.update(|cx| {
             register_desktop_fonts(cx).expect("desktop fonts");
@@ -104,7 +126,7 @@ impl Shell {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.0), px(0.0)),
-                        size(px(1280.0), px(800.0)),
+                        size(px(width as f32), px(height as f32)),
                     ))),
                     ..WindowOptions::default()
                 },
@@ -137,6 +159,25 @@ impl Shell {
         COUNTS.with(Cell::get)
     }
 
+    /// The bounds of the snapshot elements whose IDs start with `prefix`, from top to bottom.
+    fn column(&self, prefix: &str) -> Vec<SnapshotRect> {
+        self.app.update(|cx| {
+            self.handle
+                .update(cx, |_, window, _| {
+                    let mut rects: Vec<_> = window
+                        .frame_snapshot()
+                        .elements
+                        .iter()
+                        .filter(|(id, _)| id.starts_with(prefix))
+                        .map(|(_, element)| element.bounds)
+                        .collect();
+                    rects.sort_by(|a, b| a.y.total_cmp(&b.y));
+                    rects
+                })
+                .expect("desktop view")
+        })
+    }
+
     fn bounds(&self, id: &str) -> SnapshotRect {
         self.app.update(|cx| {
             self.handle
@@ -165,6 +206,28 @@ impl Shell {
                 })
                 .expect("desktop view")
         })
+    }
+
+    /// The center of an element, after a check that the window and the clip show all of it.
+    fn visible_center(&self, id: &str, (width, height): (u32, u32)) -> (f32, f32) {
+        let (b, mask) = self.app.update(|cx| {
+            self.handle
+                .update(cx, |_, window, _| {
+                    let element = &window.frame_snapshot().elements[id];
+                    (element.bounds, element.content_mask)
+                })
+                .expect("desktop view")
+        });
+        let label = format!("{width}x{height}: {id} at {b:?} in {mask:?}");
+        assert!(b.width > 0.0 && b.height > 0.0, "{label}");
+        assert!(
+            b.x >= mask.x.max(0.0) - 0.5
+                && b.y >= mask.y.max(0.0) - 0.5
+                && b.right() <= mask.right().min(width as f32) + 0.5
+                && b.bottom() <= mask.bottom().min(height as f32) + 0.5,
+            "{label}"
+        );
+        (b.x + b.width / 2.0, b.y + b.height / 2.0)
     }
 
     fn pointer(&self, x: f32, y: f32) {
@@ -197,6 +260,125 @@ fn explorer_frame_allocations_do_not_grow_with_the_tags_of_every_document() {
         "{extra} extra allocations per frame for {} tags",
         DOCS * SHOWCASE_TAGS.len()
     );
+}
+
+#[test]
+fn trash_frame_allocations_do_not_grow_with_the_trashed_documents() {
+    let mut frames = Vec::new();
+    for docs in [64, DOCS] {
+        let shell = Shell::with_docs(ThemeMode::Light, 0, DesktopRoute::Trash, (1280, 800), docs);
+        assert!(!shell.column("desktop.trash.row.").is_empty());
+        shell.frame_allocations();
+        let (calls, bytes) = shell.frame_allocations();
+        println!("{docs} trashed documents: {calls} allocations, {bytes} bytes per frame");
+        frames.push(calls);
+    }
+    // Before the trash shared its row keys, every frame allocated a key for each document.
+    let extra = frames[1].saturating_sub(frames[0]);
+    assert!(
+        extra < (DOCS / 4) as u64,
+        "{extra} extra allocations per frame for {DOCS} trashed documents"
+    );
+}
+
+#[test]
+fn explorer_list_spaces_group_headers_and_rows_like_the_web_list() {
+    let shell = Shell::new(ThemeMode::Light, 0);
+    let header = shell.column("desktop.explorer.group_header.")[0];
+    let rows = shell.column("desktop.list.doc.");
+    assert_eq!(header.height, 24.0);
+    // The web list puts 12 px under a group header and between the rows.
+    assert_eq!(rows[0].y - header.y, 24.0 + 12.0);
+    for pair in rows[..4].windows(2) {
+        assert!(pair[0].height >= 42.0);
+        assert_eq!(pair[1].y - pair[0].bottom(), 12.0);
+    }
+}
+
+#[test]
+fn explorer_grid_columns_and_display_menu_follow_the_window_size() {
+    for (width, height, columns) in [
+        (1280, 800, 4),
+        (1024, 768, 3),
+        (568, 320, 2),
+        (568, 250, 2),
+        (400, 250, 1),
+    ] {
+        let shell = Shell::sized(ThemeMode::Light, 0, DesktopRoute::AllDocs, (width, height));
+        let click = |id: &str| {
+            let target = shell.bounds(id);
+            let (x, y) = (
+                target.x + target.width / 2.0,
+                target.y + target.height / 2.0,
+            );
+            assert!(
+                target.x >= 0.0 && target.x + target.width <= width as f32 && y < height as f32,
+                "{width}x{height}: {id} at {target:?}"
+            );
+            shell.window.simulate_click(point(px(x), px(y)));
+            shell.window.request_frame();
+        };
+        click("desktop.explorer.grid");
+        let cards = shell.column("desktop.list.doc.");
+        let first_row = cards.iter().filter(|card| card.y == cards[0].y).count();
+        assert_eq!(first_row, columns, "{width}x{height}");
+        click("desktop.explorer.display");
+        assert!(
+            shell.contains("desktop.explorer.menu"),
+            "{width}x{height}: Display menu"
+        );
+    }
+}
+
+#[test]
+fn explorer_controls_wrap_and_stay_clickable_in_short_windows() {
+    const CONTROLS: [&str; 7] = [
+        "desktop.explorer.nav.docs",
+        "desktop.explorer.nav.collections",
+        "desktop.explorer.nav.tags",
+        "desktop.explorer.display",
+        "desktop.explorer.select",
+        "desktop.explorer.new_doc",
+        "desktop.explorer.new_doc.menu",
+    ];
+    for size in [(400, 279), (400, 250), (320, 250), (640, 204)] {
+        let open = || Shell::with_docs(ThemeMode::Light, 0, DesktopRoute::AllDocs, size, 8);
+        let shell = open();
+        for id in CONTROLS {
+            shell.visible_center(id, size);
+        }
+        // A short window still shows the center of the first document row under the controls.
+        let first = shell.column("desktop.list.doc.")[0];
+        assert!(
+            first.y + first.height / 2.0 < size.1 as f32,
+            "{size:?}: {first:?}"
+        );
+        if size == (640, 204) {
+            // The controls stay on one line, so that the rows keep the space.
+            let line = shell.bounds("desktop.explorer.nav.docs").y;
+            assert_eq!(shell.bounds("desktop.explorer.select").y, line, "{size:?}");
+            assert!(
+                shell.bounds("desktop.explorer.new_doc").y < line + 12.0,
+                "{size:?}"
+            );
+        }
+
+        for (id, shows) in [
+            ("desktop.explorer.display", "desktop.explorer.menu"),
+            ("desktop.explorer.new_doc.menu", "desktop.explorer.menu"),
+            ("desktop.explorer.select", "desktop.explorer.selected"),
+            (
+                "desktop.explorer.nav.collections",
+                "desktop.explorer.group.0",
+            ),
+        ] {
+            let shell = open();
+            let (x, y) = shell.visible_center(id, size);
+            shell.window.simulate_click(point(px(x), px(y)));
+            shell.window.request_frame();
+            assert!(shell.contains(shows), "{size:?}: {id}");
+        }
+    }
 }
 
 fn rgb(color: Hsla) -> [f32; 3] {

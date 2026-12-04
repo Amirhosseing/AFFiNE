@@ -19,7 +19,7 @@ use ui_tokens::ThemeMode;
 use super::{
     FALLBACK_TAG_RGB,
     outline_rail::HIDDEN_MAX_PANE_WIDTH,
-    scroll::{DocRowKey, RowGeometry, RowLayout, RowStyle},
+    scroll::{DocRowKey, RowGeometry, RowLayout, RowStyle, grid_columns},
 };
 use crate::{DesktopAppState, DesktopRoute, DesktopShellView, register_desktop_fonts};
 
@@ -232,11 +232,17 @@ fn trash_confirmation_blocks_shortcuts_and_escape_leaves_the_trash_unchanged() {
     assert_eq!(app.route(), DesktopRoute::Trash);
     let id = app.update(|shell, _, _| shell.state.store.trashed_docs()[0].id.clone());
     let before = app.root_update();
-    for button in [
-        format!("desktop.trash.delete.{id}"),
-        "desktop.trash.empty".into(),
+    // The web trash has no `Empty Trash` button. The select mode deletes many documents.
+    assert!(!app.contains("desktop.trash.empty"));
+    let row_delete = format!("desktop.trash.delete.{id}");
+    let select = format!("desktop.trash.select.{id}");
+    for clicks in [
+        vec![row_delete.as_str()],
+        vec![select.as_str(), "desktop.trash.delete_selected"],
     ] {
-        app.click(&button);
+        for button in clicks {
+            app.click(button);
+        }
         assert!(app.contains("desktop.trash.confirm"));
         for key in ["ctrl-k", "cmd-k", "ctrl-n", "ctrl-enter"] {
             app.key(key);
@@ -251,6 +257,57 @@ fn trash_confirmation_blocks_shortcuts_and_escape_leaves_the_trash_unchanged() {
     }
     app.key("ctrl-k");
     app.update(|shell, _, _| assert!(shell.state.quick_search.open));
+}
+
+#[test]
+fn trash_select_mode_after_clear_ignores_bar_actions_and_toggles_documents_on_title_click() {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    assert!(state.trash_doc("doc-sync"));
+    state.navigate_active_pane(DesktopRoute::Trash);
+    let app = Shell::with_state(1280, state);
+    let ids = app.update(|shell, _, _| {
+        let docs = shell.state.store.trashed_docs();
+        docs.iter().map(|doc| doc.id.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(ids.len(), 2);
+    let text = |id: &str| {
+        app.update(|_, window, _| window.frame_snapshot().elements.get(id)?.text.clone())
+    };
+    let before = app.root_update();
+
+    app.click(&format!("desktop.trash.select.{}", ids[0]));
+    for label in ["Select all", "Clear"] {
+        assert_eq!(text("desktop.trash.select_all").as_deref(), Some(label));
+        app.click("desktop.trash.select_all");
+    }
+    // `Clear` keeps the select mode with no documents.
+    assert_eq!(
+        text("desktop.trash.select_all").as_deref(),
+        Some("Select all")
+    );
+    for button in [
+        "desktop.trash.delete_selected",
+        "desktop.trash.restore_selected",
+    ] {
+        app.click(button);
+        assert!(!app.contains("desktop.trash.confirm"), "{button}");
+        assert!(app.contains("desktop.trash.select_done"), "{button}");
+        assert_eq!(app.root_update(), before, "{button}");
+    }
+
+    app.click(&format!("desktop.trash.open.{}", ids[1]));
+    assert_eq!(app.route(), DesktopRoute::Trash);
+    assert!(app.contains("desktop.trash.select_done"));
+    app.click("desktop.trash.delete_selected");
+    assert_eq!(
+        text("desktop.trash.confirm.description").as_deref(),
+        Some("This document will be permanently deleted. This action cannot be undone.")
+    );
+    app.click("desktop.trash.confirm.delete");
+    app.update(|shell, _, _| {
+        assert!(shell.state.store.get_doc(&ids[1]).is_none());
+        assert!(shell.state.store.get_doc(&ids[0]).is_some());
+    });
 }
 
 #[test]

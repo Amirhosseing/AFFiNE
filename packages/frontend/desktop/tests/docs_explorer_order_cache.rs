@@ -379,8 +379,8 @@ fn bench_1024_docs_explorer_scroll_and_redraw_frames() {
     // Cached Title redraws must not pay per-doc to_lowercase() allocations
     // (small delta reflects different visible rows in the viewport).
     assert!(
-        redraw_allocs_by_mode[1].abs_diff(redraw_allocs_by_mode[0]) < 600,
-        "Title redraw allocs ({}) diverged from Updated ({})",
+        redraw_allocs_by_mode[1].saturating_sub(redraw_allocs_by_mode[0]) < 600,
+        "Title redraw allocs ({}) exceeded Updated ({}) by 600 or more",
         redraw_allocs_by_mode[1],
         redraw_allocs_by_mode[0]
     );

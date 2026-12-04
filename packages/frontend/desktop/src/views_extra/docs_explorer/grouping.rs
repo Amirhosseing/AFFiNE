@@ -27,7 +27,6 @@ use crate::{
 
 const DAY_MS: i64 = 86_400_000;
 pub(super) const GROUP_HEADER_PREFIX: &str = "\0hdr:";
-pub(super) const GRID_PAIR_PREFIX: &str = "\0pair:";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum GroupHeaderIcon {
@@ -370,7 +369,7 @@ pub(super) fn build_grouped_row_keys(
     docs_by_id: &BTreeMap<&str, &DesktopDocMeta>,
     views: &DocViews,
     collapsed: &BTreeSet<String>,
-    (grid, selecting, selected): (bool, bool, &BTreeSet<String>),
+    (selecting, selected): (bool, &BTreeSet<String>),
 ) -> Vec<DocRowKey> {
     let mut keys = Vec::new();
     for group in groups {
@@ -400,53 +399,13 @@ pub(super) fn build_grouped_row_keys(
             updated_at_ms: group.doc_ids.len() as i64,
             outgoing_refs: Vec::new(),
         };
-        keys.push(DocRowKey::explorer(&header_meta, views));
+        keys.push(DocRowKey::explorer(&header_meta, views).full_width());
         if is_collapsed {
             continue;
         }
-        if grid {
-            for pair in group.doc_ids.chunks(2) {
-                let Some(first) = docs_by_id.get(pair[0].as_str()).copied() else {
-                    continue;
-                };
-                let second = pair
-                    .get(1)
-                    .and_then(|id| docs_by_id.get(id.as_str()).copied());
-                let pair_id = match second {
-                    Some(b) => format!("{GRID_PAIR_PREFIX}{}\0{}", first.id, b.id),
-                    None => format!("{GRID_PAIR_PREFIX}{}", first.id),
-                };
-                let mut pair_tags = first.tags.clone();
-                if let Some(b) = second {
-                    pair_tags.extend(b.tags.iter().cloned());
-                }
-                let pair_meta = DesktopDocMeta {
-                    id: pair_id,
-                    title: match second {
-                        Some(b) => format!("{}\0{}", first.title, b.title),
-                        None => first.title.clone(),
-                    },
-                    summary: match second {
-                        Some(b) => format!("{}\0{}", first.summary, b.summary),
-                        None => first.summary.clone(),
-                    },
-                    default_mode: first.default_mode,
-                    page_width: first.page_width,
-                    tags: pair_tags,
-                    is_favorite: first.is_favorite || second.is_some_and(|b| b.is_favorite),
-                    trashed: false,
-                    journal_date: first.journal_date.clone(),
-                    updated_at_ms: first.updated_at_ms
-                        ^ second.map_or(0, |b| b.updated_at_ms.rotate_left(17)),
-                    outgoing_refs: Vec::new(),
-                };
-                keys.push(DocRowKey::explorer(&pair_meta, views));
-            }
-        } else {
-            for doc_id in &group.doc_ids {
-                if let Some(doc) = docs_by_id.get(doc_id.as_str()).copied() {
-                    keys.push(DocRowKey::explorer(doc, views));
-                }
+        for doc_id in &group.doc_ids {
+            if let Some(doc) = docs_by_id.get(doc_id.as_str()).copied() {
+                keys.push(DocRowKey::explorer(doc, views));
             }
         }
     }
@@ -579,9 +538,7 @@ pub(super) fn render_group_header(
         )
         .group(hover_group)
         .w_full()
-        .h(px(28.0))
-        .mt(px(6.0))
-        .mb(px(2.0))
+        .h(px(24.0))
         .px(px(6.0))
         .rounded(px(4.0))
         .flex()

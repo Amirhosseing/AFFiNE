@@ -121,7 +121,7 @@ pub(crate) fn render_pane_content(
             "All Docs",
             "All active collaborative documents in this workspace.",
             store.visible_docs(),
-            scroll_y,
+            pane_width,
             palette,
             cx,
         )
@@ -139,7 +139,7 @@ pub(crate) fn render_pane_content(
                 name,
                 "Smart collection filtered dynamically by rules.",
                 store.docs_for_collection(&col_id),
-                scroll_y,
+                pane_width,
                 palette,
                 cx,
             )
@@ -150,7 +150,7 @@ pub(crate) fn render_pane_content(
             &store.tag_label(&tag),
             "Documents carrying this workspace tag.",
             store.docs_for_tag(&tag),
-            scroll_y,
+            pane_width,
             palette,
             cx,
         )

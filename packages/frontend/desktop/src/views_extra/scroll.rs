@@ -101,6 +101,8 @@ pub(super) fn doc_identity(id: &str) -> u64 {
 pub(super) struct DocRowKey {
     pub(super) id: String,
     content: u64,
+    /// The key fills a row of its own, as a group header does in a grid.
+    full_width: bool,
 }
 
 impl DocRowKey {
@@ -123,14 +125,42 @@ impl DocRowKey {
         Self::new(doc, ())
     }
 
+    pub(super) fn full_width(self) -> Self {
+        Self {
+            full_width: true,
+            ..self
+        }
+    }
+
     fn new(doc: &DesktopDocMeta, content: impl Hash) -> Self {
         let mut hasher = DefaultHasher::new();
         (&doc.title, doc.updated_at_ms, content).hash(&mut hasher);
         Self {
             id: doc.id.clone(),
             content: hasher.finish(),
+            full_width: false,
         }
     }
+}
+
+/// The desktop `Masonry` metrics of the web docs explorer: the minimum card width, the gap between
+/// grid cards, the card height to width ratio, the gap between list rows, and the gap around group
+/// headers.
+const GRID_MIN_WIDTH: f32 = 220.0;
+const GRID_GAP: f32 = 24.0;
+const GRID_RATIO: f32 = 1.26;
+const LIST_GAP: f32 = 12.0;
+const GROUP_GAP: f32 = 12.0;
+const LIST_ROW_HEIGHT: f32 = 42.0;
+const TRASH_ROW_HEIGHT: f32 = 38.0;
+
+/// The number of grid columns for an available width. Like the web `calcColumns`, the minimum
+/// widths and the gaps of all columns stay strictly narrower than the available width, and a
+/// narrow pane keeps one column.
+pub(super) fn grid_columns(available: f32) -> usize {
+    // The cast takes NaN to zero and saturates an infinite width.
+    let columns = ((available + GRID_GAP) / (GRID_MIN_WIDTH + GRID_GAP)).ceil() as usize;
+    columns.saturating_sub(1).clamp(1, 64)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,25 +171,64 @@ pub(super) enum RowStyle {
 }
 
 impl RowStyle {
-    fn columns(self) -> usize {
-        if matches!(self, Self::Grid { .. }) {
-            2
-        } else {
-            1
-        }
-    }
-
-    fn min_height(self) -> f32 {
-        if matches!(self, Self::Grid { .. }) {
-            160.0
-        } else {
-            38.0
+    fn gap(self) -> f32 {
+        match self {
+            Self::List { .. } => LIST_GAP,
+            Self::Grid { .. } => GRID_GAP,
+            Self::Trash => 0.0,
         }
     }
 
     fn bottom_padding(self) -> f32 {
         if self == Self::Trash { 0.0 } else { 20.0 }
     }
+}
+
+/// The columns of a row and the size of each grid card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowTrack {
+    pub(super) columns: usize,
+    pub(super) item_width: f32,
+    pub(super) item_height: f32,
+}
+
+/// The keys of one row and the gap above it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RowSpan {
+    start: usize,
+    end: usize,
+    gap: f32,
+}
+
+/// Puts each full-width key in a row of its own and packs the other keys into rows of `columns`.
+fn partition(documents: &[DocRowKey], columns: usize, gap: f32) -> Vec<RowSpan> {
+    let mut spans: Vec<RowSpan> = Vec::with_capacity(documents.len().div_ceil(columns));
+    let mut start = 0;
+    while start < documents.len() {
+        let end = if documents[start].full_width {
+            start + 1
+        } else {
+            documents[start..]
+                .iter()
+                .take(columns)
+                .position(|key| key.full_width)
+                .map_or((start + columns).min(documents.len()), |offset| {
+                    start + offset
+                })
+        };
+        let gap = match spans.last() {
+            None => 0.0,
+            Some(previous)
+                if documents[start].full_width || documents[previous.start].full_width =>
+            {
+                GROUP_GAP
+            }
+            Some(_) => gap,
+        };
+        spans.push(RowSpan { start, end, gap });
+        start = end;
+    }
+    spans
 }
 
 #[derive(PartialEq)]
@@ -171,8 +240,34 @@ pub(super) struct RowGeometry {
     pub(super) style: RowStyle,
 }
 
+impl RowGeometry {
+    fn track(&self) -> RowTrack {
+        let width = f32::from(self.width);
+        let columns = if matches!(self.style, RowStyle::Grid { .. }) {
+            grid_columns(width)
+        } else {
+            1
+        };
+        let item_width = ((width - (columns - 1) as f32 * GRID_GAP) / columns as f32).max(0.0);
+        RowTrack {
+            columns,
+            item_width,
+            item_height: item_width * GRID_RATIO,
+        }
+    }
+
+    fn estimate(&self) -> f32 {
+        match self.style {
+            RowStyle::List { .. } => LIST_ROW_HEIGHT + LIST_GAP,
+            RowStyle::Grid { .. } => self.track().item_height + GRID_GAP,
+            RowStyle::Trash => TRASH_ROW_HEIGHT,
+        }
+    }
+}
+
 pub(super) struct RowLayout {
     documents: Rc<Vec<DocRowKey>>,
+    spans: Rc<Vec<RowSpan>>,
     geometry: Option<RowGeometry>,
     list: VirtualList,
     measured: Vec<bool>,
@@ -186,6 +281,7 @@ impl Default for RowLayout {
     fn default() -> Self {
         Self {
             documents: Rc::new(Vec::new()),
+            spans: Rc::new(Vec::new()),
             geometry: None,
             list: VirtualList::fixed(0, 0.0),
             measured: Vec::new(),
@@ -215,17 +311,20 @@ impl RowLayout {
             }
         }
 
-        let columns = geometry.style.columns();
-        let old_columns = self.geometry.as_ref().map_or(1, |old| old.style.columns());
+        let spans = partition(&documents, geometry.track().columns, geometry.style.gap());
         let anchor = self.list.capture_anchor(self.scroll).and_then(|anchor| {
-            let positions: HashMap<_, _> = documents
+            let positions: HashMap<_, _> = spans
                 .iter()
                 .enumerate()
-                .map(|(index, key)| (&key.id, index / columns))
+                .flat_map(|(index, span)| {
+                    documents[span.start..span.end]
+                        .iter()
+                        .map(move |key| (&key.id, index))
+                })
                 .collect();
-            let start = anchor.index * old_columns;
-            let (before, from_start) = self.documents.split_at(start);
-            let (row, after) = from_start.split_at(from_start.len().min(old_columns));
+            let old = self.spans.get(anchor.index)?;
+            let (before, from_start) = self.documents.split_at(old.start);
+            let (row, after) = from_start.split_at(old.end - old.start);
             let locate = |key: &DocRowKey| positions.get(&key.id).copied();
             row.iter()
                 .find_map(locate)
@@ -241,23 +340,28 @@ impl RowLayout {
                         })
                 })
         });
-        let estimate = geometry.style.min_height();
-        let row_count = documents.len().div_ceil(columns);
+        let estimate = geometry.estimate();
+        let row_count = spans.len();
         let mut measured = vec![false; row_count];
         self.list = if same_geometry {
+            // A measured height includes the gap above the row, so the gap is part of the key.
             let heights: HashMap<_, _> = self
-                .documents
-                .chunks(old_columns)
+                .spans
+                .iter()
                 .enumerate()
                 .filter(|(index, _)| self.measured[*index])
-                .filter_map(|(index, row)| Some((row, self.list.item_height(index)?)))
+                .filter_map(|(index, span)| {
+                    let row = &self.documents[span.start..span.end];
+                    Some(((row, span.gap.to_bits()), self.list.item_height(index)?))
+                })
                 .collect();
             VirtualList::variable(
-                documents
-                    .chunks(columns)
+                spans
+                    .iter()
                     .zip(&mut measured)
-                    .map(|(row, measured)| {
-                        let height = heights.get(row);
+                    .map(|(span, measured)| {
+                        let row = &documents[span.start..span.end];
+                        let height = heights.get(&(row, span.gap.to_bits()));
                         *measured = height.is_some();
                         height.copied().unwrap_or(estimate)
                     })
@@ -273,6 +377,7 @@ impl RowLayout {
         self.measured = measured;
         self.geometry = Some(geometry);
         self.documents = documents;
+        self.spans = Rc::new(spans);
         self.pending_anchor = anchor;
         if anchor.is_none() {
             self.scroll = 0.0;
@@ -358,7 +463,6 @@ impl RowLayout {
         }
 
         // Complete the prefix in row order so wheel offsets use measured heights.
-        let columns = self.geometry.as_ref().map_or(1, |g| g.style.columns());
         let mut updated = None;
         while index < self.measured.len() && (index < row_count || top < bottom) {
             let previous = self.list.item_height(index).unwrap_or_default();
@@ -366,7 +470,7 @@ impl RowLayout {
                 previous
             } else {
                 self.measured[index] = true;
-                let height = measure(index, top, self.row(index, columns));
+                let height = measure(index, top, self.row(index));
                 if height != previous {
                     let heights = updated.get_or_insert_with(|| match self.list.metrics() {
                         VirtualListMetrics::Fixed { count, item_height } => {
@@ -390,9 +494,10 @@ impl RowLayout {
         }
     }
 
-    fn row(&self, index: usize, columns: usize) -> &[DocRowKey] {
-        let start = index * columns;
-        &self.documents[start..(start + columns).min(self.documents.len())]
+    fn row(&self, index: usize) -> &[DocRowKey] {
+        self.spans
+            .get(index)
+            .map_or(&[], |span| &self.documents[span.start..span.end])
     }
 
     fn resolve(&self, anchor: ScrollAnchor) -> f32 {
@@ -405,19 +510,9 @@ impl RowLayout {
 pub(super) fn virtual_scroll(
     id: impl Into<ElementId>,
     state_key: impl Into<ElementId>,
-    documents: Vec<DocRowKey>,
-    style: RowStyle,
-    render: impl Fn(&[DocRowKey], &App) -> AnyElement + 'static,
-) -> impl IntoElement {
-    virtual_scroll_shared(id, state_key, Rc::new(documents), style, render)
-}
-
-pub(super) fn virtual_scroll_shared(
-    id: impl Into<ElementId>,
-    state_key: impl Into<ElementId>,
     documents: Rc<Vec<DocRowKey>>,
     style: RowStyle,
-    render: impl Fn(&[DocRowKey], &App) -> AnyElement + 'static,
+    render: impl Fn(&DocRowKey, &App) -> AnyElement + 'static,
 ) -> impl IntoElement {
     ui::ViewElement::new(VirtualScroll {
         id: id.into(),
@@ -436,7 +531,7 @@ struct VirtualScroll<F> {
     render: F,
 }
 
-impl<F: Fn(&[DocRowKey], &App) -> AnyElement + 'static> RenderOnce for VirtualScroll<F> {
+impl<F: Fn(&DocRowKey, &App) -> AnyElement + 'static> RenderOnce for VirtualScroll<F> {
     fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.state_key, app, |_, _| {
             Rc::new(RefCell::new(RowLayout::default()))
@@ -462,20 +557,40 @@ impl<F: Fn(&[DocRowKey], &App) -> AnyElement + 'static> RenderOnce for VirtualSc
                 );
                 let overscan = 120.0;
                 let available = ui::size(bounds.size.width.into(), AvailableSpace::MaxContent);
-                let layout_row = |keys: &[DocRowKey], window: &mut Window, app: &mut App| {
-                    let content = (self.render)(keys, app);
-                    let mut element = div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .child(content)
-                        .into_any_element();
-                    let height = element.layout_as_root(available, window, app).height.into();
-                    (element, height)
-                };
+                let spans = Rc::clone(&rows.spans);
+                let track = rows.geometry.as_ref().map(RowGeometry::track);
+                let grid = matches!(style, RowStyle::Grid { .. });
+                let layout_row =
+                    |index: usize, keys: &[DocRowKey], window: &mut Window, app: &mut App| {
+                        let content = match (keys, track) {
+                            ([key], _) if key.full_width || !grid => (self.render)(key, app),
+                            (keys, Some(track)) => div()
+                                .flex()
+                                .w_full()
+                                .gap(px(GRID_GAP))
+                                .children(keys.iter().map(|key| {
+                                    div()
+                                        .flex_shrink(0.0)
+                                        .w(px(track.item_width))
+                                        .h(px(track.item_height))
+                                        .child((self.render)(key, app))
+                                }))
+                                .into_any_element(),
+                            _ => div().into_any_element(),
+                        };
+                        let mut element = div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .pt(px(spans.get(index).map_or(0.0, |span| span.gap)))
+                            .child(content)
+                            .into_any_element();
+                        let height = element.layout_as_root(available, window, app).height.into();
+                        (element, height)
+                    };
                 let mut measured = VecDeque::new();
                 let mounted = rows.prepare_window(height, overscan, |index, top, keys| {
-                    let (element, row_height) = layout_row(keys, window, app);
+                    let (element, row_height) = layout_row(index, keys, window, app);
                     // Keep enough elements for the viewport if the wheel reaches the end.
                     let before = top - height - 2.0 * overscan;
                     while measured.front().is_some_and(|&(_, end, _)| end <= before) {
@@ -484,7 +599,6 @@ impl<F: Fn(&[DocRowKey], &App) -> AnyElement + 'static> RenderOnce for VirtualSc
                     measured.push_back((index, top + row_height, element));
                     row_height
                 });
-                let columns = style.columns();
                 let mut elements = Vec::with_capacity(mounted.visible_range.len());
                 for index in mounted.visible_range {
                     while measured.front().is_some_and(|&(row, _, _)| row < index) {
@@ -495,7 +609,7 @@ impl<F: Fn(&[DocRowKey], &App) -> AnyElement + 'static> RenderOnce for VirtualSc
                     } else {
                         None
                     }
-                    .unwrap_or_else(|| layout_row(rows.row(index, columns), window, app).0);
+                    .unwrap_or_else(|| layout_row(index, rows.row(index), window, app).0);
                     let top = rows.list.item_offset(index).unwrap_or_default() - rows.scroll;
                     elements.push((element, bounds.origin + ui::point(px(0.0), px(top))));
                 }
@@ -539,5 +653,69 @@ impl<F: Fn(&[DocRowKey], &App) -> AnyElement + 'static> RenderOnce for VirtualSc
 impl RowLayout {
     pub(super) fn shares_documents(&self, documents: &Rc<Vec<DocRowKey>>) -> bool {
         Rc::ptr_eq(&self.documents, documents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DocRowKey, RowSpan, grid_columns, partition};
+
+    #[test]
+    fn grid_columns_match_the_web_masonry_breakpoints() {
+        // Container widths less the 24 px padding on each side.
+        for (container, columns) in [
+            (100.0, 1),
+            (252.0, 1),
+            (512.0, 1),
+            (513.0, 2),
+            (756.0, 2),
+            (757.0, 3),
+            (1000.0, 3),
+            (1001.0, 4),
+            (1040.0, 4),
+            (1280.0, 5),
+        ] {
+            assert_eq!(grid_columns(container - 48.0), columns, "{container}");
+        }
+        assert_eq!(grid_columns(f32::NAN), 1);
+        assert_eq!(grid_columns(f32::INFINITY), 64);
+    }
+
+    #[test]
+    fn partition_gives_headers_full_rows_and_packs_cards_left_to_right() {
+        let key = |id: &str| DocRowKey {
+            id: id.into(),
+            content: 0,
+            full_width: false,
+        };
+        let keys = [
+            key("h1").full_width(),
+            key("a"),
+            key("b"),
+            key("c"),
+            key("d"),
+            key("h2").full_width(),
+            key("e"),
+        ];
+        let span = |start, end, gap| RowSpan { start, end, gap };
+        assert_eq!(
+            partition(&keys, 3, 24.0),
+            [
+                span(0, 1, 0.0),
+                span(1, 4, 12.0),
+                span(4, 5, 24.0),
+                span(5, 6, 12.0),
+                span(6, 7, 12.0),
+            ]
+        );
+        assert_eq!(
+            partition(&keys[1..5], 1, 12.0),
+            [
+                span(0, 1, 0.0),
+                span(1, 2, 12.0),
+                span(2, 3, 12.0),
+                span(3, 4, 12.0),
+            ]
+        );
     }
 }

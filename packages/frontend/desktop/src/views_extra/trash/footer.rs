@@ -9,10 +9,7 @@ use ui::{
 };
 use ui_tokens::FONT_SANS;
 
-use super::{
-    DeleteRequest, TrashConfirmations, TrashControls, TrashSelection, confirmation,
-    is_activation_key,
-};
+use super::{TrashConfirmations, TrashControls, TrashSelection, confirmation, is_activation_key};
 use crate::{
     DesktopFlexExt, DesktopPalette, TRASH_ICON_SVG,
     peek_view::{TOOLTIP_GAP, tooltip_bubble},
@@ -300,10 +297,7 @@ impl RenderOnce for TrashFooter {
         let delete_action: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>> =
             writable.then(|| {
                 Rc::new(controls.action(ids, |selection, _, ids| {
-                    selection.pending = Some(DeleteRequest {
-                        ids,
-                        empty_trash: false,
-                    });
+                    selection.pending = Some(ids);
                 })) as Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>
             });
 

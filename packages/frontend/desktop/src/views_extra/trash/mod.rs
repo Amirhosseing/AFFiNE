@@ -1,10 +1,12 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap},
     rc::Rc,
+    sync::Arc,
 };
 
 use ui::{
-    AnyElement, App, Context, Div, Entity, EntityId, Focusable, FontWeight, Global,
+    AnyElement, App, Context, Div, Entity, EntityId, FocusHandle, Focusable, FontWeight, Global,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, RenderOnce,
     StatefulInteractiveElement, Styled, WeakEntity, WeakFocusHandle, Window, div, px, svg,
 };
@@ -25,7 +27,7 @@ use crate::{
         ConfirmAction, ConfirmFocus, ConfirmIds, ConfirmKey, ConfirmModal, OverlayScroll,
         confirm_key, float_confirm,
     },
-    doc_store::{DesktopDocMeta, DesktopDocStore},
+    doc_store::{DesktopDocMeta, DesktopDocStore, DocViews},
     state::DesktopAppState,
     workbench::DesktopShellView,
 };
@@ -46,8 +48,11 @@ pub(crate) fn render_trash_view(
 
 #[derive(Default)]
 struct TrashSelection {
+    /// The multi-select mode of the web trash. It stays on when `Clear` empties the selection.
+    select_mode: bool,
     selected: BTreeSet<String>,
-    pending: Option<DeleteRequest>,
+    /// The documents that wait for the permanent delete confirmation.
+    pending: Option<Vec<String>>,
     confirmation_focus: Option<ConfirmationFocus>,
     failed: bool,
 }
@@ -153,28 +158,29 @@ fn resolve_confirmation(
     cx.notify();
 }
 
-struct DeleteRequest {
-    ids: Vec<String>,
-    empty_trash: bool,
-}
-
 impl TrashSelection {
+    fn leave_select_mode(&mut self) {
+        self.select_mode = false;
+        self.selected.clear();
+    }
+
     fn dismiss(&mut self) {
         self.pending = None;
     }
 
     fn confirm(&mut self, state: &mut DesktopAppState) {
-        let Some(request) = self.pending.take() else {
+        let Some(ids) = self.pending.take() else {
             return;
         };
         self.failed = false;
-        for id in request.ids {
+        for id in ids {
             if state.permanently_delete_doc(&id) {
                 self.selected.remove(&id);
             } else {
                 self.failed = true;
             }
         }
+        self.select_mode &= !self.selected.is_empty();
     }
 }
 
@@ -185,6 +191,31 @@ struct TrashView {
 }
 
 type TrashAction = fn(&mut TrashSelection, &mut DesktopAppState, Vec<String>);
+
+/// The row keys of the trash, shared while the document views stay the same.
+#[derive(Default)]
+struct TrashRowKeys(RefCell<Option<(Arc<DocViews>, Rc<Vec<DocRowKey>>)>>);
+
+impl TrashRowKeys {
+    fn resolve(&self, store: &DesktopDocStore) -> Rc<Vec<DocRowKey>> {
+        let views = store.views();
+        if let Some((cached, keys)) = self.0.borrow().as_ref()
+            && Arc::ptr_eq(cached, &views)
+        {
+            return Rc::clone(keys);
+        }
+        let keys = Rc::new(
+            views
+                .trashed
+                .iter()
+                .filter_map(|id| store.get_doc(id))
+                .map(|entry| DocRowKey::trash(&entry.meta))
+                .collect::<Vec<_>>(),
+        );
+        *self.0.borrow_mut() = Some((views, Rc::clone(&keys)));
+        keys
+    }
+}
 
 #[derive(Clone)]
 struct TrashControls {
@@ -223,6 +254,15 @@ impl TrashControls {
         ids: Vec<String>,
         action: TrashAction,
     ) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
+        self.rows_action(move || ids.clone(), action)
+    }
+
+    /// Like `action`, but reads the document IDs only on a click.
+    fn rows_action(
+        &self,
+        ids: impl Fn() -> Vec<String> + 'static,
+        action: TrashAction,
+    ) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
         let this = self.clone();
         move |_, window, app| {
             this.shell.update(app, |shell, cx| {
@@ -233,7 +273,7 @@ impl TrashControls {
                     return;
                 }
                 let pending = this.selection.update(cx, |selection, cx| {
-                    action(selection, &mut shell.state, ids.clone());
+                    action(selection, &mut shell.state, ids());
                     if selection.pending.is_some() && selection.confirmation_focus.is_none() {
                         let focus = ConfirmationFocus {
                             buttons: ConfirmFocus::new(cx),
@@ -285,6 +325,16 @@ impl RenderOnce for TrashView {
         let selection = window.use_keyed_state(location.key("desktop.trash.state"), app, |_, _| {
             TrashSelection::default()
         });
+        let row_keys =
+            window.use_keyed_state(location.key("desktop.trash.row_keys"), app, |_, _| {
+                TrashRowKeys::default()
+            });
+        let focus = window
+            .use_keyed_state(location.key("desktop.trash.focus"), app, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(app)
+            .clone();
         let controls = TrashControls {
             shell: self.shell.clone(),
             location,
@@ -293,17 +343,24 @@ impl RenderOnce for TrashView {
         let palette = self.palette;
         let shell = self.shell.read(app);
         let store = &shell.state.store;
-        let docs = store.trashed_docs();
+        let keys = row_keys.read(app).resolve(store);
         let writable = !store.is_readonly_sqlite();
         let state = controls.selection.read(app);
-        let selected: Vec<_> = docs
-            .iter()
-            .filter(|doc| state.selected.contains(&doc.id))
-            .map(|doc| doc.id.clone())
-            .collect();
-        let has_rows = !docs.is_empty();
-        let all_selected = has_rows && docs.len() == selected.len();
-        let has_selection = !selected.is_empty();
+        let selected: Vec<_> = if state.selected.is_empty() {
+            Vec::new()
+        } else {
+            keys.iter()
+                .filter(|key| state.selected.contains(&key.id))
+                .map(|key| key.id.clone())
+                .collect()
+        };
+        let has_rows = !keys.is_empty();
+        let all_selected = has_rows && keys.len() == selected.len();
+        let select_mode = state.select_mode && writable && has_rows;
+        let all_ids = {
+            let keys = Rc::clone(&keys);
+            move || keys.iter().map(|key| key.id.clone()).collect::<Vec<_>>()
+        };
         let mut heading = div()
             .flex()
             .flex_wrap()
@@ -323,44 +380,55 @@ impl RenderOnce for TrashView {
                     .child("Trash"),
             );
 
-        if has_rows {
-            let select_all = button(
-                "desktop.trash.select_all",
-                if all_selected { "Clear" } else { "Select all" },
-                palette,
-                writable,
+        // As on the web, `Select all` shows only in the multi-select mode.
+        if select_mode {
+            heading = heading.child(
+                button(
+                    "desktop.trash.select_all",
+                    if all_selected { "Clear" } else { "Select all" },
+                    palette,
+                    writable,
+                )
+                .snapshot("desktop.trash.select_all", Some("desktop.trash.view"))
+                .snapshot_text(if all_selected { "Clear" } else { "Select all" })
+                .on_click({
+                    let toggle = controls.rows_action(all_ids, |selection, _, ids| {
+                        if ids.iter().all(|id| selection.selected.contains(id)) {
+                            selection.selected.clear();
+                        } else {
+                            selection.selected = ids.into_iter().collect();
+                        }
+                    });
+                    let select_bar = focus.clone();
+                    // The multi-select bar keeps the focus so that `Escape` leaves the mode.
+                    move |event, window, app| {
+                        toggle(event, window, app);
+                        window.focus(&select_bar, app);
+                    }
+                }),
             );
-            let empty = button("desktop.trash.empty", "Empty Trash", palette, writable)
-                .snapshot("desktop.trash.empty", Some("desktop.trash.view"))
-                .text_color(palette.danger);
-            heading = if writable {
-                let all: Vec<_> = docs.iter().map(|doc| doc.id.clone()).collect();
-                heading
-                    .child(select_all.on_click(controls.action(
-                        all.clone(),
-                        |selection, _, ids| {
-                            if ids.iter().all(|id| selection.selected.contains(id)) {
-                                selection.selected.clear();
-                            } else {
-                                selection.selected = ids.into_iter().collect();
-                            }
-                        },
-                    )))
-                    .child(confirmation_trigger(
-                        empty,
-                        palette,
-                        controls.action(all, |selection, _, ids| {
-                            selection.pending = Some(DeleteRequest {
-                                ids,
-                                empty_trash: true,
-                            });
-                        }),
-                    ))
-            } else {
-                heading.child(select_all).child(empty)
-            };
         }
 
+        let escape = {
+            let selection = controls.selection.clone();
+            move |event: &KeyDownEvent, window: &mut Window, app: &mut App| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                let left = selection.update(app, |selection, cx| {
+                    let left = selection.pending.is_none() && selection.select_mode;
+                    if left {
+                        selection.leave_select_mode();
+                        cx.notify();
+                    }
+                    left
+                });
+                if left {
+                    window.prevent_default();
+                    app.stop_propagation();
+                }
+            }
+        };
         let mut root = div()
             .id("desktop.trash.view")
             .snapshot("desktop.trash.view", Some("desktop.workbench"))
@@ -374,9 +442,11 @@ impl RenderOnce for TrashView {
             .font_family(FONT_SANS)
             .text_color(palette.text_primary)
             .child(heading);
-        if has_selection {
+        if select_mode {
             root = root.child(
                 div()
+                    .track_focus(&focus)
+                    .on_key_down(escape)
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -397,7 +467,14 @@ impl RenderOnce for TrashView {
                         palette,
                         writable,
                         &controls,
-                    )),
+                    ))
+                    .child(
+                        button("desktop.trash.select_done", "Done", palette, writable)
+                            .snapshot("desktop.trash.select_done", Some("desktop.trash.view"))
+                            .on_click(controls.action(Vec::new(), |selection, _, _| {
+                                selection.leave_select_mode();
+                            })),
+                    ),
             );
         }
         if state.failed {
@@ -412,22 +489,27 @@ impl RenderOnce for TrashView {
         let scroll_key = controls.location.key("desktop.trash.scroll");
         root = if has_rows {
             let render_controls = controls.clone();
+            let select_bar = focus.clone();
             root.child(virtual_scroll(
                 scroll_key,
                 controls.location.key("desktop.trash.rows"),
-                docs.into_iter().map(DocRowKey::trash).collect(),
+                keys,
                 RowStyle::Trash,
-                move |keys, app| {
+                move |key, app| {
                     let store = &render_controls.shell.read(app).state.store;
                     let selection = render_controls.selection.read(app);
-                    keys.first()
-                        .and_then(|key| store.get_doc(&key.id))
-                        .map_or_else(
-                            || div().into_any_element(),
-                            |doc| {
-                                trash_row(&doc.meta, selection, palette, writable, &render_controls)
-                            },
-                        )
+                    store.get_doc(&key.id).map_or_else(
+                        || div().into_any_element(),
+                        |doc| {
+                            trash_row(
+                                &doc.meta,
+                                selection,
+                                (palette, writable),
+                                &render_controls,
+                                &select_bar,
+                            )
+                        },
+                    )
                 },
             ))
         } else {
@@ -457,24 +539,54 @@ impl RenderOnce for TrashView {
 fn trash_row(
     doc: &DesktopDocMeta,
     state: &TrashSelection,
-    palette: DesktopPalette,
-    writable: bool,
+    (palette, writable): (DesktopPalette, bool),
     controls: &TrashControls,
+    select_bar: &FocusHandle,
 ) -> AnyElement {
     let identity = doc_identity(&doc.id);
     let checked = state.selected.contains(&doc.id);
-    let select = button(("DesktopTrashSelect", identity), "", palette, writable)
-        .child(selection_icon(checked, palette));
-    let select = if writable {
-        select.on_click(controls.action(vec![doc.id.clone()], |selection, _, ids| {
+    let toggle = writable.then(|| {
+        let toggle = Rc::new(controls.action(vec![doc.id.clone()], |selection, _, ids| {
+            selection.select_mode = true;
             if let Some(id) = ids.into_iter().next()
                 && !selection.selected.remove(&id)
             {
                 selection.selected.insert(id);
             }
-        }))
-    } else {
-        select
+        }));
+        let select_bar = select_bar.clone();
+        // The multi-select bar takes the focus so that `Escape` can leave the mode.
+        move |event: &ui::ClickEvent, window: &mut Window, app: &mut App| {
+            toggle(event, window, app);
+            window.focus(&select_bar, app);
+        }
+    });
+    let select = button(("DesktopTrashSelect", identity), "", palette, writable)
+        .snapshot(
+            ui::snap_id!("desktop.trash.select.{}", doc.id),
+            Some("desktop.trash.view"),
+        )
+        .child(selection_icon(checked, palette));
+    let select = match toggle.clone() {
+        Some(toggle) => select.on_click(toggle),
+        None => select,
+    };
+    // As on the web, a click on the title in the select mode toggles the document, even
+    // when `Clear` emptied the selection.
+    let title = div()
+        .id(("DesktopTrashOpen", identity))
+        .snapshot(
+            ui::snap_id!("desktop.trash.open.{}", doc.id),
+            Some("desktop.trash.view"),
+        )
+        .flex_1()
+        .min_w(px(100.0))
+        .truncate()
+        .cursor_pointer()
+        .child(doc.title.clone());
+    let title = match toggle.filter(|_| state.select_mode) {
+        Some(toggle) => title.on_click(toggle),
+        None => title.on_click(controls.open(doc.id.clone())),
     };
     div()
         .id(("DesktopTrashRow", identity))
@@ -490,20 +602,7 @@ fn trash_row(
         .rounded(px(6.0))
         .hover(move |style| style.bg(palette.hover_overlay))
         .child(select)
-        .child(
-            div()
-                .id(("DesktopTrashOpen", identity))
-                .snapshot(
-                    ui::snap_id!("desktop.trash.open.{}", doc.id),
-                    Some("desktop.trash.view"),
-                )
-                .flex_1()
-                .min_w(px(100.0))
-                .truncate()
-                .cursor_pointer()
-                .child(doc.title.clone())
-                .on_click(controls.open(doc.id.clone())),
-        )
+        .child(title)
         .child(
             div()
                 .text_size(px(12.0))
@@ -537,9 +636,11 @@ fn restore_button(
     writable: bool,
     controls: &TrashControls,
 ) -> ui::Stateful<Div> {
+    // `Clear` keeps the select mode with no documents, and then the bar actions do nothing.
+    let enabled = writable && !ids.is_empty();
     let button =
-        button(id, "Restore", palette, writable).snapshot(snapshot, Some("desktop.trash.view"));
-    if !writable {
+        button(id, "Restore", palette, enabled).snapshot(snapshot, Some("desktop.trash.view"));
+    if !enabled {
         return button;
     }
     button.on_click(controls.action(ids, |selection, state, ids| {
@@ -548,6 +649,7 @@ fn restore_button(
                 selection.selected.remove(&id);
             }
         }
+        selection.select_mode &= !selection.selected.is_empty();
     }))
 }
 
@@ -559,21 +661,17 @@ fn delete_button(
     writable: bool,
     controls: &TrashControls,
 ) -> ui::Stateful<Div> {
-    let button = button(id, "Delete permanently", palette, writable)
-        .snapshot(snapshot, Some("desktop.trash.view"))
-        .text_color(palette.danger);
-    if !writable {
+    let enabled = writable && !ids.is_empty();
+    let button = button(id, "Delete permanently", palette, enabled)
+        .snapshot(snapshot, Some("desktop.trash.view"));
+    if !enabled {
         return button;
     }
+    let button = button.text_color(palette.danger);
     confirmation_trigger(
         button,
         palette,
-        controls.action(ids, |selection, _, ids| {
-            selection.pending = Some(DeleteRequest {
-                ids,
-                empty_trash: false,
-            });
-        }),
+        controls.action(ids, |selection, _, ids| selection.pending = Some(ids)),
     )
 }
 
@@ -618,15 +716,10 @@ fn confirmation(
         buttons.settle(writable, window, app);
     }
     let state = controls.selection.read(app);
-    let (Some(request), Some(focus)) = (&state.pending, &state.confirmation_focus) else {
+    let (Some(ids), Some(focus)) = (&state.pending, &state.confirmation_focus) else {
         return div().into_any_element();
     };
-    let count = request.ids.len();
-    let title = if request.empty_trash {
-        "Empty Trash?"
-    } else {
-        "Delete permanently?"
-    };
+    let count = ids.len();
     let description = if count == 1 {
         "This document will be permanently deleted. This action cannot be undone.".to_string()
     } else {
@@ -647,7 +740,7 @@ fn confirmation(
             body: ui::snap_id!("desktop.trash.confirm.body"),
             description: ui::snap_id!("desktop.trash.confirm.description"),
         },
-        title: title.into(),
+        title: "Delete permanently?".into(),
         description: description.into(),
         confirm_label: "Delete permanently",
         writable,
@@ -682,10 +775,7 @@ mod tests {
             let id = state.store.trashed_docs()[0].id.clone();
             let active_id = state.store.visible_docs()[0].id.clone();
             let mut selection = TrashSelection {
-                pending: Some(DeleteRequest {
-                    ids: vec![id.clone()],
-                    empty_trash: false,
-                }),
+                pending: Some(vec![id.clone()]),
                 ..TrashSelection::default()
             };
             let before = state

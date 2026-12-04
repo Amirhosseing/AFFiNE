@@ -40,7 +40,7 @@ use super::{
     doc_order::{DocOrder, order_docs},
     journals::LocalZone,
     max_width, menu_button, normalize_timestamp, resolve_tag_color,
-    scroll::{DocRowKey, RowStyle, doc_identity, virtual_scroll_shared},
+    scroll::{DocRowKey, RowStyle, doc_identity, virtual_scroll},
     selection_icon, tag_chip, update_tag, vertical_scroll,
 };
 use crate::{
@@ -55,12 +55,13 @@ pub(crate) fn render_doc_list_view(
     heading: &str,
     _subtitle: &str,
     docs: Vec<&DesktopDocMeta>,
-    _scroll_y: f32,
+    pane_width: f32,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement {
     ui::ViewElement::new(DocsExplorer {
         pane_idx,
+        pane_width,
         heading: heading.into(),
         ids: docs.into_iter().map(|doc| doc.id.clone()).collect(),
         palette,
@@ -70,6 +71,7 @@ pub(crate) fn render_doc_list_view(
 
 struct DocsExplorer {
     pane_idx: usize,
+    pane_width: f32,
     heading: SharedString,
     ids: Vec<String>,
     palette: DesktopPalette,
@@ -172,12 +174,18 @@ impl RenderOnce for DocsExplorer {
         let viewport_size = window.viewport_size();
         let compact_width = viewport_size.width <= px(720.0);
         let compact_height = viewport_size.height < px(280.0);
-        let mut header = div().flex().items_center().gap(px(2.0)).w_full().min_w_0();
-        header = if compact_height {
-            header.overflow_hidden()
-        } else {
-            header.flex_wrap()
+        // A narrow pane wraps the controls. A short pane makes them smaller so that the rows
+        // keep their height, but every control keeps its full width.
+        let compact = |button: ui::Stateful<ui::Div>| {
+            button.when(compact_height, |button| button.min_h(px(24.0)).px(px(4.0)))
         };
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.0))
+            .w_full()
+            .min_w_0();
         for (id, name, target) in [
             ("desktop.explorer.nav.docs", "All Docs", Destination::Docs),
             (
@@ -195,7 +203,7 @@ impl RenderOnce for DocsExplorer {
             let navigate = controls.navigate(DesktopRoute::AllDocs, Some(target));
             let controls = controls.clone();
             header = header.child(
-                button(id, name, palette, true)
+                compact(button(id, name, palette, true))
                     .snapshot(id, Some("desktop.workbench"))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -240,7 +248,6 @@ impl RenderOnce for DocsExplorer {
                     prefs.ascending,
                     prefs.group_by.clone(),
                     &collapsed_groups,
-                    grid,
                     selecting && writable,
                     &selected_set,
                     &today_date,
@@ -285,7 +292,13 @@ impl RenderOnce for DocsExplorer {
             .flex()
             .flex_col()
             .size_full()
-            .px(px(if compact_width { 12.0 } else { 24.0 }))
+            // The responsive side padding of the web docs list, smaller in a short pane.
+            .px(px(match self.pane_width {
+                _ if compact_height => 12.0,
+                width if width > 500.0 => 24.0,
+                width if width > 393.0 => 20.0,
+                _ => 16.0,
+            }))
             .pt(px(if compact_height { 4.0 } else { 14.0 }))
             .gap(px(if compact_height { 4.0 } else { 12.0 }))
             .font_family(FONT_SANS)
@@ -295,7 +308,7 @@ impl RenderOnce for DocsExplorer {
             header = header
                 .child(div().flex_1())
                 .child(
-                    button("desktop.explorer.list", "List", palette, true)
+                    compact(button("desktop.explorer.list", "List", palette, true))
                         .bg(if grid {
                             ui::transparent_black()
                         } else {
@@ -318,7 +331,7 @@ impl RenderOnce for DocsExplorer {
                         }),
                 )
                 .child(
-                    button("desktop.explorer.grid", "Grid", palette, true)
+                    compact(button("desktop.explorer.grid", "Grid", palette, true))
                         .snapshot("desktop.explorer.grid", Some("desktop.workbench"))
                         .bg(if grid {
                             palette.bg_pill
@@ -342,28 +355,33 @@ impl RenderOnce for DocsExplorer {
                         }),
                 )
                 .child(
-                    menu_button("desktop.explorer.sort", "Sort", palette, true)
+                    compact(menu_button("desktop.explorer.sort", "Sort", palette, true))
                         .on_click(controls.open_popup(|| Menu::Order)),
                 )
                 .child({
                     let trigger_bounds = controls.display_menu.read(app).trigger_bounds_cell();
-                    menu_button("desktop.explorer.display", "Display", palette, true)
-                        .snapshot("desktop.explorer.display", Some("desktop.workbench"))
-                        .relative()
-                        .child(
-                            ui::canvas(
-                                move |bounds, _, _| {
-                                    trigger_bounds.set(Some(bounds));
-                                },
-                                |_, (), _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
+                    compact(menu_button(
+                        "desktop.explorer.display",
+                        "Display",
+                        palette,
+                        true,
+                    ))
+                    .snapshot("desktop.explorer.display", Some("desktop.workbench"))
+                    .relative()
+                    .child(
+                        ui::canvas(
+                            move |bounds, _, _| {
+                                trigger_bounds.set(Some(bounds));
+                            },
+                            |_, (), _, _| {},
                         )
-                        .on_click(controls.open_display_menu())
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .on_click(controls.open_display_menu())
                 })
                 .child(
-                    menu_button(
+                    compact(menu_button(
                         "desktop.explorer.filter",
                         match filter {
                             None => "All types",
@@ -372,16 +390,16 @@ impl RenderOnce for DocsExplorer {
                         },
                         palette,
                         true,
-                    )
+                    ))
                     .on_click(controls.open_popup(|| Menu::Filter)),
                 )
                 .child(
-                    button(
+                    compact(button(
                         "desktop.explorer.select",
                         if selecting { "Done" } else { "Select" },
                         palette,
                         writable,
-                    )
+                    ))
                     .snapshot("desktop.explorer.select", Some("desktop.workbench"))
                     .when(writable, |button| {
                         button.on_click(controls.change(|state, _| {
@@ -397,7 +415,11 @@ impl RenderOnce for DocsExplorer {
                 .when(on_route == DesktopRoute::AllDocs, |header| {
                     header.child(
                         div()
-                            .pl(px(if compact_width { 2.0 } else { 8.0 }))
+                            .pl(px(if compact_width || compact_height {
+                                2.0
+                            } else {
+                                8.0
+                            }))
                             .child(new_doc_button(&controls, palette, writable)),
                     )
                 });
@@ -574,7 +596,7 @@ impl RenderOnce for DocsExplorer {
             let render_controls = controls.clone();
             let selecting_rows = selecting && writable;
             let grouped = prefs.group_by.is_some();
-            let style = if grid && !grouped {
+            let style = if grid {
                 RowStyle::Grid {
                     selecting: selecting_rows,
                 }
@@ -593,14 +615,14 @@ impl RenderOnce for DocsExplorer {
                 grouped,
                 active_pinned_col.as_deref().unwrap_or_default()
             ));
-            root.child(virtual_scroll_shared(
+            root.child(virtual_scroll(
                 scroll_key,
                 state_key,
                 cached.row_keys,
                 style,
-                move |keys, app| {
+                move |key, app| {
                     doc_row(
-                        keys,
+                        key,
                         (grid, writable, can_split),
                         &order_ids,
                         &prefs_for_rows,

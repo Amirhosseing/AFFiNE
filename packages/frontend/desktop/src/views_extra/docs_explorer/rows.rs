@@ -11,7 +11,7 @@ use ui_tokens::{ThemeMode, icons};
 use super::{
     Controls, DocAction, DocRowKey, ExplorerGroup, ExplorerState, PageWidth, display_time,
     doc_identity,
-    grouping::{GRID_PAIR_PREFIX, GROUP_HEADER_PREFIX, render_group_header},
+    grouping::{GROUP_HEADER_PREFIX, render_group_header},
     max_width, resolve_tag_color, selection_icon, tag_chip,
 };
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn doc_row(
-    keys: &[DocRowKey],
+    key: &DocRowKey,
     (grid, writable, can_split): (bool, bool, bool),
     order: &Rc<Vec<String>>,
     prefs: &DisplayPreference,
@@ -33,16 +33,13 @@ pub(super) fn doc_row(
     controls: &Controls,
     app: &App,
 ) -> AnyElement {
-    let Some(first_key) = keys.first() else {
-        return div().into_any_element();
-    };
     let shell = controls.shell.read(app);
     let store = &shell.state.store;
     let theme = shell.state.theme;
     let state = controls.state.read(app);
     let selecting = state.selecting && writable;
 
-    if let Some(group_key) = first_key.id.strip_prefix(GROUP_HEADER_PREFIX) {
+    if let Some(group_key) = key.id.strip_prefix(GROUP_HEADER_PREFIX) {
         let Some(group) = groups.iter().find(|g| g.key == group_key) else {
             return div().into_any_element();
         };
@@ -57,72 +54,22 @@ pub(super) fn doc_row(
         );
     }
 
-    let tag_color = |tag: &str| resolve_tag_color(tag, store, theme);
-    let views = store.views();
-
-    if let Some(pair) = first_key.id.strip_prefix(GRID_PAIR_PREFIX) {
-        let mut ids = pair.split('\0').filter(|s| !s.is_empty());
-        let first_doc = ids.next().and_then(|id| store.get_doc(id)).map(|e| &e.meta);
-        let second_doc = ids.next().and_then(|id| store.get_doc(id)).map(|e| &e.meta);
-        let Some(first) = first_doc else {
-            return div().into_any_element();
-        };
-        let render_card = |doc: &DesktopDocMeta| {
-            doc_item(
-                doc,
-                (&views, &tag_color),
-                (true, writable, can_split),
-                (selecting, state.selected.contains(&doc.id)),
-                prefs,
-                props,
-                (palette, theme),
-                (controls, order),
-            )
-        };
-        let first_el = render_card(first);
-        let second_el = second_doc.map_or_else(|| div().flex_1().into_any_element(), render_card);
-        return div()
-            .flex()
-            .w_full()
-            .gap(px(12.0))
-            .pb(px(12.0))
-            .child(first_el)
-            .child(second_el)
-            .into_any_element();
-    }
-
-    let mut cards = keys.iter().filter_map(|key| {
-        let doc = &store.get_doc(&key.id)?.meta;
-        Some(doc_item(
-            doc,
-            (&views, &tag_color),
-            (grid, writable, can_split),
-            (selecting, state.selected.contains(&doc.id)),
-            prefs,
-            props,
-            (palette, theme),
-            (controls, order),
-        ))
-    });
-    let Some(first) = cards.next() else {
+    let Some(entry) = store.get_doc(&key.id) else {
         return div().into_any_element();
     };
-    if grid {
-        div()
-            .flex()
-            .w_full()
-            .gap(px(12.0))
-            .pb(px(12.0))
-            .child(first)
-            .child(
-                cards
-                    .next()
-                    .unwrap_or_else(|| div().flex_1().into_any_element()),
-            )
-            .into_any_element()
-    } else {
-        first
-    }
+    let doc = &entry.meta;
+    doc_item(
+        doc,
+        (&store.views(), &|tag: &str| {
+            resolve_tag_color(tag, store, theme)
+        }),
+        (grid, writable, can_split),
+        (selecting, state.selected.contains(&doc.id)),
+        prefs,
+        props,
+        (palette, theme),
+        (controls, order),
+    )
 }
 
 pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
@@ -288,9 +235,8 @@ fn doc_item(
             header_row = header_row.child(act);
         }
         base.flex()
-            .flex_1()
+            .size_full()
             .flex_col()
-            .min_h(px(148.0))
             .p(px(16.0))
             .gap(px(8.0))
             .rounded(px(12.0))
@@ -308,9 +254,10 @@ fn doc_item(
                 card.child(
                     div()
                         .flex_1()
-                        .min_h_0()
-                        .truncate()
-                        .text_size(px(13.0))
+                        .min_h(px(20.0))
+                        .overflow_hidden()
+                        .text_size(px(12.0))
+                        .line_height(px(20.0))
                         .text_color(palette.text_muted)
                         .child(doc.summary.clone()),
                 )
@@ -324,7 +271,7 @@ fn doc_item(
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .min_h(px(38.0))
+            .min_h(px(42.0))
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(4.0))
@@ -727,13 +674,14 @@ mod tests {
                     .context("create the tag")?;
             }
             store.load_navigation();
-            store
+            let meta = &mut store
                 .docs
                 .get_mut("doc-sync")
                 .context("get the showcase document")?
-                .meta
-                .tags
-                .extend(["semantic".into(), "literal".into()]);
+                .meta;
+            meta.tags.extend(["semantic".into(), "literal".into()]);
+            // The newest document takes the first grid row, inside the viewport.
+            meta.updated_at_ms = 1_900_000_000_000;
             store.touch_meta();
             state.navigate_active_pane(DesktopRoute::AllDocs);
 

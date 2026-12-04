@@ -365,7 +365,10 @@ fn trash_and_permanent_delete_clear_peek_panes_parked_tabs_and_history_and_survi
         });
         if !projected {
             ui.frame();
-            ui.click("desktop.trash.empty");
+            // The select mode deletes every trashed document, as the web trash does.
+            ui.click(&format!("desktop.trash.select.{TARGET}"));
+            ui.click("desktop.trash.select_all");
+            ui.click("desktop.trash.delete_selected");
             ui.click("desktop.trash.confirm.delete");
         }
         ui.frame();

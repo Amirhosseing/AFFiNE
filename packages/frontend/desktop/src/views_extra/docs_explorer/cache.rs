@@ -44,7 +44,6 @@ pub(super) struct ExplorerOrderCache {
     ascending: bool,
     group_by: Option<ExplorerGroupBy>,
     collapsed: BTreeSet<String>,
-    grid_grouped: bool,
     selecting_grouped: bool,
     selected_grouped: BTreeSet<String>,
     today_date: String,
@@ -65,14 +64,12 @@ impl ExplorerOrderCache {
         ascending: bool,
         group_by: Option<ExplorerGroupBy>,
         collapsed: &BTreeSet<String>,
-        grid: bool,
         selecting: bool,
         selected: &BTreeSet<String>,
         today_date: &str,
         theme: ThemeMode,
     ) -> CachedExplorerOrder {
         let views = store.views();
-        let grid_grouped = group_by.is_some() && grid;
         let selecting_grouped = group_by.is_some() && selecting;
         let selected_grouped = if selecting_grouped {
             selected.clone()
@@ -93,7 +90,6 @@ impl ExplorerOrderCache {
                 && cached.ascending == ascending
                 && cached.group_by == group_by
                 && cached.collapsed == collapsed_grouped
-                && cached.grid_grouped == grid_grouped
                 && cached.selecting_grouped == selecting_grouped
                 && cached.selected_grouped == selected_grouped
                 && cached.today_date == today_date
@@ -129,7 +125,7 @@ impl ExplorerOrderCache {
                 &docs_by_id,
                 &views,
                 &collapsed_grouped,
-                (grid_grouped, selecting_grouped, &selected_grouped),
+                (selecting_grouped, &selected_grouped),
             ));
             (groups, order_ids, row_keys)
         } else {
@@ -151,7 +147,6 @@ impl ExplorerOrderCache {
             ascending,
             group_by,
             collapsed: collapsed_grouped,
-            grid_grouped,
             selecting_grouped,
             selected_grouped,
             today_date: today_date.to_owned(),
@@ -197,7 +192,6 @@ mod tests {
             ascending,
             None,
             &empty_set,
-            false,
             false,
             &empty_set,
             "2026-12-03",
@@ -317,7 +311,6 @@ mod tests {
             false,
             None,
             &empty_set,
-            false,
             false,
             &empty_set,
             "2026-12-03",

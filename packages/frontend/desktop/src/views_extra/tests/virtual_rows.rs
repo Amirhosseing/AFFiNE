@@ -5,7 +5,7 @@ use ui_tokens::ThemeMode;
 
 use super::{
     DesktopAppState, DesktopRoute, DocRowKey, FALLBACK_TAG_RGB, RowGeometry, RowLayout, RowStyle,
-    Shell,
+    Shell, grid_columns,
 };
 
 const ROW_TIME: i64 = 1_900_000_000_000;
@@ -205,25 +205,49 @@ fn trash_rows_measure_wrapped_commands_at_narrow_width() {
 }
 
 #[test]
-fn explorer_grid_keeps_two_columns_and_reaches_an_odd_final_row() {
+fn explorer_grid_fills_responsive_columns_and_keeps_the_final_card_width() {
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
-    let existing = state.store.visible_docs().len();
-    let count = if existing.is_multiple_of(2) { 41 } else { 40 };
-    let docs = append_rows(&mut state, count, ROW_TIME, false);
+    append_rows(&mut state, 41, ROW_TIME, false);
     let last = state.store.visible_docs().last().unwrap().id.clone();
     state.navigate_active_pane(DesktopRoute::AllDocs);
     let app = Shell::with_state(1280, state);
     app.click("desktop.explorer.grid");
-    let left = app.bounds(&format!("desktop.list.doc.{}", docs[docs.len() - 1]));
-    let right = app.bounds(&format!("desktop.list.doc.{}", docs[docs.len() - 2]));
-    assert_eq!(left.y, right.y);
-    assert_eq!(left.x + left.width + 12.0, right.x);
+    let cards = || {
+        app.update(|_, window, _| {
+            let mut cards: Vec<_> = window
+                .frame_snapshot()
+                .elements
+                .iter()
+                .filter(|(id, _)| id.starts_with("desktop.list.doc."))
+                .map(|(_, card)| card.bounds)
+                .collect();
+            cards.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+            cards
+        })
+    };
+    let top = cards();
+    let first_row: Vec<_> = top.iter().filter(|card| card.y == top[0].y).collect();
+    let columns = first_row.len();
+    let content = first_row[columns - 1].x + first_row[columns - 1].width - first_row[0].x;
+    assert_eq!(columns, grid_columns(content));
+    assert!(columns > 2, "{columns} columns in {content} px");
+    for pair in first_row.windows(2) {
+        assert_eq!(pair[0].width, pair[1].width);
+        assert!((pair[0].x + pair[0].width + 24.0 - pair[1].x).abs() < 0.5);
+        assert!((pair[0].height - pair[0].width * 1.26).abs() < 1.0);
+    }
+    let second_row = top.iter().find(|card| card.y > top[0].y).unwrap();
+    assert!((second_row.y - (top[0].y + top[0].height + 24.0)).abs() < 1.0);
+
     app.scroll(850.0, 600.0, -100_000.0);
-    assert!(!app.contains(&format!("desktop.list.doc.{}", docs[docs.len() - 1])));
-    let final_row = app.bounds(&format!("desktop.list.doc.{last}"));
-    assert_eq!(final_row.x, left.x);
-    assert!(final_row.width < right.x + right.width - final_row.x);
-    assert!(final_row.y + final_row.height < 800.0);
+    let final_card = app.bounds(&format!("desktop.list.doc.{last}"));
+    assert_eq!(final_card.width, first_row[0].width);
+    assert!(
+        first_row
+            .iter()
+            .any(|card| (card.x - final_card.x).abs() < 0.5)
+    );
+    assert!(final_card.y + final_card.height < 800.0);
 }
 
 #[test]
@@ -362,4 +386,34 @@ fn explorer_row_key_invalidates_when_attached_tag_is_renamed() {
         &state.store.views(),
     );
     assert!(before != after);
+}
+
+#[test]
+fn trash_select_all_round_trips_in_the_select_mode_until_escape() {
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+    let ids = append_rows(&mut state, 3, ROW_TIME, true);
+    state.navigate_active_pane(DesktopRoute::Trash);
+    let app = Shell::with_state(1280, state);
+    let label = |app: &Shell| {
+        app.update(|_, window, _| {
+            let snapshot = window.frame_snapshot();
+            snapshot
+                .elements
+                .get("desktop.trash.select_all")
+                .and_then(|button| button.text.clone())
+        })
+    };
+    assert_eq!(label(&app), None);
+
+    app.click(&format!("desktop.trash.select.{}", ids[0]));
+    // `Clear` empties the selection and keeps the select mode, so `Select all` stays.
+    for expected in ["Select all", "Clear", "Select all", "Clear"] {
+        assert_eq!(label(&app).as_deref(), Some(expected));
+        assert!(app.contains("desktop.trash.select_done"));
+        app.click("desktop.trash.select_all");
+    }
+    assert_eq!(label(&app).as_deref(), Some("Select all"));
+    app.key("escape");
+    assert_eq!(label(&app), None);
+    assert!(!app.contains("desktop.trash.select_done"));
 }
