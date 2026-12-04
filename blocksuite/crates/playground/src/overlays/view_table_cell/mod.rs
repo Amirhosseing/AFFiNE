@@ -1,5 +1,6 @@
 //! In-place live `Y.Text` editing glue for `affine:table` cells on [`PlaygroundView`].
 
+mod area;
 mod navigation;
 mod paint;
 mod pointer;
@@ -17,7 +18,7 @@ use std::rc::Rc;
 
 use blocksuite_editor::inline_input::{TextSplice, utf16_len};
 use blocksuite_playground_doc::read::{BlockContent, TableData};
-use ui::{Context, KeyDownEvent, Window};
+use ui::{Context, Window};
 
 use crate::{
     PlaygroundView,
@@ -58,6 +59,7 @@ impl PlaygroundView {
 
         if let Some(mut cell) = self.table_cell.take() {
             if end == InlineTargetEnd::CommitPreedit
+                && !self.table_is_readonly()
                 && let Some((start, del, insert)) = cell.input.unmark()
             {
                 let now_ms = cx.as_ref().map(|cx| self.now_ms(cx) as u64).unwrap_or(0);
@@ -151,6 +153,21 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if shift
+            && self.table_cell.as_ref().is_some_and(|cell| {
+                cell.block_id == block_id
+                    && (cell.area.is_some() || cell.row_id != row_id || cell.column_id != column_id)
+            })
+            && self.select_table_area(&row_id, &column_id, window, cx)
+        {
+            if let Some(cell) = self.table_cell.as_mut() {
+                cell.dragging = screen_pos.is_some();
+            }
+            return;
+        }
+        if let Some(cell) = self.table_cell.as_mut() {
+            cell.area = None;
+        }
         let same_cell = self.table_cell.as_ref().is_some_and(|c| {
             c.block_id == block_id && c.row_id == row_id && c.column_id == column_id
         });
@@ -272,7 +289,9 @@ impl PlaygroundView {
         self.table_cell_update_anchors();
         self.reset_caret_blink(cx);
         self.editor_focus.focus(window, cx);
-        window.request_virtual_keyboard();
+        if !self.table_is_readonly() {
+            window.request_virtual_keyboard();
+        }
         window.notify_text_input_changed(&self.editor_focus);
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
@@ -286,6 +305,9 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut InlineTableCell) -> Option<TextSplice>,
     ) -> Option<()> {
+        if self.table_is_readonly() || self.has_table_area() {
+            return None;
+        }
         let (block_id, row_id, column_id, splice) = {
             let cell = self.table_cell.as_mut()?;
             cell.goal_x = None;
@@ -334,6 +356,9 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut InlineTableCell) -> R,
     ) -> Option<R> {
+        if self.has_table_area() {
+            return None;
+        }
         let (out, block_id, composing_changed) = {
             let cell = self.table_cell.as_mut()?;
             let was_composing = cell.input.composing();
@@ -499,256 +524,6 @@ impl PlaygroundView {
             .iter()
             .find(|c| c.row_id == row_id && c.column_id == column_id)?;
         Some((block.x, block.y, hit))
-    }
-
-    /// Handle keyboard events while a table cell is focused in place. Returns `true` if consumed.
-    pub(crate) fn table_cell_key_down(
-        &mut self,
-        e: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(composing) = self.table_cell.as_ref().map(|c| c.input.composing()) else {
-            return false;
-        };
-        let key = e.keystroke.key.as_str();
-        let m = e.keystroke.modifiers;
-        let cmd = m.secondary(cx);
-        if composing || (e.prefer_character_input && key != "escape") {
-            if key == "escape" {
-                let _ = self.table_cell_input(window, cx, |cell| {
-                    cell.input.cancel_preedit();
-                    cell.clear_preedit_anchors();
-                });
-                return true;
-            }
-            return false;
-        }
-        match key {
-            "escape" => {
-                if let Some(cell) = self.table_cell.as_mut() {
-                    if cell.col_resize_drag.take().is_some() {
-                        cx.notify();
-                        return true;
-                    }
-                    if cell.axis_menu.take().is_some() {
-                        cx.notify();
-                        return true;
-                    }
-                }
-                let table_block_id = self.table_cell.as_ref().map(|c| c.block_id.clone());
-                self.finish_inline_targets(InlineTargetEnd::CommitPreedit, Some(window), Some(cx));
-                if let Some(id) = table_block_id {
-                    self.set_block_selection(vec![id], false, window, cx);
-                }
-                true
-            }
-            "tab" => true,
-            "enter" => {
-                let _ = self.table_cell_edit(window, cx, |c| c.input.replace(None, "\n"));
-                true
-            }
-            "left" if !cmd && !m.shift => {
-                let at_start = self
-                    .table_cell
-                    .as_ref()
-                    .is_some_and(|c| c.input.selection == (0..0));
-                if at_start && let Some((bid, rows, cols, r, c)) = self.focused_table_grid() {
-                    if c > 0 {
-                        self.focus_table_cell_at_edge(
-                            bid,
-                            rows[r].clone(),
-                            cols[c - 1].clone(),
-                            true,
-                            window,
-                            cx,
-                        );
-                    } else if r > 0 {
-                        self.focus_table_cell_at_edge(
-                            bid,
-                            rows[r - 1].clone(),
-                            cols[cols.len() - 1].clone(),
-                            true,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        self.exit_table_to_adjacent_block(&bid, false, false, window, cx);
-                    }
-                    return true;
-                }
-                if let Some(cell) = self.table_cell.as_mut() {
-                    cell.goal_x = None;
-                }
-                if let Some(Some(splice)) = self
-                    .table_cell
-                    .as_mut()
-                    .and_then(|c| c.input.key(key, false, false))
-                {
-                    let _ = self.table_cell_edit(window, cx, |_| Some(splice));
-                } else {
-                    self.reveal_table_cell();
-                    self.table_cell_update_anchors();
-                    self.reset_caret_blink(cx);
-                    window.notify_text_selection_changed(&self.editor_focus);
-                    cx.notify();
-                }
-                true
-            }
-            "right" if !cmd && !m.shift => {
-                let at_end = self.table_cell.as_ref().is_some_and(|c| {
-                    let len = utf16_len(&c.input.text);
-                    c.input.selection == (len..len)
-                });
-                if at_end && let Some((bid, rows, cols, r, c)) = self.focused_table_grid() {
-                    if c + 1 < cols.len() {
-                        self.focus_table_cell_at_edge(
-                            bid,
-                            rows[r].clone(),
-                            cols[c + 1].clone(),
-                            false,
-                            window,
-                            cx,
-                        );
-                    } else if r + 1 < rows.len() {
-                        self.focus_table_cell_at_edge(
-                            bid,
-                            rows[r + 1].clone(),
-                            cols[0].clone(),
-                            false,
-                            window,
-                            cx,
-                        );
-                    } else {
-                        self.exit_table_to_adjacent_block(&bid, true, false, window, cx);
-                    }
-                    return true;
-                }
-                if let Some(cell) = self.table_cell.as_mut() {
-                    cell.goal_x = None;
-                }
-                if let Some(Some(splice)) = self
-                    .table_cell
-                    .as_mut()
-                    .and_then(|c| c.input.key(key, false, false))
-                {
-                    let _ = self.table_cell_edit(window, cx, |_| Some(splice));
-                } else {
-                    self.reveal_table_cell();
-                    self.table_cell_update_anchors();
-                    self.reset_caret_blink(cx);
-                    window.notify_text_selection_changed(&self.editor_focus);
-                    cx.notify();
-                }
-                true
-            }
-            "up" | "down" if !cmd => {
-                let down = key == "down";
-                match self.move_table_cell_vertical(down, m.shift) {
-                    Some(true) => {
-                        self.table_cell_update_anchors();
-                        self.reset_caret_blink(cx);
-                        window.notify_text_input_changed(&self.editor_focus);
-                        window.notify_text_selection_changed(&self.editor_focus);
-                        cx.notify();
-                    }
-                    None if !m.shift => {
-                        let goal_x = self.table_cell.as_ref().and_then(|c| c.goal_x);
-                        if let Some((bid, rows, cols, r, c)) = self.focused_table_grid() {
-                            if down && r + 1 < rows.len() {
-                                self.focus_table_cell_at_x(
-                                    bid,
-                                    rows[r + 1].clone(),
-                                    cols[c].clone(),
-                                    goal_x,
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            } else if !down && r > 0 {
-                                self.focus_table_cell_at_x(
-                                    bid,
-                                    rows[r - 1].clone(),
-                                    cols[c].clone(),
-                                    goal_x,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            } else if !self
-                                .exit_table_to_adjacent_block(&bid, down, true, window, cx)
-                            {
-                                // Last/first block in document — keep cell focus and move to edge.
-                                if let Some(cell) = self.table_cell.as_mut() {
-                                    let pos = if down { utf16_len(&cell.input.text) } else { 0 };
-                                    cell.input.select(pos..pos);
-                                }
-                                self.table_cell_update_anchors();
-                                self.reset_caret_blink(cx);
-                                window.notify_text_selection_changed(&self.editor_focus);
-                                cx.notify();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                true
-            }
-            "z" if cmd => {
-                let _ = self.history(m.shift, window, cx);
-                true
-            }
-            "y" if cmd => {
-                let _ = self.history(true, window, cx);
-                true
-            }
-            "c" | "x" if cmd => {
-                let selected = self
-                    .table_cell
-                    .as_ref()
-                    .map(|c| c.input.selected_text().to_string())
-                    .unwrap_or_default();
-                if !selected.is_empty() {
-                    cx.write_to_clipboard(ui::ClipboardItem::new_string(selected));
-                    if key == "x" {
-                        let _ = self.table_cell_edit(window, cx, |c| c.input.replace(None, ""));
-                    }
-                }
-                true
-            }
-            "v" if cmd => {
-                if let Some(item) = cx.read_from_clipboard() {
-                    if let Some(text) = item.text() {
-                        let _ = self.table_cell_edit(window, cx, |c| c.input.replace(None, &text));
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => {
-                let outcome = self
-                    .table_cell
-                    .as_mut()
-                    .and_then(|c| c.input.key(key, m.shift, cmd));
-                match outcome {
-                    Some(Some(splice)) => {
-                        let _ = self.table_cell_edit(window, cx, |_| Some(splice));
-                        true
-                    }
-                    Some(None) => {
-                        self.reveal_table_cell();
-                        self.table_cell_update_anchors();
-                        self.reset_caret_blink(cx);
-                        window.notify_text_input_changed(&self.editor_focus);
-                        window.notify_text_selection_changed(&self.editor_focus);
-                        cx.notify();
-                        true
-                    }
-                    None => false,
-                }
-            }
-        }
     }
 }
 

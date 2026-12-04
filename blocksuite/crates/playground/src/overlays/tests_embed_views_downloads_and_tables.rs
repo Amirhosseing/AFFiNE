@@ -1,6 +1,6 @@
 //! Deterministic tests for embed view conversions, image downloads through a host channel,
 //! `Create Table` from a block selection, table growth from real clicks and drags on the hover
-//! add bars (and its cancellation), the axis pill menus and block toolbar dropdown rows under
+//! add bars (and its cancellation), table area selection and clipboard edits, the axis pill menus and block toolbar dropdown rows under
 //! real clicks, toolbar tooltips beside open dropdowns, table column resize handles, read-only
 //! embed cards, and the `Highlight` dropdown placement, scroll and clipped row hits.
 
@@ -946,6 +946,409 @@ mod tests {
                 crate::TOPBAR_HEIGHT + block.y + hit.rect.y + hit.rect.h * 0.5 - v.scroll_y,
             )
         })
+    }
+
+    fn table_area_tsv(session: &Session) -> String {
+        session.view(|v, _| {
+            v.table_area_cells()
+                .unwrap()
+                .iter()
+                .map(|row| row.join("\t"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    fn select_table_area_by_drag(session: &Session, from: (f32, f32), to: (f32, f32)) {
+        session.press(from.0, from.1, 1);
+        session.pointer(to.0, to.1, true);
+        session.release(to.0, to.1);
+        session.frame();
+    }
+
+    fn paste_table_clipboard(session: &Session, item: ui::ClipboardItem) {
+        session.view(|_, cx| cx.write_to_clipboard(item));
+        session.command("v");
+        session.frame();
+    }
+
+    fn assert_table_grid(data: &TableData, expected: &[&[&str]]) {
+        assert_eq!(data.rows.len(), expected.len());
+        assert_eq!(data.columns.len(), expected[0].len());
+        for (row, words) in data.rows.iter().zip(expected) {
+            for (column, text) in data.columns.iter().zip(*words) {
+                let cell = &data.cells[&(row.row_id.clone(), column.column_id.clone())];
+                assert_eq!(&cell.text.plain, text);
+            }
+        }
+    }
+
+    #[test]
+    fn table_area_pointer_and_keyboard_select_copy_cut_and_clear() {
+        let session = open_page(720, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["A", "B"], ["C", "D"]]));
+            add(home(state), "after", paragraph("After the table"));
+        });
+        let first = cell_center(&session, 0, 0);
+        let last = cell_center(&session, 1, 1);
+        let revision = session.written();
+        select_table_area_by_drag(&session, first, first);
+        assert!(!session.view(|v, _| v.has_table_area()));
+        select_table_area_by_drag(&session, last, first);
+        assert!(
+            session
+                .frame()
+                .elements
+                .contains_key("page.table_area_selection")
+        );
+        assert!(
+            !session
+                .frame()
+                .elements
+                .contains_key("page.table_cell_caret")
+        );
+
+        let shift_click = |(x, y)| {
+            session
+                .headless
+                .dispatch_input(ui::PlatformInput::MouseDown(ui::MouseDownEvent {
+                    button: ui::MouseButton::Left,
+                    position: ui::point(ui::px(x), ui::px(y)),
+                    modifiers: ui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            session.release(x, y);
+        };
+        session.key("escape");
+        assert!(!session.view(|v, _| v.has_table_area()));
+        session.press(first.0, first.1, 1);
+        session.release(first.0, first.1);
+        shift_click(last);
+        let shift_arrow = |key: &str| {
+            session.frame();
+            session
+                .headless
+                .dispatch_input(ui::PlatformInput::KeyDown(ui::KeyDownEvent {
+                    keystroke: ui::Keystroke {
+                        modifiers: ui::Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                        key: key.into(),
+                        key_char: None,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                }));
+            session.platform.run_until_parked();
+        };
+        shift_arrow("left");
+        assert_eq!(table_area_tsv(&session), "A\nC");
+        shift_arrow("right");
+        assert_eq!(session.written(), revision);
+        session.command("c");
+        let copied = session.view(|_, cx| cx.read_from_clipboard().unwrap());
+        assert_eq!(copied.text().as_deref(), Some("A\tB\nC\tD"));
+        let metadata = copied.metadata().unwrap();
+        assert!(metadata.contains("border-collapse: collapse"));
+
+        for key in ["x", "backspace", "delete"] {
+            if key == "x" {
+                session.command(key);
+            } else {
+                session.key(key);
+            }
+            assert_table_grid(&table_data(&session), &[&["", ""], &["", ""]]);
+            assert!(session.view(|v, _| v.has_table_area()));
+            session.undo();
+            assert_table_grid(&table_data(&session), &[&["A", "B"], &["C", "D"]]);
+            assert!(session.view(|v, _| v.has_table_area()));
+        }
+        session.key("escape");
+        session.press(first.0, first.1, 1);
+        session.release(first.0, first.1);
+        session.key("home");
+        shift_arrow("right");
+        assert!(!session.view(|v, _| v.has_table_area()));
+        shift_arrow("right");
+        shift_arrow("down");
+        assert_eq!(table_area_tsv(&session), "A\tB\nC\tD");
+        session.click(&session.frame(), "page.block.after");
+        assert!(!session.view(|v, _| v.has_table_area()));
+    }
+
+    #[test]
+    fn table_area_paste_tiles_plain_cells_inside_the_selection_in_one_history_step() {
+        let session = open_page(720, PlaygroundOptions::default(), |state| {
+            add(
+                home(state),
+                "t",
+                table(&[["A", "B"], ["C", "D"], ["E", "F"]]),
+            );
+        });
+        let first = cell_center(&session, 0, 0);
+        let last = cell_center(&session, 2, 1);
+        for (item, expected) in [
+            (
+                ui::ClipboardItem::new_string("  One  \r\n\r\nTwo".into()),
+                [["One", "One"], ["Two", "Two"], ["One", "One"]],
+            ),
+            (
+                ui::ClipboardItem::new_string_with_json_metadata(
+                    "ignored".into(),
+                    serde_json::json!({
+                        "text/html": "<table><tr><th><b>🪶</b></th><td><a href='https://example.com'>Y</a></td><td>Z</td></tr><tr><td>P</td></tr></table>"
+                    }),
+                ),
+                [["🪶", "Y"], ["P", ""], ["🪶", "Y"]],
+            ),
+        ] {
+            select_table_area_by_drag(&session, last, first);
+            paste_table_clipboard(&session, item);
+            let result = table_data(&session);
+            assert_table_grid(&result, &[&expected[0], &expected[1], &expected[2]]);
+            assert!(session.view(|v, _| v.has_table_area()));
+            for cell in result.cells.values() {
+                assert!(
+                    cell.text
+                        .delta
+                        .iter()
+                        .all(|op| { matches!(op, TextDeltaOp::Insert { format: None, .. }) })
+                );
+            }
+            session.undo();
+            assert_table_grid(
+                &table_data(&session),
+                &[&["A", "B"], &["C", "D"], &["E", "F"]],
+            );
+            session.command("y");
+            session.frame();
+            assert_eq!(table_data(&session), result);
+            session.undo();
+        }
+    }
+
+    #[test]
+    fn table_area_copy_works_on_a_read_only_page() {
+        let session = open_page(
+            720,
+            PlaygroundOptions {
+                page_readonly: true,
+                ..Default::default()
+            },
+            |state| {
+                add(home(state), "t", table(&[["A", "B"], ["C", "D"]]));
+            },
+        );
+        let first = cell_center(&session, 0, 0);
+        let last = cell_center(&session, 1, 1);
+        let revision = session.written();
+        select_table_area_by_drag(&session, first, last);
+        session.command("c");
+        assert_eq!(
+            session
+                .view(|_, cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some("A\tB\nC\tD")
+        );
+        session.command("x");
+        session.key("backspace");
+        paste_table_clipboard(&session, ui::ClipboardItem::new_string("X\tY".into()));
+        assert_eq!(session.written(), revision);
+    }
+
+    #[test]
+    fn table_area_drag_and_paste_follow_the_active_note_camera() {
+        let session = open_page(
+            720,
+            PlaygroundOptions {
+                mode: crate::PlaygroundMode::Edgeless,
+                ..Default::default()
+            },
+            |state| {
+                add(home(state), "t", table(&[["A", "B"], ["C", "D"]]));
+            },
+        );
+        session.app.update(|cx| {
+            assert!(
+                session
+                    .window
+                    .update(cx, |v, w, cx| v.edgeless_begin_inline_edit("n", w, cx))
+                    .unwrap()
+            );
+        });
+        session.view(|v, cx| v.set_edgeless_zoom(0.75, cx));
+        session.settle();
+        let (first, last) = session.view(|v, _| {
+            let (layout, transform) = v.active_note_table_target().unwrap();
+            let block = layout.block("t").unwrap();
+            let cell_center = |index: usize| {
+                let cell = &block.body.table_cells[index];
+                let rect = transform.rect_to_screen(&cell.rect.translated(block.x, block.y));
+                (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+            };
+            (cell_center(0), cell_center(3))
+        });
+        select_table_area_by_drag(&session, last, first);
+        assert!(
+            session
+                .frame()
+                .elements
+                .contains_key("page.table_area_selection")
+        );
+        assert_eq!(table_area_tsv(&session), "A\tB\nC\tD");
+        paste_table_clipboard(&session, ui::ClipboardItem::new_string("1\t2\t3".into()));
+        assert_table_grid(&table_data(&session), &[&["1", "2"], &["1", "2"]]);
+        session.undo();
+        assert_table_grid(&table_data(&session), &[&["A", "B"], &["C", "D"]]);
+    }
+
+    fn assert_table_area_copy_after_outside_drag(mode: crate::PlaygroundMode) {
+        let session = open_page(
+            720,
+            PlaygroundOptions {
+                mode,
+                ..Default::default()
+            },
+            |state| {
+                add(
+                    home(state),
+                    "t",
+                    BlockSpec::Table {
+                        rows: [["A1", "B1", "C1"], ["A2", "B2", "C2"]]
+                            .into_iter()
+                            .map(|row| row.map(str::to_owned).to_vec())
+                            .collect(),
+                    },
+                );
+            },
+        );
+        let cell_at = |row: usize, col: usize| cell_center(&session, row, col);
+        let points = if mode == crate::PlaygroundMode::Edgeless {
+            session.app.update(|cx| {
+                assert!(
+                    session
+                        .window
+                        .update(cx, |v, w, cx| v.edgeless_begin_inline_edit("n", w, cx))
+                        .unwrap()
+                );
+            });
+            session.view(|v, cx| v.set_edgeless_zoom(0.75, cx));
+            session.settle();
+            session.view(|v, _| {
+                let (layout, transform) = v.active_note_table_target().unwrap();
+                let block = layout.block("t").unwrap();
+                [0, 1, 4, 5].map(|index| {
+                    let cell = &block.body.table_cells[index];
+                    let rect = transform.rect_to_screen(&cell.rect.translated(block.x, block.y));
+                    (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+                })
+            })
+        } else {
+            [cell_at(0, 0), cell_at(0, 1), cell_at(1, 1), cell_at(1, 2)]
+        };
+        let [first, middle_top, middle_bottom, last] = points;
+        let dx = middle_top.0 - first.0;
+        let dy = middle_bottom.1 - middle_top.1;
+        for (anchor, across, outside) in [
+            (first, middle_top, (last.0 + dx, last.1 + dy)),
+            (last, middle_bottom, (first.0 - dx, first.1 - dy)),
+        ] {
+            session.press(anchor.0, anchor.1, 1);
+            session.pointer(across.0, across.1, true);
+            session.pointer(outside.0, outside.1, true);
+            session.release(outside.0, outside.1);
+            session.command("c");
+            assert_eq!(
+                session
+                    .view(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("A1\tB1\tC1\nA2\tB2\tC2"),
+                "{mode:?} drag from {anchor:?} to {outside:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn table_area_drag_outside_copies_the_full_page_rectangle() {
+        assert_table_area_copy_after_outside_drag(crate::PlaygroundMode::Page);
+    }
+
+    #[test]
+    fn table_area_drag_outside_copies_the_full_active_note_rectangle() {
+        assert_table_area_copy_after_outside_drag(crate::PlaygroundMode::Edgeless);
+    }
+
+    #[test]
+    fn table_area_drag_along_the_bottom_edge_extends_across_both_columns() {
+        let session = open_page(720, PlaygroundOptions::default(), |state| {
+            add(
+                home(state),
+                "t",
+                table(&[["A", "B"], ["C", "D"], ["E", "F"]]),
+            );
+        });
+        let first = cell_center(&session, 0, 0);
+        let bottom_left = cell_center(&session, 2, 0);
+        let bottom_right = cell_center(&session, 2, 1);
+        let below = bottom_left.1 + 40.0;
+        session.press(first.0, first.1, 1);
+        session.pointer(bottom_left.0, below, true);
+        session.pointer(bottom_right.0, below, true);
+        session.release(bottom_right.0, below);
+        session.command("c");
+        let text = session.view(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text.as_deref(), Some("A\tB\nC\tD\nE\tF"));
+    }
+
+    #[test]
+    fn table_area_paste_decodes_html_named_entities() {
+        let session = open_page(720, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["A", "B"], ["C", "D"]]));
+        });
+        select_table_area_by_drag(
+            &session,
+            cell_center(&session, 0, 0),
+            cell_center(&session, 1, 1),
+        );
+        for (plain, html, expected) in [
+            (
+                "Plain text fallback\tOther fallback",
+                "<table><tr><td>&euro; 12</td><td>R&amp;D &copy; 2026</td></tr></table>",
+                ["€ 12", "R&D © 2026"],
+            ),
+            (
+                "Plain text fallback\tOther fallback",
+                "<table><tr><td>Caf&eacute; / &alpha; / &euro;</td><td>Montr&eacute;al / M&uuml;nchen</td></tr></table>",
+                ["Café / α / €", "Montréal / München"],
+            ),
+            (
+                "Montréal\tMünchen",
+                "<table><tr><td>Montr&eacute;al</td><td>M&uuml;nchen</td></tr></table>",
+                ["Montréal", "München"],
+            ),
+            (
+                "Plain text fallback\tOther fallback",
+                "<table><tr><td>Montr&#233;al / M&#252;nchen</td><td>Wroc&lstrok;aw / Plze&ncaron;</td></tr></table>",
+                ["Montréal / München", "Wrocław / Plzeň"],
+            ),
+        ] {
+            paste_table_clipboard(
+                &session,
+                ui::ClipboardItem::new_string_with_json_metadata(
+                    plain.into(),
+                    serde_json::json!({ "text/html": html }),
+                ),
+            );
+            let grid = session
+                .view(|v, _| v.page()?.read_table_block("t").ok().flatten())
+                .expect("read the pasted table");
+            assert_table_grid(&grid, &[&expected, &expected]);
+        }
     }
 
     fn table_edge(session: &Session, bar: &str) -> (f32, f32) {

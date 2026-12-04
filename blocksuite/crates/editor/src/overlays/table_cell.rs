@@ -59,6 +59,35 @@ pub struct TableHoverState {
     pub add_drag: Option<TableAddDrag>,
 }
 
+/// A directional rectangle in the table's visible row and column order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableAreaSelection {
+    pub anchor: (usize, usize),
+    pub focus: (usize, usize),
+}
+
+impl TableAreaSelection {
+    pub fn bounds(
+        self,
+        rows: usize,
+        columns: usize,
+    ) -> Option<(
+        std::ops::RangeInclusive<usize>,
+        std::ops::RangeInclusive<usize>,
+    )> {
+        let (ar, ac) = self.anchor;
+        let (fr, fc) = self.focus;
+        let first_row = ar.min(fr);
+        let first_column = ac.min(fc);
+        (first_row < rows && first_column < columns).then(|| {
+            (
+                first_row..=ar.max(fr).min(rows - 1),
+                first_column..=ac.max(fc).min(columns - 1),
+            )
+        })
+    }
+}
+
 /// Focused `affine:table` cell edited directly in place against its live `Y.Text`.
 #[derive(Clone, Debug)]
 pub struct InlineTableCell {
@@ -66,6 +95,7 @@ pub struct InlineTableCell {
     pub row_id: String,
     pub column_id: String,
     pub anchored: AnchoredInlineInput,
+    pub area: Option<TableAreaSelection>,
     pub goal_x: Option<f32>,
     pub dragging: bool,
     pub drag_mode: TableCellDragMode,
@@ -88,12 +118,19 @@ impl DerefMut for InlineTableCell {
 }
 
 impl InlineTableCell {
+    pub fn select_area(&mut self, anchor: (usize, usize), focus: (usize, usize)) {
+        self.area = Some(TableAreaSelection { anchor, focus });
+        self.axis_menu = None;
+        self.goal_x = None;
+    }
+
     pub fn new(block_id: String, row_id: String, column_id: String, initial: String) -> Self {
         Self {
             block_id,
             row_id,
             column_id,
             anchored: AnchoredInlineInput::new(initial, true),
+            area: None,
             goal_x: None,
             dragging: false,
             drag_mode: TableCellDragMode::Character,

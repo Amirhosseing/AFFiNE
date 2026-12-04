@@ -6,35 +6,33 @@
 
 use serde_json::Value;
 
-use super::{Slice, SliceBlock};
+use super::{Slice, SliceBlock, html_entities};
 
 /// Tags whose opening tag, closing tag, and inner text payload must be dropped completely.
 const DROP_WITH_CONTENT_TAGS: &[&str] = &[
     "script", "style", "iframe", "object", "embed", "applet", "noscript", "template", "svg", "math",
 ];
 
-/// Decode basic named and numeric HTML entities so obfuscated schemes like
-/// `j&#x61;vascript:` cannot bypass scheme inspection.
+/// Decode named and numeric HTML character references in one pass.
 pub fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        if let Some(semi) = rest.find(';').filter(|&pos| pos <= 10) {
+        if let Some(semi) = rest
+            .bytes()
+            .take(html_entities::MAX_NAME_LEN + 1)
+            .position(|byte| byte == b';')
+        {
             let entity = &rest[..semi];
             let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "nbsp" => Some(' '),
+                numeric if numeric.starts_with('#') && numeric.len() > 10 => None,
                 s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
                     .ok()
                     .and_then(char::from_u32),
                 s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
+                name => html_entities::decode(name),
             };
             if let Some(ch) = decoded {
                 out.push(ch);
@@ -258,6 +256,25 @@ fn sanitize_block(block: &mut SliceBlock) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_html_entities_preserves_character_values_and_single_pass_decoding() {
+        for (source, expected) in [
+            ("&Agrave;&eacute;&uuml;&ntilde;&ccedil;&szlig;", "Àéüñçß"),
+            ("&Alpha;&alpha;&omega;&thetasym;", "Ααωϑ"),
+            (
+                "Wroc&lstrok;aw / Plze&ncaron; / &Zcy;",
+                "Wrocław / Plzeň / З",
+            ),
+            ("&DiacriticalDoubleAcute;&lang;&rang;", "˝〈〉"),
+            ("&nbsp;&euro;&copy;&apos;", "\u{a0}€©'"),
+            ("&lt;&gt;&quot;&amp;", "<>\"&"),
+            ("&#233;&#x3B1;&#X20AC;", "éα€"),
+            ("&amp;eacute; &EACUTE; &eacute", "&eacute; &EACUTE; &eacute"),
+        ] {
+            assert_eq!(decode_html_entities(source), expected);
+        }
+    }
 
     #[test]
     fn sanitize_url_blocks_xss_vectors_and_allows_safe_schemes() {

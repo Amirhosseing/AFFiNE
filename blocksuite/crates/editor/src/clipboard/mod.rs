@@ -1,5 +1,6 @@
 //! BlockSuite's slice snapshot and its textual clipboard representations (HTML & Markdown).
 mod html;
+mod html_entities;
 pub mod markdown;
 pub mod sanitize;
 
@@ -598,6 +599,45 @@ fn unwrap_paste_blocks(blocks: Vec<SliceBlock>) -> Vec<SliceBlock> {
     out
 }
 
+/// Read plain cell text from the first HTML table, or from tab-separated text.
+pub fn read_table_area(item: &ClipboardItem) -> Option<Vec<Vec<String>>> {
+    let html_text = item
+        .metadata()
+        .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
+        .and_then(|metadata| html::first_html_table_rows(metadata["text/html"].as_str()?))
+        .map(|rows| table_area_tsv(&rows));
+    let text = html_text.or_else(|| item.text())?;
+    let rows: Vec<Vec<_>> = text
+        .split('\n')
+        .map(|row| {
+            row.split('\t')
+                .map(|cell| cell.trim().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|row| row.iter().any(|cell| !cell.is_empty()))
+        .collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
+fn table_area_tsv(rows: &[Vec<String>]) -> String {
+    rows.iter()
+        .map(|row| row.join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn write_table_area(rows: &[Vec<String>], _cx: &mut ui::App) {
+    let plain = table_area_tsv(rows);
+    let html = html::table_area_html(rows);
+    #[cfg(target_family = "wasm")]
+    browser::write_table_area(&plain, &html);
+    #[cfg(not(target_family = "wasm"))]
+    _cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
+        plain,
+        json!({"text/html": html}),
+    ));
+}
+
 /// Write multi-format clipboard slices (`text/plain`, `text/html`, `text/markdown`,
 /// and `application/x-blocksuite-snapshot`) via the browser Clipboard API.
 /// Inbound pastes flow through `ui`'s single `register_paste` platform handler.
@@ -617,9 +657,9 @@ export function writeSliceClipboard(plain, html, md, json) {
     "text/html": new Blob([html], {type:"text/html"}),
   };
   const webMd = "web text/markdown";
-  if (ClipboardItem.supports?.(webMd)) formats[webMd] = new Blob([md], {type:"text/markdown"});
+  if (md && ClipboardItem.supports?.(webMd)) formats[webMd] = new Blob([md], {type:"text/markdown"});
   const custom = "web " + mime;
-  if (ClipboardItem.supports?.(custom)) formats[custom] = new Blob([json], {type:mime});
+  if (json && ClipboardItem.supports?.(custom)) formats[custom] = new Blob([json], {type:mime});
   clipboard.write([new ClipboardItem(formats)]).catch(() => clipboard.writeText(plain)).catch(() => {});
 }
 "#)]
@@ -627,6 +667,10 @@ export function writeSliceClipboard(plain, html, md, json) {
         #[wasm_bindgen(js_name=writeSliceClipboard)]
         fn write_slice(plain: &str, html: &str, md: &str, json: &str);
     }
+    pub(super) fn write_table_area(plain: &str, html: &str) {
+        write_slice(plain, html, "", "");
+    }
+
     pub(super) fn write(slice: &super::Slice) {
         if let Ok(json) = serde_json::to_string(slice) {
             write_slice(&slice.plain(), &slice.html(), &slice.to_markdown(), &json);

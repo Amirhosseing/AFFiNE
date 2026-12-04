@@ -102,6 +102,76 @@ pub(super) fn blocks_html(blocks: &[SliceBlock]) -> String {
     out
 }
 
+pub(super) fn table_area_html(rows: &[Vec<String>]) -> String {
+    let mut html = String::from("<table style=\"border-collapse: collapse;\"><tbody>");
+    for row in rows {
+        html.push_str("<tr>");
+        for cell in row {
+            html.push_str(concat!(
+                "<td style=\"border: 1px solid var(--affine-border-color); ",
+                "padding: 8px 12px; min-width: 120px; min-height: 22px;\">"
+            ));
+            html.push_str(&escape(cell));
+            html.push_str("</td>");
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table>");
+    html
+}
+
+pub(super) fn first_html_table_rows(raw_html: &str) -> Option<Vec<Vec<String>>> {
+    let cleaned = strip_dangerous_html(raw_html);
+    let mut html = cleaned.as_str();
+    let mut inside = false;
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell: Option<String> = None;
+    while !html.is_empty() {
+        if let Some((head, rest)) = html.strip_prefix('<').and_then(split_html_tag) {
+            html = rest;
+            let close = head.starts_with('/');
+            let name = head.trim_start_matches('/').trim().trim_end_matches('/');
+            let name = name.split_whitespace().next().unwrap_or_default();
+            let name = name.to_ascii_lowercase();
+            if !inside {
+                inside = name == "table" && !close;
+                continue;
+            }
+            if matches!(name.as_str(), "td" | "th" | "tr" | "table")
+                && let Some(text) = cell.take()
+            {
+                row.push(text.trim().to_owned());
+            }
+            match name.as_str() {
+                "td" | "th" if !close => cell = Some(String::new()),
+                "tr" | "table" if !row.is_empty() => rows.push(std::mem::take(&mut row)),
+                _ => {}
+            }
+            if name == "table" && close {
+                break;
+            }
+        } else {
+            let len = html.find('<').filter(|&n| n > 0).unwrap_or_else(|| {
+                html.strip_prefix('<')
+                    .and_then(|tail| tail.find('<'))
+                    .map_or(html.len(), |n| n + 1)
+            });
+            if let Some(text) = cell.as_mut() {
+                text.push_str(&decode_html_entities(&html[..len]));
+            }
+            html = &html[len..];
+        }
+    }
+    if let Some(text) = cell.take() {
+        row.push(text.trim().to_owned());
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

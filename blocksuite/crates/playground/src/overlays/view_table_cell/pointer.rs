@@ -9,9 +9,41 @@ use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 use super::{TableAddDragKind as Kind, TableCellDragMode};
 use crate::{
     PlaygroundMode, PlaygroundView,
-    block_flow::{FlowLayout, FlowRect, PageViewport},
+    block_flow::{FlowLayout, FlowRect, PageViewport, TableCellHit},
     overlays::{LinkedDocMenuState, OverlayScreenTransform, Presence},
 };
+
+fn table_drag_target(
+    cells: &[TableCellHit],
+    anchor: FlowRect,
+    (x, y): (f32, f32),
+    visible_x: Range<f32>,
+) -> Option<&TableCellHit> {
+    let first = cells.first()?.rect;
+    let last = cells.last()?.rect;
+    let left = first.x.max(visible_x.start);
+    let right = last.right().min(visible_x.end);
+    if left >= right {
+        return None;
+    }
+    let x = x.clamp(left, right);
+    let y = y.clamp(first.y, last.bottom());
+    // A pointer on an internal edge includes the cell on the side away from the anchor.
+    let use_right_edge = x == right || (x <= anchor.x && x > left);
+    let use_bottom_edge = y == last.bottom() || (y <= anchor.y && y > first.y);
+    let spans = |point, start, end, inclusive_end| {
+        if inclusive_end {
+            start < point && point <= end
+        } else {
+            start <= point && point < end
+        }
+    };
+    cells.iter().find(|cell| {
+        let rect = cell.rect;
+        spans(x, rect.x.max(left), rect.right().min(right), use_right_edge)
+            && spans(y, rect.y, rect.bottom(), use_bottom_edge)
+    })
+}
 
 impl PlaygroundView {
     /// Layout holding the edited Edgeless Note's tables and its camera mapping, while a Note is
@@ -517,6 +549,26 @@ impl PlaygroundView {
             f32::from(event.position.y),
             window,
         );
+        if let Some(block) = layout.block(&block_id) {
+            let scroll_x = self.overlays.code_scroll_x(&block_id);
+            let visible_x = scroll_x..scroll_x + block.body.width;
+            if (self.has_table_area()
+                || !hit.rect.contains(local_x, local_y)
+                || !visible_x.contains(&local_x))
+                && let Some(target) = table_drag_target(
+                    &block.body.table_cells,
+                    hit.rect,
+                    (local_x, local_y),
+                    visible_x,
+                )
+                && self.select_table_area(&target.row_id, &target.column_id, window, cx)
+            {
+                return;
+            }
+        }
+        if self.has_table_area() {
+            return;
+        }
         let off = hit.hit_text(local_x, local_y, &text).utf16_offset as usize;
         if let Some(cell) = self.table_cell.as_mut() {
             match drag_mode {

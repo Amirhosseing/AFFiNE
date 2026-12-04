@@ -22,6 +22,7 @@ impl PlaygroundView {
             self.focus_table_cell(block_id, row_id, column_id, None, window, cx);
         }
         if let Some(cell) = self.table_cell.as_mut() {
+            cell.area = None;
             cell.axis_menu = if same_cell && cell.axis_menu == Some(kind) {
                 None
             } else {

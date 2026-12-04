@@ -28,9 +28,7 @@ impl EntityInputHandler for PlaygroundView {
             return;
         }
         if self.table_cell.is_some() {
-            if let Some(text) = item.text() {
-                let _ = self.table_cell_edit(w, cx, |cell| cell.input.replace(None, &text));
-            }
+            self.paste_table_cell_item(&item, w, cx);
             return;
         }
         if self.caption_editor.is_some() {
@@ -76,7 +74,7 @@ impl EntityInputHandler for PlaygroundView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
         if let Some(link) = self.overlays.active_text_field() {
@@ -122,7 +120,7 @@ impl EntityInputHandler for PlaygroundView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
         if let Some(link) = self.overlays.active_text_field() {
@@ -171,7 +169,7 @@ impl EntityInputHandler for PlaygroundView {
         })
     }
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
         if let Some(link) = self.overlays.active_text_field() {
@@ -197,7 +195,10 @@ impl EntityInputHandler for PlaygroundView {
         Some(self.display_text()?.encode_utf16().count())
     }
     fn set_selected_text_range(&mut self, r: Range<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open()
+            || self.has_table_area()
+            || (self.table_cell.is_some() && self.table_is_readonly())
+        {
             return;
         }
         if self
@@ -247,7 +248,7 @@ impl EntityInputHandler for PlaygroundView {
         }
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
         if let Some(link) = self.overlays.active_text_field() {
@@ -275,7 +276,10 @@ impl EntityInputHandler for PlaygroundView {
         Some(start..start + self.editor.preedit.as_ref()?.text.encode_utf16().count())
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open()
+            || self.has_table_area()
+            || (self.table_cell.is_some() && self.table_is_readonly())
+        {
             return;
         }
         self.touch_selection_menu_open = false;
@@ -323,7 +327,10 @@ impl EntityInputHandler for PlaygroundView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open()
+            || self.has_table_area()
+            || (self.table_cell.is_some() && self.table_is_readonly())
+        {
             return;
         }
         self.touch_selection_menu_open = false;
@@ -390,7 +397,10 @@ impl EntityInputHandler for PlaygroundView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_non_text_modal_open() {
+        if self.has_non_text_modal_open()
+            || self.has_table_area()
+            || (self.table_cell.is_some() && self.table_is_readonly())
+        {
             return;
         }
         self.touch_selection_menu_open = false;
@@ -506,6 +516,9 @@ impl EntityInputHandler for PlaygroundView {
                 .into_iter()
                 .collect();
         }
+        if self.has_table_area() {
+            return Vec::new();
+        }
         if self.table_cell.is_some() {
             if let Some(layout) = self.ensure_layout(
                 self.current_page_geometry(f32::from(w.viewport_size().width))
@@ -609,6 +622,9 @@ impl EntityInputHandler for PlaygroundView {
                         selection.end
                     }
                 });
+        }
+        if self.has_table_area() {
+            return None;
         }
         if self.table_cell.is_some() {
             return self.table_cell_character_index_for_point(p, w);

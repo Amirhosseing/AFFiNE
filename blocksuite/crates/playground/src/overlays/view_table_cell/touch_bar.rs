@@ -135,6 +135,7 @@ impl PlaygroundView {
                     let _ = this.table_cell_edit(win, cx, |cell| cell.input.unmark());
                     if let Some(cell) = this.table_cell.as_mut() {
                         this.overlays.table_axis_scroll.set(0.0);
+                        cell.area = None;
                         cell.axis_menu = if cell.axis_menu.is_some() {
                             None
                         } else {

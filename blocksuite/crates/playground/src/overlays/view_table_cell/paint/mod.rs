@@ -14,7 +14,7 @@ use super::TablePaintFrame;
 use crate::{
     PlaygroundView,
     block_flow::{FlowLayout, FlowRect, PAGE_SURFACE_ID, PageViewport},
-    theme::Palette,
+    theme::{Palette, hsla},
 };
 
 struct LazyInputDisplay<'a>(&'a blocksuite_editor::inline_input::Utf16ImeBuffer);
@@ -498,6 +498,62 @@ impl PlaygroundView {
             m.h = h;
             mk(m)
         };
+
+        if cell.area.is_some() {
+            let Some((rows, columns)) = self.table_area_bounds(cell) else {
+                return out;
+            };
+            let Some(table) = self.focused_table(cell) else {
+                return out;
+            };
+            let corner = |row: usize, column: usize| {
+                Self::find_table_cell_hit(
+                    layout,
+                    &cell.block_id,
+                    &table.rows[row].row_id,
+                    &table.columns[column].column_id,
+                )
+                .map(|(_, _, hit)| hit.rect.translated(bx - scroll_x, by))
+            };
+            let (Some(a), Some(b)) = (
+                corner(*rows.start(), *columns.start()),
+                corner(*rows.end(), *columns.end()),
+            ) else {
+                return out;
+            };
+            let left = a.x.min(b.x);
+            let right = a.right().max(b.right());
+            let rect = FlowRect::new(left, a.y, right - left, b.bottom() - a.y);
+            if let Some(clipped) = clip_x(rect)
+                && frame.intersects(&clipped)
+            {
+                let scale = match frame {
+                    TablePaintFrame::Page(_) => 1.0,
+                    TablePaintFrame::Note { transform, .. } => transform.scale,
+                };
+                let primary = hsla(palette.theme.tokens().primary);
+                let border = px(2.0 * scale);
+                let mut highlight = place(clipped)
+                    .border_color(primary)
+                    .border_t(border)
+                    .border_b(border);
+                if left >= vis_left {
+                    highlight = highlight.border_l(border);
+                }
+                if right <= vis_right {
+                    highlight = highlight.border_r(border);
+                }
+                if left >= vis_left && right <= vis_right {
+                    highlight = highlight.rounded(border);
+                }
+                if frame.fully_visible(&clipped) {
+                    highlight =
+                        highlight.snapshot("page.table_area_selection", Some(PAGE_SURFACE_ID));
+                }
+                out.push(highlight.into_any_element());
+            }
+            return out;
+        }
 
         let cell_world = hit.rect.translated(bx - scroll_x, by);
         if !frame.intersects(&cell_world) {
