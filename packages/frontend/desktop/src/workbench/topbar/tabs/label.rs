@@ -102,6 +102,7 @@ pub(super) fn render_tab_range(
     range: Range<usize>,
     focus: &HashMap<u64, TabFocus>,
     menu_state: &Entity<TabStripScroll>,
+    drag_tab_id: Option<u64>,
     scroll_x: f32,
     palette: DesktopPalette,
     window: &Window,
@@ -165,6 +166,7 @@ pub(super) fn render_tab_range(
             .h(px(TAB_HEIGHT))
             .rounded(px(4.0))
             .bg(default_background)
+            .when(drag_tab_id == Some(tab_id), |label| label.opacity(0.6))
             .when(tab_active, |label| {
                 let ring =
                     BoxShadow::new(px(0.0), px(0.0), active_border).spread_radius(px(TAB_RING));
@@ -204,11 +206,29 @@ pub(super) fn render_tab_range(
                 .items_center()
                 .tab_index(0)
                 .focus_visible(move |style| style.bg(palette.bg_active))
-                .on_click(cx.listener(move |shell, _, window, cx| {
-                    shell.sync_editors(cx);
-                    if shell.state.split.activate_app_tab_view(tab_id, view) {
-                        window.focus(&shell.focus_handle, cx);
-                        cx.notify();
+                .on_mouse_down(MouseButton::Left, {
+                    let state = menu_state.clone();
+                    move |event, _, app| {
+                        state.update(app, |stored, _| {
+                            stored.suppressed_click_tab = None;
+                            stored.drag =
+                                Some(super::drag::TabDrag::new(tab_id, event.position.x.into()));
+                        });
+                    }
+                })
+                .on_click(cx.listener({
+                    let state = menu_state.clone();
+                    move |shell, event: &ui::ClickEvent, window, cx| {
+                        if matches!(event, ui::ClickEvent::Mouse(_))
+                            && state.update(cx, |stored, _| stored.take_suppressed_click(tab_id))
+                        {
+                            return;
+                        }
+                        shell.sync_editors(cx);
+                        if shell.state.split.activate_app_tab_view(tab_id, view) {
+                            window.focus(&shell.focus_handle, cx);
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_mouse_down(MouseButton::Middle, {

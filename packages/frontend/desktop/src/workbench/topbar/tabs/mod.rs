@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Range};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc};
 
 use blocksuite_editor::scroll::{ScrollAxis, dominant_axis_delta, wheel_delta};
 use ui::{
@@ -18,6 +18,7 @@ use super::{
 };
 
 mod dividers;
+mod drag;
 mod label;
 mod menu;
 mod saved;
@@ -138,8 +139,15 @@ fn render_strip(
     let menu = menu::render_tab_menu(shell, state.clone(), palette, window, cx);
     let new_is_focused = new.is_focused(window);
     let new_button_focus = new.clone();
+    let drag_focus = state.read(cx).drag_focus.clone();
     let count = shell.state.split.panes[0].tabs.len();
+    let escape_state = state.clone();
+    let escape_shell = cx.entity();
     strip
+        .track_focus(&drag_focus)
+        .capture_key_down(move |event, window, app| {
+            drag::cancel_on_escape(event, &escape_state, &escape_shell, window, app);
+        })
         .on_key_down(move |event, window, app| {
             let key = &event.keystroke;
             if key.key != "tab"
@@ -375,10 +383,14 @@ struct TabStripScroll {
     focused_tab: Option<u64>,
     tabs: HashMap<u64, TabFocus>,
     new: FocusHandle,
+    drag_focus: FocusHandle,
     entry: Option<TabEntry>,
     menu: Option<menu::TabMenu>,
     /// The tab and view button under the middle button press.
     middle_down: Option<(u64, Option<usize>)>,
+    drag: Option<drag::TabDrag>,
+    suppressed_click_tab: Option<u64>,
+    strip_bounds: Rc<Cell<drag::StripBounds>>,
 }
 
 impl TabStripScroll {
@@ -391,10 +403,20 @@ impl TabStripScroll {
             focused_tab: None,
             tabs: HashMap::new(),
             new: app.focus_handle().tab_stop(true),
+            drag_focus: app.focus_handle(),
             entry: None,
             menu: None,
             middle_down: None,
+            drag: None,
+            suppressed_click_tab: None,
+            strip_bounds: Rc::new(Cell::new(drag::StripBounds::default())),
         }
+    }
+
+    fn take_suppressed_click(&mut self, tab_id: u64) -> bool {
+        self.suppressed_click_tab
+            .take_if(|suppressed| *suppressed == tab_id)
+            .is_some()
     }
 }
 
@@ -485,8 +507,26 @@ fn render_tab_labels(
             )
         })
         .collect::<HashMap<_, _>>();
+    let drag_tab_id = stored
+        .drag
+        .as_ref()
+        .filter(|drag| drag.is_active())
+        .map(|drag| drag.tab_id);
+    let drop_indicator = stored
+        .drag
+        .as_ref()
+        .and_then(|drag| drag::render_drop_indicator(&layout, drag, &pane.tabs, scroll_x, palette));
     let labels = render_tab_range(
-        shell, &layout, range, &tabs, &state, scroll_x, palette, window, cx,
+        shell,
+        &layout,
+        range,
+        &tabs,
+        &state,
+        drag_tab_id,
+        scroll_x,
+        palette,
+        window,
+        cx,
     );
     let pending_entry = entry.and_then(|entry| {
         let Some(tab) = entry_index
@@ -516,8 +556,19 @@ fn render_tab_labels(
 
     let measure_state = state.clone();
     let measure_layout = layout.clone();
+    let strip_bounds = state.read(cx).strip_bounds.clone();
+    let drag_state = state.clone();
+    let drag_shell = cx.entity();
+    let drag_bounds = strip_bounds.clone();
     let measure = canvas(
         move |bounds, window, app| {
+            let strip_top = f32::from(bounds.origin.y)
+                - (APP_TABS_HEIGHT - (TAB_HEIGHT + 2.0 * TAB_RING)) * 0.5;
+            strip_bounds.set(drag::StripBounds {
+                origin_x: f32::from(bounds.origin.x),
+                top: strip_top,
+                bottom: strip_top + APP_TABS_HEIGHT,
+            });
             let width = f32::from(bounds.size.width) - 2.0 * TAB_RING;
             if measure_state.read(app).measured != Some((content, width)) {
                 window.defer(app, move |_, app| {
@@ -533,7 +584,9 @@ fn render_tab_labels(
                 });
             }
         },
-        |_, (), _, _| {},
+        move |_, (), window, _| {
+            drag::register_window_drag_listeners(window, drag_state, drag_shell, drag_bounds);
+        },
     )
     .absolute()
     .inset_0();
@@ -559,6 +612,7 @@ fn render_tab_labels(
             });
         })
         .children(labels)
+        .children(drop_indicator)
         .child(measure)
 }
 
@@ -1600,5 +1654,446 @@ mod tests {
                 "{theme:?} the second divider stays plain"
             );
         }
+    }
+
+    struct MemoryTabStore(std::cell::RefCell<std::collections::BTreeMap<String, String>>);
+
+    impl crate::workbench::LocalDocStore for MemoryTabStore {
+        fn push_update(&self, _: &str, _: &str, _: Vec<u8>) {}
+        fn delete_doc(&self, _: &str, _: &str) {}
+        fn set_route(&self, _: &str, _: Option<&str>) {}
+        fn set_tabs(&self, workspace_id: &str, tabs: &str) {
+            self.0
+                .borrow_mut()
+                .insert(workspace_id.to_owned(), tabs.to_owned());
+        }
+        fn tabs(&self, workspace_id: &str) -> Option<String> {
+            self.0.borrow().get(workspace_id).cloned()
+        }
+    }
+
+    fn seeded_tab_shell(theme: ThemeMode, routes: &[&str], active: usize) -> Shell {
+        use crate::split_view::DesktopRoute;
+
+        let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+        for doc_id in routes.iter().skip(1) {
+            state.open_app_tab(DocViewMode::Page);
+            state.navigate_active_pane(DesktopRoute::Doc((*doc_id).to_owned()));
+        }
+        state.split.panes[0].select_tab(active);
+        state.split.sync_app_tab();
+        Shell::with_state(state)
+    }
+
+    fn drag_tab_step(shell: &Shell, from: &str, to_x: f32) {
+        let start = shell.bounds(from).expect(from);
+        let y = start.y + start.height / 2.0;
+        let down = point(px(start.x + start.width / 2.0), px(y));
+        shell.pointer(down, None);
+        shell.button(down, true);
+        shell.pointer(point(px(to_x), px(y)), Some(MouseButton::Left));
+    }
+
+    #[test]
+    fn dragging_unpinned_tab_reorders_strip_preserves_active_tab_and_updates_saved_tabs() {
+        use crate::{split_view::DesktopRoute, workbench::local_workspace::LocalDocStore};
+
+        let store = std::rc::Rc::new(MemoryTabStore(Default::default()));
+        let (mut state, sessions) =
+            DesktopAppState::open_local(&Default::default(), ThemeMode::Light, "2026-12-02", 1_000)
+                .expect("open local showcase");
+        let ws_id = state.store.active_workspace().id.clone();
+        state.navigate_active_pane(DesktopRoute::AllDocs);
+        for doc_id in ["doc-arch", "doc-sync"] {
+            state.open_app_tab(DocViewMode::Page);
+            state.navigate_active_pane(DesktopRoute::Doc(doc_id.to_owned()));
+        }
+        state.split.panes[0].select_tab(1);
+        state.split.sync_app_tab();
+        let shell = Shell::with_state(state);
+        shell.update(|view, _, cx| {
+            view.bind_local_workspaces(sessions, store.clone(), 1_000, cx);
+        });
+        shell.frame();
+
+        let ids_before = shell.tab_ids();
+        let active_id = ids_before[1];
+        let b_bounds = shell.bounds("desktop.app_tabs.tab.1").expect("tab 1");
+        let target_x = b_bounds.x + b_bounds.width * 0.75;
+        drag_tab_step(&shell, "desktop.app_tabs.tab.0", target_x);
+
+        let indicator = shell
+            .bounds("desktop.app_tabs.drop_indicator")
+            .expect("drop indicator");
+        assert_eq!(indicator.width, 2.0);
+        assert!(
+            indicator.x > b_bounds.x + b_bounds.width
+                && indicator.x < shell.bounds("desktop.app_tabs.tab.2").expect("tab 2").x,
+            "indicator at {:?} should sit in gap after tab 1",
+            indicator
+        );
+        let drag_img = shell.image();
+        let accent = rgb(crate::palette_for(ThemeMode::Light).accent);
+        assert_pixel(
+            &drag_img,
+            (indicator.x + 1.0, indicator.y + indicator.height / 2.0),
+            accent,
+            "drop indicator accent",
+        );
+        let a_bounds = shell.bounds("desktop.app_tabs.tab.0").expect("dragged tab");
+        let strip_bg = rgb(crate::palette_for(ThemeMode::Light).bg_sidebar);
+        let faded = over(
+            app_tab_background(ThemeMode::Light, false).opacity(0.6),
+            strip_bg,
+        );
+        assert_pixel(
+            &drag_img,
+            (a_bounds.x + a_bounds.width - 2.0, a_bounds.y + 4.0),
+            faded,
+            "dragged tab reduced opacity",
+        );
+
+        let y = b_bounds.y + b_bounds.height / 2.0;
+        shell.button(point(px(target_x), px(y)), false);
+
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        assert_eq!(
+            shell.tab_ids(),
+            [ids_before[1], ids_before[0], ids_before[2]]
+        );
+        assert_eq!(
+            shell.update(|view, _, _| view.state.split.panes[0].active_tab().id),
+            active_id
+        );
+        assert_eq!(shell.active(), (0, 3));
+
+        let saved_json = store.tabs(&ws_id).expect("saved tabs written on drop");
+        assert_eq!(
+            Some(saved_json.clone()),
+            shell.update(|view, _, _| SavedTabs::json(&view.state.split))
+        );
+        let mut restored = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        restored.restore_saved_tabs(|id| (id == ws_id).then(|| saved_json.clone()));
+        let routes: Vec<_> = restored.split.panes[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.route.clone())
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                DesktopRoute::Doc("doc-arch".into()),
+                DesktopRoute::AllDocs,
+                DesktopRoute::Doc("doc-sync".into()),
+            ]
+        );
+        assert_eq!(restored.split.panes[0].active_tab, 0);
+
+        if let Some(dir) = std::env::var_os("AFFINE_TAB_DRAG_EVIDENCE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).expect("evidence dir");
+            for theme in [ThemeMode::Light, ThemeMode::Dark] {
+                let tag = match theme {
+                    ThemeMode::Light => "light",
+                    ThemeMode::Dark => "dark",
+                };
+                let mut ev_state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+                ev_state.navigate_active_pane(DesktopRoute::AllDocs);
+                for doc_id in ["doc-arch", "doc-sync"] {
+                    ev_state.open_app_tab(DocViewMode::Page);
+                    ev_state.navigate_active_pane(DesktopRoute::Doc(doc_id.to_owned()));
+                }
+                ev_state.split.panes[0].select_tab(1);
+                ev_state.split.sync_app_tab();
+                let ev = Shell::with_state(ev_state);
+                ev.image()
+                    .save(dir.join(format!("before-{tag}.png")))
+                    .expect("save before");
+                let b = ev.bounds("desktop.app_tabs.tab.1").expect("tab 1");
+                let tx = b.x + b.width * 0.75;
+                drag_tab_step(&ev, "desktop.app_tabs.tab.0", tx);
+                ev.image()
+                    .save(dir.join(format!("dragging-{tag}.png")))
+                    .expect("save dragging");
+                ev.button(point(px(tx), px(b.y + b.height / 2.0)), false);
+                ev.image()
+                    .save(dir.join(format!("after-{tag}.png")))
+                    .expect("save after");
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_tabs_enforces_pinned_and_unpinned_partition_boundaries() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let shell = seeded_tab_shell(theme, &["a", "doc-arch", "doc-sync", "doc-board"], 2);
+            shell.update(|view, _, cx| {
+                view.state.split.panes[0].set_tab_pinned(0, true);
+                view.state.split.panes[0].set_tab_pinned(1, true);
+                cx.notify();
+            });
+            shell.frame();
+            let [p1, p2, u1, u2] = shell.tab_ids()[..] else {
+                panic!("expected 4 tabs");
+            };
+
+            // Drag U2 all the way left over P1 -> clamped to start of unpinned section.
+            let p1_b = shell.bounds("desktop.app_tabs.tab.0").expect("p1");
+            let u1_b = shell.bounds("desktop.app_tabs.tab.2").expect("u1");
+            drag_tab_step(&shell, "desktop.app_tabs.tab.3", p1_b.x + 8.0);
+            let indicator = shell
+                .bounds("desktop.app_tabs.drop_indicator")
+                .expect("unpinned start indicator");
+            assert!(
+                indicator.x > p1_b.x + p1_b.width && indicator.x < u1_b.x,
+                "{theme:?} indicator {indicator:?} must follow pin separator before u1 {u1_b:?}"
+            );
+            assert_pixel(
+                &shell.image(),
+                (indicator.x + 1.0, indicator.y + indicator.height / 2.0),
+                rgb(crate::palette_for(theme).accent),
+                "themed drop indicator",
+            );
+            shell.button(
+                point(px(p1_b.x + 8.0), px(p1_b.y + p1_b.height / 2.0)),
+                false,
+            );
+            assert_eq!(shell.tab_ids(), [p1, p2, u2, u1]);
+            assert_eq!(shell.pinned(), [true, true, false, false]);
+
+            // Drag P2 to the right over unpinned tabs -> clamped at pinned end (no-op).
+            let u2_b = shell.bounds("desktop.app_tabs.tab.2").expect("u2");
+            drag_tab_step(&shell, "desktop.app_tabs.tab.1", u2_b.x + u2_b.width * 0.8);
+            assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+            shell.button(
+                point(
+                    px(u2_b.x + u2_b.width * 0.8),
+                    px(u2_b.y + u2_b.height / 2.0),
+                ),
+                false,
+            );
+            assert_eq!(shell.tab_ids(), [p1, p2, u2, u1]);
+
+            // Drag P2 left over P1 -> [P2, P1, U2, U1], then drag P2 right over U1 -> [P1, P2, U2, U1].
+            drag_tab_step(&shell, "desktop.app_tabs.tab.1", p1_b.x + 8.0);
+            shell.button(
+                point(px(p1_b.x + 8.0), px(p1_b.y + p1_b.height / 2.0)),
+                false,
+            );
+            assert_eq!(shell.tab_ids(), [p2, p1, u2, u1]);
+
+            let u1_b = shell.bounds("desktop.app_tabs.tab.3").expect("u1");
+            drag_tab_step(&shell, "desktop.app_tabs.tab.0", u1_b.x + u1_b.width * 0.8);
+            let pin_end_ind = shell
+                .bounds("desktop.app_tabs.drop_indicator")
+                .expect("pinned end indicator");
+            assert!(pin_end_ind.x < u2_b.x, "pinned drop stays before unpinned");
+            shell.button(
+                point(
+                    px(u1_b.x + u1_b.width * 0.8),
+                    px(u1_b.y + u1_b.height / 2.0),
+                ),
+                false,
+            );
+            assert_eq!(shell.tab_ids(), [p1, p2, u2, u1]);
+            assert_eq!(shell.pinned(), [true, true, false, false]);
+        }
+    }
+
+    #[test]
+    fn sub_threshold_click_switches_tab_and_split_view_and_escape_cancels_drag() {
+        let shell = seeded_tab_shell(ThemeMode::Light, &["a", "doc-arch", "doc-sync"], 2);
+        let [t0, t1, t2] = shell.tab_ids()[..] else {
+            panic!("expected 3 tabs");
+        };
+        shell.update(|view, _, cx| {
+            let scope = view.state.current_scope();
+            view.state.split.open_all_docs_beside_app_tab(scope, t1);
+            cx.notify();
+        });
+        shell.frame();
+
+        // < 6px jitter on a split view still activates that tab and pane.
+        let view1 = shell
+            .bounds("desktop.app_tabs.tab.1.view.1")
+            .expect("split view 1");
+        let y = view1.y + view1.height / 2.0;
+        let down = point(px(view1.x + view1.width / 2.0), px(y));
+        shell.pointer(down, None);
+        shell.button(down, true);
+        let jitter = point(px(f32::from(down.x) + 4.0), px(y));
+        shell.pointer(jitter, Some(MouseButton::Left));
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.button(jitter, false);
+        assert_eq!(shell.active(), (1, 3));
+        assert_eq!(shell.update(|view, _, _| view.state.split.active_pane), 1);
+        assert_eq!(shell.tab_ids(), [t0, t1, t2]);
+
+        // < 6px click on tab 0 selects tab 0.
+        let tab0 = shell.bounds("desktop.app_tabs.tab.0").expect("tab 0");
+        let tab0_down = point(px(tab0.x + 20.0), px(tab0.y + tab0.height / 2.0));
+        shell.pointer(tab0_down, None);
+        shell.button(tab0_down, true);
+        shell.pointer(
+            point(
+                px(f32::from(tab0_down.x) + 4.0),
+                px(tab0.y + tab0.height / 2.0),
+            ),
+            Some(MouseButton::Left),
+        );
+        shell.button(
+            point(
+                px(f32::from(tab0_down.x) + 4.0),
+                px(tab0.y + tab0.height / 2.0),
+            ),
+            false,
+        );
+        assert_eq!(shell.active(), (0, 3));
+
+        // Pressing on close button and dragging > 6px does not start tab drag.
+        let close0 = shell.bounds("desktop.pane.0.tab.0.close").expect("close 0");
+        let close_down = point(
+            px(close0.x + close0.width / 2.0),
+            px(close0.y + close0.height / 2.0),
+        );
+        shell.pointer(close_down, None);
+        shell.button(close_down, true);
+        shell.pointer(
+            point(
+                px(f32::from(close_down.x) + 40.0),
+                px(close0.y + close0.height / 2.0),
+            ),
+            Some(MouseButton::Left),
+        );
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.button(
+            point(
+                px(f32::from(close_down.x) + 40.0),
+                px(close0.y + close0.height / 2.0),
+            ),
+            false,
+        );
+        assert_eq!(shell.tab_ids(), [t0, t1, t2]);
+
+        // Dragging a split composite tab past tab 0 moves all its views together.
+        let tab0 = shell.bounds("desktop.app_tabs.tab.0").expect("tab 0");
+        drag_tab_step(&shell, "desktop.app_tabs.tab.1", tab0.x + 8.0);
+        assert!(shell.has("desktop.app_tabs.drop_indicator"));
+        shell.button(
+            point(px(tab0.x + 8.0), px(tab0.y + tab0.height / 2.0)),
+            false,
+        );
+        assert_eq!(shell.tab_ids(), [t1, t0, t2]);
+        assert!(shell.has("desktop.app_tabs.tab.0.view.1"));
+        assert_eq!(shell.active(), (1, 3));
+
+        // Dragging past threshold and pressing Escape cancels drag and preserves order.
+        let tab0_after = shell.bounds("desktop.app_tabs.tab.0").expect("tab 0 after");
+        drag_tab_step(&shell, "desktop.app_tabs.tab.1", tab0_after.x + 8.0);
+        assert!(shell.has("desktop.app_tabs.drop_indicator"));
+        shell.key("escape");
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.pointer(
+            point(
+                px(tab0_after.x + 2.0),
+                px(tab0_after.y + tab0_after.height / 2.0),
+            ),
+            Some(MouseButton::Left),
+        );
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.button(
+            point(
+                px(tab0_after.x + 2.0),
+                px(tab0_after.y + tab0_after.height / 2.0),
+            ),
+            false,
+        );
+        assert_eq!(shell.tab_ids(), [t1, t0, t2]);
+        assert_eq!(shell.active(), (1, 3));
+    }
+
+    #[test]
+    fn dragging_outside_vertical_strip_bounds_keeps_sticky_tab_target_and_clears_spacer_or_untargeted()
+     {
+        use crate::{split_view::DesktopRoute, workbench::local_workspace::LocalDocStore};
+
+        let store = std::rc::Rc::new(MemoryTabStore(Default::default()));
+        let (mut state, sessions) =
+            DesktopAppState::open_local(&Default::default(), ThemeMode::Light, "2026-12-02", 1_000)
+                .expect("open local showcase");
+        let ws_id = state.store.active_workspace().id.clone();
+        state.navigate_active_pane(DesktopRoute::AllDocs);
+        for doc_id in ["doc-arch", "doc-sync"] {
+            state.open_app_tab(DocViewMode::Page);
+            state.navigate_active_pane(DesktopRoute::Doc(doc_id.to_owned()));
+        }
+        state.split.panes[0].select_tab(1);
+        state.split.sync_app_tab();
+        let shell = Shell::with_state(state);
+        shell.update(|view, _, cx| {
+            view.bind_local_workspaces(sessions, store.clone(), 1_000, cx);
+        });
+        shell.frame();
+
+        let ids_before = shell.tab_ids();
+        let saved_before = store.tabs(&ws_id).expect("initial saved tabs");
+        let tab0 = shell.bounds("desktop.app_tabs.tab.0").expect("tab 0");
+        let tab1 = shell.bounds("desktop.app_tabs.tab.1").expect("tab 1");
+        let tab2 = shell.bounds("desktop.app_tabs.tab.2").expect("tab 2");
+        let strip_y = tab1.y + tab1.height / 2.0;
+        let b_right_x = tab1.x + tab1.width * 0.75;
+        let c_right_x = tab2.x + tab2.width * 0.75;
+        let spacer_x = tab2.x + tab2.width + 60.0;
+
+        // 1. Drag straight down from tab A into body, then horizontally under C and release:
+        // no target was ever hit, so order stays [A, B, C] and SavedTabs is unchanged.
+        let a_down = point(px(tab0.x + tab0.width / 2.0), px(strip_y));
+        shell.pointer(a_down, None);
+        shell.button(a_down, true);
+        shell.pointer(point(a_down.x, px(300.0)), Some(MouseButton::Left));
+        shell.pointer(point(px(c_right_x), px(300.0)), Some(MouseButton::Left));
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.button(point(px(c_right_x), px(300.0)), false);
+        assert_eq!(shell.tab_ids(), ids_before);
+        assert_eq!(store.tabs(&ws_id).as_deref(), Some(saved_before.as_str()));
+
+        // 2. Drag into trailing spacer (non-sticky), leave into body (clears), return to strip
+        // (recovers), then leave again and release in body: leaves [A, B, C] unchanged.
+        drag_tab_step(&shell, "desktop.app_tabs.tab.0", spacer_x);
+        assert!(shell.has("desktop.app_tabs.drop_indicator"));
+        shell.pointer(point(px(spacer_x), px(300.0)), Some(MouseButton::Left));
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.pointer(point(px(spacer_x), px(strip_y)), Some(MouseButton::Left));
+        assert!(shell.has("desktop.app_tabs.drop_indicator"));
+        shell.pointer(point(px(c_right_x), px(300.0)), Some(MouseButton::Left));
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        shell.button(point(px(c_right_x), px(300.0)), false);
+        assert_eq!(shell.tab_ids(), ids_before);
+        assert_eq!(store.tabs(&ws_id).as_deref(), Some(saved_before.as_str()));
+
+        // 3. Drag A over B's right half (sticky tab target after B), then move down into body
+        // and horizontally under C and release: body horizontal motion does not overwrite the
+        // sticky target, so A drops after B -> [B, A, C] and persists to SavedTabs.
+        drag_tab_step(&shell, "desktop.app_tabs.tab.0", b_right_x);
+        let sticky_ind = shell
+            .bounds("desktop.app_tabs.drop_indicator")
+            .expect("sticky indicator after B");
+        assert!(sticky_ind.x > tab1.x + tab1.width && sticky_ind.x < tab2.x);
+        shell.pointer(point(px(b_right_x), px(300.0)), Some(MouseButton::Left));
+        shell.pointer(point(px(c_right_x), px(300.0)), Some(MouseButton::Left));
+        let kept_ind = shell
+            .bounds("desktop.app_tabs.drop_indicator")
+            .expect("sticky indicator preserved in body");
+        assert_eq!(kept_ind.x, sticky_ind.x);
+        shell.button(point(px(c_right_x), px(300.0)), false);
+        assert!(!shell.has("desktop.app_tabs.drop_indicator"));
+        assert_eq!(
+            shell.tab_ids(),
+            [ids_before[1], ids_before[0], ids_before[2]]
+        );
+        assert_eq!(
+            store.tabs(&ws_id),
+            shell.update(|view, _, _| SavedTabs::json(&view.state.split))
+        );
     }
 }

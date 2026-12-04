@@ -41,6 +41,7 @@ pub(super) fn open_listener(
         let focus = app.focus_handle();
         window.focus(&focus, app);
         state.update(app, |stored, cx| {
+            stored.drag = None;
             stored.menu = Some(TabMenu {
                 tab,
                 view,
