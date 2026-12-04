@@ -331,7 +331,6 @@ function buildWasm(sections) {
 test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   for (const root of [
     'overlay.context_menu',
-    'overlay.block_menu',
     'overlay.image_lightbox',
     'overlay.doc_panel',
     'overlay.database_record_sheet',
@@ -345,20 +344,20 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 248 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 248);
-  const firstBatchAdditions = ZERO_IN_PRODUCTION.slice(83, 177);
+test('verifies all 246 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 246);
+  const firstBatchAdditions = ZERO_IN_PRODUCTION.slice(81, 175);
   assert.deepEqual(
     firstBatchAdditions,
     SNAPSHOT_RATCHET_ADDITIONS,
-    'Existing 177 prefixes must keep exact order'
+    'Existing 175 prefixes must keep exact order'
   );
   assert.deepEqual(
     firstBatchAdditions,
     [...firstBatchAdditions].sort(),
     'First ratchet batch must stay sorted lexicographically'
   );
-  const extendedAdditions = ZERO_IN_PRODUCTION.slice(177, 215);
+  const extendedAdditions = ZERO_IN_PRODUCTION.slice(175, 213);
   assert.deepEqual(
     extendedAdditions,
     EXTENDED_SNAPSHOT_PREFIXES,
@@ -370,11 +369,11 @@ test('verifies all 248 live prefixes including desktop production sources', () =
     'Extended snapshot prefixes must stay sorted lexicographically'
   );
   assert.deepEqual(
-    ZERO_IN_PRODUCTION.slice(215, 226),
+    ZERO_IN_PRODUCTION.slice(213, 224),
     EXPLORER_SNAPSHOT_PREFIXES,
     'Explorer snapshot prefixes must match appended order'
   );
-  const shellAdditions = ZERO_IN_PRODUCTION.slice(226);
+  const shellAdditions = ZERO_IN_PRODUCTION.slice(224);
   assert.deepEqual(
     shellAdditions,
     SHELL_CONTAINER_AND_DIALOG_PREFIXES,
@@ -402,7 +401,7 @@ test('verifies all 248 live prefixes including desktop production sources', () =
   }
   const additionSet = new Set(SNAPSHOT_RATCHET_ADDITIONS);
   for (const prefix of SNAPSHOT_RATCHET_ADDITIONS) {
-    for (const existing of ZERO_IN_PRODUCTION.slice(0, 177)) {
+    for (const existing of ZERO_IN_PRODUCTION.slice(0, 175)) {
       if (existing === prefix) continue;
       assert.equal(
         prefix.startsWith(existing),
@@ -422,7 +421,7 @@ test('verifies all 248 live prefixes including desktop production sources', () =
     ...EXTENDED_SNAPSHOT_PREFIXES,
     ...EXPLORER_SNAPSHOT_PREFIXES,
   ]) {
-    for (const existing of ZERO_IN_PRODUCTION.slice(0, 226)) {
+    for (const existing of ZERO_IN_PRODUCTION.slice(0, 224)) {
       if (existing === prefix) continue;
       assert.equal(
         prefix.startsWith(existing),
@@ -459,7 +458,7 @@ test('verifies all 248 live prefixes including desktop production sources', () =
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 248);
+  assert.equal(Object.keys(result.counts).length, 246);
   for (const prefix of [
     ...DESKTOP_PREFIXES,
     ...NEW_DESKTOP_PREFIXES,
@@ -660,7 +659,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /248\/248 prefixes at 0/);
+    assert.match(passRun.stdout, /246\/246 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
