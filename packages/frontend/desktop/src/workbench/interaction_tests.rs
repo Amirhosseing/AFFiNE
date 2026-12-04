@@ -398,6 +398,44 @@ fn narrow_workbench_drawer_and_centered_modals_fit_the_viewport() {
 }
 
 #[test]
+fn settings_and_mode_shortcuts_respect_modal_focus_and_document_history() {
+    use crate::{DesktopRoute, DocViewMode};
+
+    let app = Workbench::new(1280, 800);
+    let doc = app.shell(|view, _, _| view.state.split.active().active_route().clone());
+    let current_mode = || app.shell(|view, _, _| view.state.split.active().active_mode());
+    app.focus_paragraph(false);
+    app.key("alt-s");
+    assert_eq!(current_mode(), DocViewMode::Edgeless);
+    for shortcut in ["cmd-,", "ctrl-,"] {
+        app.key(shortcut);
+        app.shell(|view, _, _| assert_eq!(view.state.modal, Some(DesktopModal::Settings)));
+        app.key("alt-s");
+        assert_eq!(current_mode(), DocViewMode::Edgeless);
+        app.key("escape");
+    }
+    app.shell(|view, window, cx| {
+        view.state.navigate_active_pane(DesktopRoute::AllDocs);
+        window.focus(&view.focus_handle, cx);
+        cx.notify();
+    });
+    app.window.request_frame();
+    app.key("alt-s");
+    app.shell(|view, _, _| {
+        assert_eq!(
+            view.state.split.active().active_route(),
+            &DesktopRoute::AllDocs
+        );
+    });
+    app.click("desktop.topbar.nav_back");
+    app.shell(|view, _, _| assert_eq!(view.state.split.active().active_route(), &doc));
+    assert_eq!(current_mode(), DocViewMode::Edgeless);
+    app.click("edgeless.viewport");
+    app.key("alt-s");
+    assert_eq!(current_mode(), DocViewMode::Page);
+}
+
+#[test]
 fn workbench_shortcuts_and_sidebar_use_the_selected_default_mode() {
     let app = Workbench::new(1280, 800);
     let original = app.shell(|view, _, _| {

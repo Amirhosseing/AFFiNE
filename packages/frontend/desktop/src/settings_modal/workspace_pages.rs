@@ -583,6 +583,7 @@ pub(super) fn render_delete_confirm_overlay(
         title: t.delete_workspace_title.into(),
         description: t.delete_workspace_confirm_desc(&ws_name).into(),
         confirm_label: t.delete,
+        language: &shell_read.state().display_language,
         writable,
         focus: &state.buttons,
         scroll: &state.scroll,

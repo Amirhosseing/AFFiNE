@@ -2,7 +2,7 @@
 
 mod controls;
 mod font_size;
-mod i18n;
+pub(crate) mod i18n;
 mod language;
 mod pages;
 mod properties_page;

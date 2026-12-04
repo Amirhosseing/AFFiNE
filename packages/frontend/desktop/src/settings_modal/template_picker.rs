@@ -142,6 +142,12 @@ pub(super) fn template_selector(
         window,
         app,
     );
+    const ROW_HEIGHT: f32 = 28.0;
+    const ROW_GAP: f32 = 2.0;
+    const LIST_PADDING: f32 = 6.0;
+    const DIVIDER_HEIGHT: f32 = 1.0;
+    const DIVIDER_MARGIN: f32 = 2.0;
+
     let snapshot_state = menu_state.read(app).clone();
     let is_open = !disabled && snapshot_state.open == Some(target);
     let current_label = current_id
@@ -158,7 +164,9 @@ pub(super) fn template_selector(
     let apply_choice = {
         let shell = shell.downgrade();
         let menu_state = menu_state.clone();
+        let scroll = tpl_scroll.clone();
         Rc::new(move |doc_id: Option<String>, app: &mut App| {
+            scroll.reset();
             let _ = shell.update(app, |view, cx| {
                 let mut current = view.state.store.template_settings();
                 match target {
@@ -219,6 +227,8 @@ pub(super) fn template_selector(
         let key_stop = stop.clone();
         let key_apply = apply_choice.clone();
         let docs_for_keys = template_docs.to_vec();
+        let click_scroll = tpl_scroll.clone();
+        let key_scroll = tpl_scroll.clone();
         trigger = trigger
             .track_focus(&stop.handle)
             .hover(move |s| s.bg(palette.hover_overlay))
@@ -227,6 +237,7 @@ pub(super) fn template_selector(
                 window.focus(&click_focus, app);
             })
             .on_click(move |_, _, app| {
+                click_scroll.reset();
                 click_menu.update(app, |state, cx| {
                     state.open = (state.open != Some(target)).then_some(target);
                     state.highlight = 0;
@@ -245,19 +256,22 @@ pub(super) fn template_selector(
                             cx.notify();
                         });
                     }
-                    "up" if open => {
+                    "up" | "down" if open => {
                         key_menu.update(app, |state, cx| {
-                            state.highlight = if state.highlight == 0 {
-                                item_count - 1
+                            let current = state.highlight.min(item_count - 1);
+                            state.highlight = if event.keystroke.key == "up" {
+                                current.checked_sub(1).unwrap_or(item_count - 1)
                             } else {
-                                state.highlight - 1
+                                (current + 1) % item_count
                             };
-                            cx.notify();
-                        });
-                    }
-                    "down" if open => {
-                        key_menu.update(app, |state, cx| {
-                            state.highlight = (state.highlight + 1) % item_count;
+                            if !docs_for_keys.is_empty() {
+                                let mut top =
+                                    LIST_PADDING + state.highlight as f32 * (ROW_HEIGHT + ROW_GAP);
+                                if state.highlight == docs_for_keys.len() {
+                                    top += DIVIDER_HEIGHT + 2.0 * DIVIDER_MARGIN + ROW_GAP;
+                                }
+                                key_scroll.reveal(top, ROW_HEIGHT);
+                            }
                             cx.notify();
                         });
                     }
@@ -268,6 +282,7 @@ pub(super) fn template_selector(
                             let chosen = docs_for_keys.get(idx).map(|(id, _)| id.clone());
                             key_apply(chosen, app);
                         } else {
+                            key_scroll.reset();
                             key_menu.update(app, |state, cx| {
                                 state.open = Some(target);
                                 state.highlight = 0;
@@ -302,15 +317,14 @@ pub(super) fn template_selector(
             .flex()
             .flex_col()
             .flex_shrink(0.0)
-            .gap(px(2.0))
-            .p(px(6.0));
+            .gap(px(ROW_GAP))
+            .p(px(LIST_PADDING));
 
         for (idx, (doc_id, title)) in template_docs.iter().enumerate() {
             let selected = current_id == Some(doc_id.as_str());
             let highlighted = idx == snapshot_state.highlight;
             let pick = apply_choice.clone();
             let chosen_id = doc_id.clone();
-            let click_scroll = tpl_scroll.clone();
             items_list = items_list.child(
                 div()
                     .id(SharedString::from(format!("{menu_id}.{doc_id}")))
@@ -318,7 +332,7 @@ pub(super) fn template_selector(
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .h(px(28.0))
+                    .h(px(ROW_HEIGHT))
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .flex_shrink(0.0)
@@ -331,10 +345,7 @@ pub(super) fn template_selector(
                     .hover(move |s| s.bg(palette.hover_color))
                     .text_size(px(12.0))
                     .text_color(palette.text_primary)
-                    .on_click(move |_, _, app| {
-                        click_scroll.reset();
-                        pick(Some(chosen_id.clone()), app);
-                    })
+                    .on_click(move |_, _, app| pick(Some(chosen_id.clone()), app))
                     .child(div().min_w_0().truncate().child(title.clone()))
                     .children(selected.then(|| {
                         svg()
@@ -358,12 +369,11 @@ pub(super) fn template_selector(
         }
         let remove_idx = template_docs.len();
         let remove_pick = apply_choice;
-        let remove_scroll = tpl_scroll.clone();
         items_list = items_list
             .child(
                 div()
-                    .h(px(1.0))
-                    .my(px(2.0))
+                    .h(px(DIVIDER_HEIGHT))
+                    .my(px(DIVIDER_MARGIN))
                     .flex_shrink(0.0)
                     .bg(palette.border),
             )
@@ -373,7 +383,7 @@ pub(super) fn template_selector(
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .h(px(28.0))
+                    .h(px(ROW_HEIGHT))
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .flex_shrink(0.0)
@@ -386,15 +396,17 @@ pub(super) fn template_selector(
                     .hover(move |s| s.bg(palette.hover_color))
                     .text_size(px(12.0))
                     .text_color(palette.danger)
-                    .on_click(move |_, _, app| {
-                        remove_scroll.reset();
-                        remove_pick(None, app);
-                    })
+                    .on_click(move |_, _, app| remove_pick(None, app))
                     .child(t.none_option),
             );
 
         let visible_rows = template_docs.len().max(1) + 1;
-        let viewport_h = ((visible_rows as f32) * 30.0 + 16.0).min(200.0);
+        let viewport_h = (visible_rows as f32 * (ROW_HEIGHT + ROW_GAP)
+            + 2.0 * LIST_PADDING
+            + DIVIDER_HEIGHT
+            + 2.0 * DIVIDER_MARGIN
+            - ROW_GAP)
+            .min(200.0);
         let out_scroll = tpl_scroll.clone();
         let menu_box = div()
             .id(menu_id)

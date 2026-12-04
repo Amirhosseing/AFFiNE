@@ -35,6 +35,17 @@ impl ScrollRegion {
     pub(super) fn reset(&self) {
         self.axis.set(ScrollAxis::default());
     }
+
+    pub(super) fn reveal(&self, top: f32, height: f32) {
+        let axis = self.axis.get();
+        let viewport = f32::from(self.viewport.get().size.height);
+        let offset = if top < axis.offset {
+            top
+        } else {
+            axis.offset.max(top + height - viewport)
+        };
+        self.axis.set(ScrollAxis::new(offset, axis.max));
+    }
 }
 
 pub(super) fn scroll_area(id: &'static str, region: &ScrollRegion, body: Div) -> Stateful<Div> {

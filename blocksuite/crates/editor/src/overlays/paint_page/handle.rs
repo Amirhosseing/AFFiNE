@@ -43,6 +43,9 @@ pub(crate) fn effective_drag_handle_rect(
     scene: &OverlayScene<'_>,
     block: &crate::block_flow::FlowBlock,
 ) -> Option<FlowRect> {
+    if scene.is_touch || scene.form_factor.is_touch_form_factor() {
+        return None;
+    }
     let mut base = drag_handle_rect(
         block,
         scene.geometry.column_x,

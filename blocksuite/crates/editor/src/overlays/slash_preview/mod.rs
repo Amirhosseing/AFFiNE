@@ -138,6 +138,7 @@ pub(super) fn render_slash_preview_card(
         .theme
         .css_var("--affine-v2-tooltips-background")
         .unwrap_or(palette.text_primary);
+    let figure_palette = *palette;
     let card = place(rect)
         .id("slash-preview-card")
         .flex()
@@ -154,7 +155,9 @@ pub(super) fn render_slash_preview_card(
         .child(
             canvas(
                 |_, _, _| (),
-                move |bounds, (), window, cx| paint_figure(figure, bounds.origin, window, cx),
+                move |bounds, (), window, cx| {
+                    paint_figure(figure, bounds, &figure_palette, window, cx);
+                },
             )
             .flex_none()
             .w(px(FIGURE_W))
@@ -170,7 +173,11 @@ pub(super) fn render_slash_preview_card(
                 .whitespace_nowrap()
                 .text_size(px(TYPOGRAPHY.font_xs_px))
                 .line_height(px(CAPTION_LINE))
-                .text_color(ui::rgb(CAPTION_COLOR))
+                .text_color(if palette.theme == crate::theme::PlaygroundTheme::Dark {
+                    palette.text_secondary
+                } else {
+                    ui::rgb(CAPTION_COLOR).into()
+                })
                 .child(caption),
         )
         .into_any_element();

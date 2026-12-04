@@ -58,6 +58,7 @@ pub(super) struct SettingsStrings {
     pub workspace_name_placeholder: &'static str,
     pub save: &'static str,
     pub cancel: &'static str,
+    pub close: &'static str,
     pub create: &'static str,
     pub delete: &'static str,
     pub sync_status: &'static str,
@@ -166,6 +167,7 @@ pub(super) const EN: SettingsStrings = SettingsStrings {
     workspace_name_placeholder: "Workspace name",
     save: "Save",
     cancel: "Cancel",
+    close: "Close",
     create: "Create",
     delete: "Delete",
     sync_status: "Sync status",
@@ -228,6 +230,11 @@ pub(super) fn has_translation(language_code: &str) -> bool {
         || language_code.to_ascii_lowercase().starts_with("pt-")
 }
 
+pub(crate) fn confirmation_labels(language_code: &str) -> (&'static str, &'static str) {
+    let strings = strings_for(language_code);
+    (strings.cancel, strings.close)
+}
+
 /// Return the localized copy table for `language_code` (falling back to English).
 pub(super) fn strings_for(language_code: &str) -> &'static SettingsStrings {
     if language_code.eq_ignore_ascii_case("zh-Hans") {
@@ -269,6 +276,12 @@ mod tests {
             );
             let t = strings_for(lang.code);
             if !lang.code.eq_ignore_ascii_case("en") {
+                assert_ne!(t.close, EN.close, "missing close label for {}", lang.code);
+                assert_ne!(
+                    t.cancel, EN.cancel,
+                    "missing cancel label for {}",
+                    lang.code
+                );
                 assert_ne!(t.settings, EN.settings, "missing title for {}", lang.code);
                 assert_ne!(
                     t.sync_memory, EN.sync_memory,

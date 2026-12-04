@@ -9,6 +9,7 @@ use ui::{
 };
 
 use super::svg_path::trace_svg_path;
+use crate::theme::{Palette, PlaygroundTheme};
 
 /// The figure width of every BlockSuite tooltip.
 pub(super) const FIGURE_W: f32 = 170.0;
@@ -216,26 +217,68 @@ pub(super) const fn clip(x: f32, y: f32, w: f32, h: f32) -> Mark {
 
 pub(super) const UNCLIP: Mark = Mark::Unclip;
 
-fn color(rgba: u32) -> Hsla {
-    ui::rgba(rgba).into()
-}
-
-/// Paint `figure` with its top left corner at `origin`, clipped to the figure bounds.
+/// Paint the figure inside its canvas, using the current theme for its paper and ink.
 pub(super) fn paint_figure(
     figure: &Figure,
-    origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    palette: &Palette,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let bounds = Bounds::new(origin, size(px(FIGURE_W), px(figure.height)));
-    window.paint_quad(ui::fill(bounds, color(WHITE)).corner_radii(px(2.0)));
+    let paper = if palette.theme == PlaygroundTheme::Dark {
+        palette.background_secondary
+    } else {
+        ui::white()
+    };
+    window.paint_quad(ui::fill(bounds, paper).corner_radii(px(2.0)));
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        paint_marks(figure.marks, origin, window, cx);
+        paint_marks(figure.marks, bounds, palette, window, cx);
     });
 }
 
-fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let at = |x: f32, y: f32| origin + point(px(x), px(y));
+fn paint_marks(
+    marks: &[Mark],
+    bounds: Bounds<Pixels>,
+    palette: &Palette,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+    let dark = palette.theme == PlaygroundTheme::Dark;
+    let fill_color = |rgba| {
+        let mut color: Hsla = ui::rgba(rgba).into();
+        if dark && color.l > 0.75 {
+            color.l = if color.s < 0.15 {
+                palette.background.l
+            } else {
+                0.25
+            };
+        }
+        color
+    };
+    let line_color = |rgba| {
+        let color: Hsla = ui::rgba(rgba).into();
+        if dark && color.s < 0.15 && color.l > 0.5 {
+            palette.border.opacity(color.a)
+        } else {
+            color
+        }
+    };
+    let ink_color = |rgba| {
+        let mut color: Hsla = ui::rgba(rgba).into();
+        if dark {
+            if color.s < 0.15 && color.l < 0.9 {
+                color = if color.l < 0.25 {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                };
+            } else if color.l < 0.65 {
+                color.l = 0.72;
+            }
+        }
+        color
+    };
     let mut index = 0;
     while let Some(mark) = marks.get(index) {
         index += 1;
@@ -260,9 +303,9 @@ fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &
                 window.paint_quad(ui::quad(
                     bounds,
                     Corners::all(px(r + grow)),
-                    color(fill),
+                    fill_color(fill),
                     Edges::all(px(if stroke == 0 { 0.0 } else { width })),
-                    color(stroke),
+                    line_color(stroke),
                     if dash {
                         BorderStyle::Dashed
                     } else {
@@ -283,9 +326,9 @@ fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &
                 window.paint_quad(ui::quad(
                     Bounds::new(at(x - r, y - r), size(px(2.0 * r), px(2.0 * r))),
                     Corners::all(px(r)),
-                    color(fill),
+                    fill_color(fill),
                     Edges::all(px(if stroke == 0 { 0.0 } else { width })),
-                    color(stroke),
+                    line_color(stroke),
                     BorderStyle::Solid,
                 ));
             }
@@ -294,14 +337,14 @@ fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &
                 y1,
                 x2,
                 y2,
-                color: line_color,
+                color: stroke,
                 width,
             } => {
                 let mut builder = PathBuilder::stroke(px(width));
                 builder.move_to(at(x1, y1));
                 builder.line_to(at(x2, y2));
                 if let Ok(path) = builder.build() {
-                    window.paint_path(path, color(line_color));
+                    window.paint_path(path, line_color(stroke));
                 }
             }
             Mark::Path { d, fill, stroke } => {
@@ -310,9 +353,16 @@ fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &
                 } else {
                     (PathBuilder::fill(), fill)
                 };
-                trace_svg_path(&mut builder, d, origin);
+                trace_svg_path(&mut builder, d, bounds.origin);
                 if let Ok(path) = builder.build() {
-                    window.paint_path(path, color(paint));
+                    window.paint_path(
+                        path,
+                        if fill == 0 {
+                            line_color(paint)
+                        } else {
+                            fill_color(paint)
+                        },
+                    );
                 }
             }
             Mark::Text {
@@ -328,8 +378,9 @@ fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &
                 font_size,
                 weight,
                 style,
-                color(text_color),
+                ink_color(text_color),
                 text,
+                bounds,
                 window,
                 cx,
             ),
@@ -338,9 +389,9 @@ fn paint_marks(marks: &[Mark], origin: Point<Pixels>, window: &mut Window, cx: &
                     .iter()
                     .position(|mark| *mark == Mark::Unclip)
                     .map_or(marks.len(), |offset| index + offset);
-                let bounds = Bounds::new(at(x, y), size(px(w), px(h)));
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    paint_marks(&marks[index..end], origin, window, cx);
+                let clip = Bounds::new(at(x, y), size(px(w), px(h)));
+                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                    paint_marks(&marks[index..end], bounds, palette, window, cx);
                 });
                 index = end + 1;
             }
@@ -358,6 +409,7 @@ fn paint_text(
     style: u8,
     text_color: Hsla,
     text: &'static str,
+    bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -387,14 +439,24 @@ fn paint_text(
             color: Some(text_color),
         }),
     };
-    let line = window.text_system().shape_line(
-        SharedString::new_static(text),
-        px(font_size),
-        &[run],
-        None,
-    );
-    // With a line height of ascent + descent, the baseline lies one ascent below the origin.
+    let available = bounds.right() - baseline.x - px(4.0);
+    if available <= px(0.0) || baseline.y >= bounds.bottom() {
+        return;
+    }
+    let shape = |size| {
+        window.text_system().shape_line(
+            SharedString::new_static(text),
+            size,
+            std::slice::from_ref(&run),
+            None,
+        )
+    };
+    let mut line = shape(px(font_size));
+    if line.width > available {
+        line = shape(px(font_size * f32::from(available) / f32::from(line.width)));
+    }
     let line_height = line.ascent + line.descent;
-    let origin = point(baseline.x, baseline.y - line.ascent);
+    let y = baseline.y.min(bounds.bottom() - line.descent - px(2.0));
+    let origin = point(baseline.x, y - line.ascent);
     let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
 }

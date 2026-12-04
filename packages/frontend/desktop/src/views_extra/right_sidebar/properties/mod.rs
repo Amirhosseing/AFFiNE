@@ -442,7 +442,7 @@ impl RenderOnce for Properties {
                 "createdAt" => div().child(display_time(created)),
                 "updatedAt" => div().child(display_time(Some(meta.updated_at_ms))),
                 "tags" => tags.take().unwrap_or_else(div),
-                "pageWidth" => div().child(page_width_picker(
+                "pageWidth" => div().min_w_0().child(page_width_picker(
                     &self.shell,
                     &self.doc,
                     &self.workspace,
@@ -737,9 +737,10 @@ const ROW_GAP: f32 = 4.0;
 const CELL_PADDING: f32 = 4.0;
 const ROW_HEIGHT: f32 = 30.0;
 
-/// A property row: a fixed name column, then a value that wraps below the name when it
-/// does not fit beside it.
+/// Keep property names aligned in a shared column. Let oversized values wrap below it.
 fn property_row(name: Div, value: Div) -> Div {
+    let mut name = name.w(px(NAME_WIDTH)).flex_shrink(0.0).min_w_0();
+    name.style().max_size.width = Some(ui::relative(0.43).into());
     div()
         .flex()
         .flex_wrap()
@@ -749,12 +750,7 @@ fn property_row(name: Div, value: Div) -> Div {
         .w_full()
         .text_size(px(13.0))
         .line_height(px(22.0))
-        .child(
-            name.w(px(NAME_WIDTH))
-                .flex_shrink(0.0)
-                .min_w_0()
-                .overflow_hidden(),
-        )
+        .child(name.overflow_hidden())
         .child(value.flex_1())
 }
 

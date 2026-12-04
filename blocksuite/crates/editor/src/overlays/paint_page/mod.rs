@@ -84,6 +84,7 @@ impl Overlays {
         }
 
         let direction = scene.direction;
+        let touch = scene.is_touch || scene.form_factor.is_touch_form_factor();
         let viewport = scene.page_viewport();
         let layout = scene.layout;
         let mut elements = Vec::new();
@@ -106,7 +107,9 @@ impl Overlays {
                     .blocks
                     .get(&block.block_id)
                     .and_then(|state| state.chevron);
-                if own_marker.is_some() || hovered || turning.is_some() {
+                let touch_heading = touch
+                    && matches!(block.body.kind, FlowKind::Paragraph(kind) if kind.heading_level().is_some());
+                if own_marker.is_some() || hovered || touch_heading || turning.is_some() {
                     let line_height = block
                         .body
                         .text
@@ -119,9 +122,14 @@ impl Overlays {
                         CONTROL_HIT_SIZE,
                         CONTROL_HIT_SIZE,
                     );
+                    let mut hitbox = viewport.to_local(&target);
+                    let glyph_x = hitbox.x + (CONTROL_HIT_SIZE - marker.w) / 2.0;
+                    if touch_heading && scene.screen_transform.is_none() {
+                        hitbox.x = hitbox.x.clamp(0.0, (scene.window.0 - hitbox.w).max(0.0));
+                    }
                     let event = OverlayEvent::ToggleCollapsed(block.block_id.clone());
                     let hover_bg = palette.hover;
-                    let mut element = place(viewport.to_local(&target))
+                    let mut element = place(hitbox)
                         .id(SharedString::from(format!("collapse-{}", block.block_id)))
                         .rounded(px(4.0))
                         .cursor_pointer()
@@ -138,13 +146,14 @@ impl Overlays {
                         let progress = turning.unwrap_or(1.0);
                         let color = palette.icon;
                         let inset = (CONTROL_HIT_SIZE - marker.w) / 2.0;
+                        let glyph_inset_x = (glyph_x - hitbox.x).max(0.0);
                         element = element.child(
                             canvas(
                                 |_, _, _| (),
                                 move |bounds, _, window, cx| {
                                     let glyph = ui::Bounds::new(
                                         point(
-                                            bounds.origin.x + px(inset),
+                                            bounds.origin.x + px(glyph_inset_x),
                                             bounds.origin.y + px(inset),
                                         ),
                                         size(px(marker.w), px(marker.h)),

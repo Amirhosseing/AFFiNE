@@ -20,8 +20,8 @@ use ui::{
 use ui_tokens::{DARK_THEME, LIGHT_THEME, ThemeMode};
 
 const DOC: &str = "doc-sync";
-/// Web `propertyNameContainer` width and `propertyRoot` gap.
-const NAME_WIDTH: f32 = 160.0;
+/// Name column width in the default inspector and the Web row gap.
+const NAME_WIDTH: f32 = 123.0;
 const ROW_GAP: f32 = 4.0;
 
 struct Shell {

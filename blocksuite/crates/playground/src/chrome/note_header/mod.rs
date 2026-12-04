@@ -23,20 +23,10 @@ const HEADER_BTN_SIZE: f32 = 24.0;
 const MORE_BTN_SIZE: f32 = 28.0;
 
 // Keep the shifted header inside the card when the UI snaps its absolute bounds.
-fn shifted_header_span(
-    note_left: f32,
-    note_width: f32,
-    header_left: f32,
-    min_width: f32,
-    dpr: f32,
-) -> (f32, f32) {
+fn shifted_header_span(note_left: f32, note_width: f32, header_left: f32, dpr: f32) -> (f32, f32) {
     let right = ((note_left + note_width) * dpr).floor() / dpr;
     let left = (header_left * dpr).ceil() / dpr;
-    if right - left >= min_width {
-        (left, right - left)
-    } else {
-        (note_left, right - note_left)
-    }
+    (left, (right - left).max(0.0))
 }
 
 impl PlaygroundView {
@@ -120,8 +110,12 @@ impl PlaygroundView {
             flags,
             frame_pills,
         )?;
-        if hx > geom.sx {
-            (hx, hw) = shifted_header_span(geom.sx, geom.sw, hx, hh, self.last_scale_factor);
+        let shifted = hx > geom.sx;
+        if shifted {
+            (hx, hw) = shifted_header_span(geom.sx, geom.sw, hx, self.last_scale_factor);
+            if hw < hh {
+                return None;
+            }
         }
 
         let vis = hx >= 0.0 && hy >= 0.0 && hx + hw <= vp.0 && hy + hh <= vp.1;
@@ -521,20 +515,16 @@ mod tests {
                 };
                 assert!(left > pill_right);
                 assert!(left + width <= note_left + note_width);
-                let (x, w) = shifted_header_span(note_left, note_width, left, height, dpr);
+                let (x, w) = shifted_header_span(note_left, note_width, left, dpr);
                 assert!(x >= left);
                 assert!(w >= height);
                 assert!(x + w <= note_left + note_width);
             }
 
-            let (x, w) = shifted_header_span(
-                note_left,
-                note_width,
-                note_left + note_width - 48.0,
-                48.0,
-                dpr,
-            );
-            assert_eq!(x, note_left);
+            let (x, w) =
+                shifted_header_span(note_left, note_width, note_left + note_width - 48.0, dpr);
+            assert!(x >= note_left + note_width - 48.0);
+            assert!((0.0..48.0).contains(&w));
             assert!(x + w <= note_left + note_width);
         }
     }

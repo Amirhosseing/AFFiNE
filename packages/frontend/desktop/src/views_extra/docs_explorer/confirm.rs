@@ -185,6 +185,7 @@ pub(in crate::views_extra) fn render_trash_prompt(
         title: title.into(),
         description: description.into(),
         confirm_label: "Delete",
+        language: &shell.read(app).state.display_language,
         writable: !shell.read(app).state.store.is_readonly_sqlite(),
         focus: &state.buttons,
         scroll: &state.scroll,

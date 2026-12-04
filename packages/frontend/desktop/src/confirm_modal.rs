@@ -162,6 +162,7 @@ pub(crate) struct ConfirmModal<'a> {
     pub(crate) title: SharedString,
     pub(crate) description: SharedString,
     pub(crate) confirm_label: &'static str,
+    pub(crate) language: &'a str,
     pub(crate) writable: bool,
     pub(crate) focus: &'a ConfirmFocus,
     pub(crate) scroll: &'a OverlayScroll,
@@ -193,6 +194,8 @@ impl ConfirmModal<'_> {
             ..
         } = self;
         let focused = |handle: &FocusHandle| window.is_some_and(|window| handle.is_focused(window));
+        let (cancel_label, close_label) =
+            crate::settings_modal::i18n::confirmation_labels(self.language);
         let tokens = theme_tokens_for(self.theme);
         let token = |name, fallback| theme_color(tokens, name, fallback);
         let panel_bg = token(
@@ -224,7 +227,7 @@ impl ConfirmModal<'_> {
         let close = div()
             .id(ids.close)
             .snapshot(ids.close, Some(ids.dialog))
-            .snapshot_text("Close")
+            .snapshot_text(close_label)
             .snapshot_focused(focused(&focus.close))
             .track_focus(&focus.close)
             .tab_index(0)
@@ -292,7 +295,7 @@ impl ConfirmModal<'_> {
                 .font_weight(FontWeight::MEDIUM)
                 .child(label)
         };
-        let cancel = footer_button(ids.cancel, "Cancel", &focus.cancel)
+        let cancel = footer_button(ids.cancel, cancel_label, &focus.cancel)
             .tab_index(0)
             .bg(surface)
             .text_color(palette.text_primary)

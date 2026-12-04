@@ -1,5 +1,4 @@
-//! Web `0.27.5` parity of the document `Page width` property radio group, the
-//! Settings segmented choices and close button, and the inspector link rows.
+//! Geometry and Web `0.27.5` colors and hover for document properties and Settings.
 
 use affine_client::WorkspaceSession;
 use affine_desktop::{
@@ -47,7 +46,7 @@ fn switch_colors(theme: ThemeMode) -> ([u8; 3], [u8; 3], Hsla) {
 }
 
 #[test]
-fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
+fn page_width_radio_groups_fit_their_layout_and_match_web_colors_and_hover() -> Result<()> {
     // (option ids, option width, hit height, pill height, gap, opens settings, readonly)
     let cases = [
         (
@@ -55,7 +54,7 @@ fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
                 "desktop.inspector.page_width.standard",
                 "desktop.inspector.page_width.full",
             ],
-            93.0,
+            72.0,
             24.0,
             20,
             4.0,
@@ -67,7 +66,7 @@ fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
                 "desktop.inspector.page_width.standard",
                 "desktop.inspector.page_width.full",
             ],
-            93.0,
+            72.0,
             24.0,
             20,
             4.0,
@@ -101,7 +100,9 @@ fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
             }
             assert_eq!(b.x - (a.x + a.width), gap, "{label}: option gap");
 
-            let x = (a.x + 10.0) as u32;
+            // Sample between the rounded corner and the label.
+            let sample_inset = 8.0;
+            let x = (a.x + sample_inset) as u32;
             if !readonly {
                 assert_eq!(
                     shell.column_run(x, a, active)?,
@@ -110,7 +111,7 @@ fn page_width_radio_groups_match_web_geometry_colors_and_hover() -> Result<()> {
                 );
                 check_rgb(shell.pixel(x, a.y as u32 + hit as u32 / 2)?, active, &label);
             }
-            let (bx, by) = ((b.x + 10.0) as u32, (b.y + hit / 2.0) as u32);
+            let (bx, by) = ((b.x + sample_inset) as u32, (b.y + hit / 2.0) as u32);
             let rest = shell.pixel(bx, by)?;
             if !readonly {
                 check_rgb(rest, track, &label);

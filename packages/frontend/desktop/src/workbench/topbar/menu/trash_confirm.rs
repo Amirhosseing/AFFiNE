@@ -136,6 +136,7 @@ impl TrashConfirm {
             title: "Delete doc?".into(),
             description: format!("{title} will be moved to trash").into(),
             confirm_label: "Delete",
+            language: &shell.state.display_language,
             writable,
             focus: &self.focus,
             scroll: &self.scroll,

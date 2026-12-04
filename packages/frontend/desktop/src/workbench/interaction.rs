@@ -6,7 +6,7 @@ use ui::{
 
 use crate::{
     DesktopFlexExt, DesktopModal, DesktopPalette, DocInspectorTab, quick_search::QuickCommandId,
-    views_extra::capture_trash_confirm_key,
+    split_view::DocViewMode, views_extra::capture_trash_confirm_key,
 };
 
 use super::DesktopShellView;
@@ -439,6 +439,30 @@ impl DesktopShellView {
         }
 
         let modifiers = event.keystroke.modifiers;
+        if key == "s" && modifiers.alt && modifiers.number_of_modifiers() == 1 {
+            let pane = self.state.split.active();
+            if pane
+                .active_route()
+                .doc_id()
+                .and_then(|id| self.state.store.get_doc(id))
+                .is_none_or(|entry| entry.meta.trashed)
+            {
+                return;
+            }
+            if !event.is_held {
+                let mode = match pane.active_mode() {
+                    DocViewMode::Page => DocViewMode::Edgeless,
+                    DocViewMode::Edgeless => DocViewMode::Page,
+                };
+                self.sync_editors(cx);
+                self.state.split.active_mut().set_mode(mode);
+                cx.notify();
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
         if !(modifiers.platform || modifiers.control) || modifiers.alt {
             return;
         }
@@ -449,6 +473,7 @@ impl DesktopShellView {
                     .create_new_doc(crate::settings_modal::new_doc_default_mode(&self.state));
             }
             ("/", false) => self.toggle_sidebar(cx),
+            (",", false) => self.open_settings(window, cx),
             ("k", false) => {
                 self.open_search(window, cx);
                 window.prevent_default();

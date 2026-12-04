@@ -715,6 +715,7 @@ fn confirmation(
     if let Some(buttons) = buttons {
         buttons.settle(writable, window, app);
     }
+    let language = &controls.shell.read(app).state.display_language;
     let state = controls.selection.read(app);
     let (Some(ids), Some(focus)) = (&state.pending, &state.confirmation_focus) else {
         return div().into_any_element();
@@ -743,6 +744,7 @@ fn confirmation(
         title: "Delete permanently?".into(),
         description: description.into(),
         confirm_label: "Delete permanently",
+        language: language,
         writable,
         focus: &focus.buttons,
         scroll: &focus.scroll,
