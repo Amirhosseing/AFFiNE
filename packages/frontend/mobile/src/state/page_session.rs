@@ -17,6 +17,10 @@ pub struct TocEntry {
     pub active: bool,
 }
 
+impl TocEntry {
+    pub(crate) const ROW_H: f32 = 44.0;
+}
+
 /// One row of the `DocActions` sheet, in the order of the `0.27.5` mobile page menu.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DocAction {
@@ -61,12 +65,18 @@ impl DocAction {
     }
 }
 
+type ViewModeSegment = (DocMode, fn(&MobileStrings) -> &'static str, &'static str);
+
 /// View modes of the `Page | Edgeless` switch at the top of the `DocActions` sheet.
-pub const VIEW_MODE_SWITCH: [(DocMode, &str, &str); 2] = [
-    (DocMode::Page, "Page", "mobile.sheet.doc_action.mode.page"),
+pub const VIEW_MODE_SWITCH: [ViewModeSegment; 2] = [
+    (
+        DocMode::Page,
+        |s| s.mode_page,
+        "mobile.sheet.doc_action.mode.page",
+    ),
     (
         DocMode::Edgeless,
-        "Edgeless",
+        |s| s.mode_edgeless,
         "mobile.sheet.doc_action.mode.edgeless",
     ),
 ];
@@ -79,10 +89,18 @@ pub struct PageSession {
     readonly_doc: Option<String>,
     /// Outline of the open page, refreshed from the editor while the `Toc` sheet is open.
     pub toc: Vec<TocEntry>,
+    pub(crate) toc_key: Option<(String, u64)>,
     /// Outline entry to reveal: `Some(None)` scrolls to the title.
     pending_reveal: Option<Option<String>>,
     /// Journal whose conflict operations the `JournalConflictOps` sheet shows.
     conflict_target: Option<String>,
+}
+
+impl PageSession {
+    pub(crate) fn release_toc(&mut self) {
+        self.toc_key = None;
+        self.toc = Vec::new();
+    }
 }
 
 impl MobileAppState {
@@ -178,7 +196,11 @@ impl MobileAppState {
             DocAction::LocationTrail,
             DocAction::Toc,
         ];
-        if !self.journal_conflicts(doc_id).is_empty() {
+        if doc
+            .journal_date
+            .as_deref()
+            .is_some_and(|date| self.has_journal_conflicts_on(date))
+        {
             rows.push(DocAction::JournalConflicts);
         }
         rows.push(DocAction::Trash);
@@ -193,18 +215,28 @@ impl MobileAppState {
             .map_or_else(Vec::new, |date| self.journal_conflicts_on(date))
     }
 
-    /// Untrashed journals of the active workspace for `date`, when there is more than one.
-    pub fn journal_conflicts_on(&self, date: &str) -> Vec<&MobileDocRecord> {
-        let same_day: Vec<_> = self
-            .active_workspace()
+    fn journals_on<'a>(&'a self, date: &str) -> impl Iterator<Item = &'a MobileDocRecord> {
+        self.active_workspace()
             .docs()
             .iter()
-            .filter(|d| !d.trashed && d.journal_date.as_deref() == Some(date))
-            .collect();
-        if same_day.len() > 1 {
-            same_day
-        } else {
-            Vec::new()
+            .filter(move |doc| !doc.trashed && doc.journal_date.as_deref() == Some(date))
+    }
+
+    /// Whether at least two untrashed journals share this date.
+    pub(crate) fn has_journal_conflicts_on(&self, date: &str) -> bool {
+        self.journals_on(date).nth(1).is_some()
+    }
+
+    /// Untrashed journals of the active workspace for `date`, when there is more than one.
+    pub fn journal_conflicts_on(&self, date: &str) -> Vec<&MobileDocRecord> {
+        let mut journals = self.journals_on(date);
+        match (journals.next(), journals.next()) {
+            (Some(first), Some(second)) => {
+                let mut conflicts = vec![first, second];
+                conflicts.extend(journals);
+                conflicts
+            }
+            _ => Vec::new(),
         }
     }
 

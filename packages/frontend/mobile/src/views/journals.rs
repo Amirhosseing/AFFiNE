@@ -353,7 +353,7 @@ pub(super) fn render_journals(
         .child(cta_label);
 
     // Same-day duplicates: a danger row that opens the conflict list of the selected date.
-    let conflicts_row = (!state.journal_conflicts_on(&btn_conflict_date).is_empty()).then(|| {
+    let conflicts_row = state.has_journal_conflicts_on(&btn_conflict_date).then(|| {
         row_dir(dir)
             .id("mobile.journals.conflicts_btn")
             .snapshot("mobile.journals.conflicts_btn", Some("mobile.shell.root"))

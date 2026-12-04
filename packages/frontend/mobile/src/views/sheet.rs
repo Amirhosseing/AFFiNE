@@ -2,6 +2,8 @@
 //! `WorkspaceSelector`, `DocActions` and its `Table of contents` and journal conflict sheets)
 //! with closing-transition content retention and input release.
 
+use std::{cell::Cell, rc::Rc};
+
 use affine_client::{BreadcrumbAction, ContextState, LocationChoice, Origin};
 use ui::{
     Context, Direction, Hsla, InteractiveElement, IntoElement, ParentElement,
@@ -10,7 +12,7 @@ use ui::{
 use ui_kit::LogicalStyled;
 
 use crate::{
-    state::{MobileAppState, MobileRoute, MobileSheet},
+    state::{MobileAppState, MobileRoute, MobileSheet, SheetScrollExtent},
     strings::MobileStrings,
 };
 
@@ -47,6 +49,21 @@ pub(super) fn render_active_sheet(
         )
         .into_any_element();
     }
+    let palette = if matches!(sheet_kind, MobileSheet::DocActions | MobileSheet::Toc) {
+        let theme = state.resolved_theme();
+        MobilePalette {
+            accent: ui::rgba(ui_tokens::tokens::theme(theme).link.to_u32()).into(),
+            danger: if sheet_kind == MobileSheet::DocActions && theme == ui_tokens::ThemeMode::Light
+            {
+                palette.danger.blend(palette.text_primary.opacity(0.12))
+            } else {
+                palette.danger
+            },
+            ..palette
+        }
+    } else {
+        palette
+    };
     let p = progress.clamp(0.0, 1.0);
     let compact = viewport_h < 460.0;
     let title = match sheet_kind {
@@ -527,8 +544,14 @@ pub(super) fn render_active_sheet(
             ));
         }
         MobileSheet::Toc => {
+            let toc_viewport = if state.sheet_extent.viewport > 0.0 {
+                state.sheet_extent.viewport
+            } else {
+                viewport_h
+            };
             content = content.child(super::toc_sheet::render_toc_content(
                 state,
+                toc_viewport,
                 accepts_input,
                 palette,
                 dir,
@@ -619,27 +642,48 @@ pub(super) fn render_active_sheet(
         header_row = header_row.child(done_btn);
     }
 
-    // The scroll range follows the measured content, so a long outline scrolls to its last row
-    // and a short sheet does not scroll at all.
-    state.sheet_scroll_y = state
-        .sheet_scroll_y
-        .clamp(0.0, state.sheet_extent.max_scroll());
     let sheet_scroll_y = state.sheet_scroll_y;
+    // Keep the last close frame so the editor can release the outline after the fade.
+    let finishing_toc = sheet_kind == MobileSheet::Toc && !accepts_input && progress <= 1e-4;
     let shell = cx.entity().downgrade();
-    let measure = |set: fn(&mut crate::state::SheetScrollExtent, f32)| {
-        let view = shell.clone();
-        canvas(
-            |_, _, _| (),
-            move |bounds, (), _, cx| {
-                let height: f32 = bounds.size.height.into();
-                let _ = view.update(cx, |this, _| set(&mut this.state.sheet_extent, height));
-            },
-        )
-        .absolute()
-        .inset_0()
-    };
+    let content_height = Rc::new(Cell::new(0.0));
+    let measure_content = content_height.clone();
+    let content_probe = canvas(
+        move |bounds, _, _| measure_content.set(bounds.size.height.into()),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0();
+    // The viewport probe runs after the content probe. Both heights come from this frame.
+    let viewport_probe = canvas(
+        move |bounds, window, cx| {
+            let extent = SheetScrollExtent {
+                viewport: bounds.size.height.into(),
+                content: content_height.get(),
+            };
+            let redraw = shell
+                .update(cx, |this, _| {
+                    let state = &mut this.state;
+                    let offset = state.sheet_scroll_y.clamp(0.0, extent.max_scroll());
+                    let viewport_changed = sheet_kind == MobileSheet::Toc
+                        && state.sheet_extent.viewport != extent.viewport;
+                    let changed = offset != state.sheet_scroll_y || viewport_changed;
+                    state.sheet_extent = extent;
+                    state.sheet_scroll_y = offset;
+                    changed
+                })
+                .unwrap_or(false);
+            if redraw || finishing_toc {
+                window.request_animation_frame();
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .inset_0();
     let scroll_content = div()
         .id("mobile.sheet.scroll_viewport")
+        .snapshot("mobile.sheet.scroll_viewport", Some("mobile.sheet.panel"))
         .relative()
         .w_full()
         .flex_1()
@@ -653,15 +697,15 @@ pub(super) fn render_active_sheet(
                 cx.notify();
             }
         }))
-        .child(measure(|extent, h| extent.viewport = h))
         .child(
             div()
                 .relative()
                 .w_full()
-                .mt(px(-sheet_scroll_y))
+                .top(px(-sheet_scroll_y))
                 .child(content)
-                .child(measure(|extent, h| extent.content = h)),
-        );
+                .child(content_probe),
+        )
+        .child(viewport_probe);
 
     let mut panel = div()
         .id("mobile.sheet.panel")

@@ -8,20 +8,38 @@ use ui::{
 };
 use ui_kit::LogicalStyled;
 
-use crate::state::MobileAppState;
+use crate::{
+    explorer_model::row_window_overscan,
+    state::{MobileAppState, TocEntry},
+};
 
 use super::{A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe};
 
 pub(super) fn render_toc_content(
     state: &MobileAppState,
+    viewport_h: f32,
     accepts_input: bool,
     palette: MobilePalette,
     dir: Direction,
     a11y_bounds: &A11yBoundsMap,
     cx: &mut Context<MobileShellView>,
 ) -> ui::AnyElement {
+    let row_h = TocEntry::ROW_H;
+    let entries = &state.page_session.toc;
+    let rows = row_window_overscan(
+        entries.len(),
+        row_h,
+        0.0,
+        state.sheet_scroll_y,
+        viewport_h,
+        2.0 * row_h,
+    );
     let mut list = div().w_full().px(px(12.0)).flex().flex_col();
-    for (idx, entry) in state.page_session.toc.iter().enumerate() {
+    if rows.leading_spacer > 0.0 {
+        list = list.child(div().h(px(rows.leading_spacer)).flex_shrink(0.0));
+    }
+    for idx in rows.visible_range {
+        let entry = &entries[idx];
         let id = format!("mobile.sheet.toc.{idx}");
         let indent = 8.0 + 20.0 * f32::from(entry.level.saturating_sub(1));
         let mut row = div()
@@ -29,7 +47,7 @@ pub(super) fn render_toc_content(
             .snapshot(id.clone(), Some("mobile.sheet.panel"))
             .relative()
             .w_full()
-            .h(px(44.0))
+            .h(px(row_h))
             .flex_shrink(0.0)
             .flex()
             .items_center()
@@ -54,6 +72,9 @@ pub(super) fn render_toc_content(
             }));
         }
         list = list.child(row);
+    }
+    if rows.trailing_spacer > 0.0 {
+        list = list.child(div().h(px(rows.trailing_spacer)).flex_shrink(0.0));
     }
     list.into_any_element()
 }

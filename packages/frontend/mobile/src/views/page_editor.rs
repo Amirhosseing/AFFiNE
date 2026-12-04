@@ -291,11 +291,14 @@ pub(super) fn sync_playground_edits_back(
 /// Outline of the editor's page as `0.27.5` `MobileOutlineMenu` lists it: nothing in Edgeless
 /// mode or without headings, else the title (when not empty) and every H1–H6 heading.
 fn toc_entries(pv: &PlaygroundView) -> Vec<TocEntry> {
+    if pv.mode() != PlaygroundMode::Page {
+        return Vec::new();
+    }
     let Some(snapshot) = pv.page_snapshot() else {
         return Vec::new();
     };
     let headings = playground::extract_toc_headings(snapshot);
-    if pv.mode() != PlaygroundMode::Page || headings.is_empty() {
+    if headings.is_empty() {
         return Vec::new();
     }
     let active = pv.active_outline_heading();
@@ -348,6 +351,14 @@ impl EmbeddedPageEditor {
 
     pub(super) fn drain_events(&self, state: &mut MobileAppState, now_ms: f64) {
         drain_editor_events(state, &self.dir, now_ms);
+        if let Some((id, _)) = &state.page_session.toc_key
+            && (state.page_doc_id() != Some(id.as_str())
+                || state.page_view_mode(id) != DocMode::Page
+                || (state.active_sheet != MobileSheet::Toc
+                    && state.closing_sheet != Some(MobileSheet::Toc)))
+        {
+            state.page_session.release_toc();
+        }
     }
 
     pub(super) fn sync(
@@ -538,8 +549,23 @@ impl EmbeddedPageEditor {
             self.last_doc_rev = doc_rev;
         }
         self.syncing.set(false);
-        if state.active_sheet == MobileSheet::Toc {
-            state.page_session.toc = toc_entries(entity.read(cx));
+        let pv = entity.read(cx);
+        if state.active_sheet == MobileSheet::Toc && pv.mode() == PlaygroundMode::Page {
+            let session = &mut state.page_session;
+            if switched_doc
+                || session
+                    .toc_key
+                    .as_ref()
+                    .is_none_or(|(id, rev)| id != doc_id || *rev != doc_rev)
+            {
+                session.toc = toc_entries(pv);
+                session.toc_key = Some((doc_id.to_owned(), doc_rev));
+            } else {
+                let active = pv.active_outline_heading();
+                for entry in &mut session.toc {
+                    entry.active = entry.heading.as_deref() == active;
+                }
+            }
         }
         Some(entity)
     }

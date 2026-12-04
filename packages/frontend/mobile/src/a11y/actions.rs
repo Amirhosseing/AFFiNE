@@ -15,6 +15,7 @@ use ui::{IntoElement, Styled, canvas};
 
 use crate::state::{
     MobileAppState, MobileBackCoordinator, MobileRoute, MobileSheet, MobileTab, SettingsGroupId,
+    TocEntry,
 };
 
 use super::sheet_actions::perform_sheet_a11y_action;
@@ -268,6 +269,22 @@ pub(crate) fn perform_a11y_action_with_layout(
     }
 
     if action == MobileA11yAction::Focus {
+        if state.active_sheet == MobileSheet::Toc
+            && let Some(index) = node_id
+                .strip_prefix("mobile.sheet.toc.")
+                .and_then(|index| index.parse::<usize>().ok())
+            && index < state.page_session.toc.len()
+        {
+            let top = index as f32 * TocEntry::ROW_H;
+            let extent = state.sheet_extent;
+            state.sheet_scroll_y = state
+                .sheet_scroll_y
+                .max(top + TocEntry::ROW_H - extent.viewport)
+                .min(top)
+                .clamp(0.0, extent.max_scroll());
+            state.focused_a11y_id = Some(node_id.to_string());
+            return true;
+        }
         let tree = super::build_accessibility_tree_with_layout(
             state,
             viewport_width,

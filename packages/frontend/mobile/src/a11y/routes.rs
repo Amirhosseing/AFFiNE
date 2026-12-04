@@ -131,10 +131,7 @@ pub(super) fn insert_journals_a11y_nodes(
     );
     main_children.push(cta_id);
 
-    if !state
-        .journal_conflicts_on(&state.selected_journal_date)
-        .is_empty()
-    {
+    if state.has_journal_conflicts_on(&state.selected_journal_date) {
         let conflicts_id = "mobile.journals.conflicts_btn".to_string();
         nodes.insert(
             conflicts_id.clone(),

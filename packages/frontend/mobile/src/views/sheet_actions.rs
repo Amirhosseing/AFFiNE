@@ -31,21 +31,20 @@ pub(super) fn render_doc_actions_content(
     let doc_id = state.page_doc_id().unwrap_or_default().to_string();
     let view_mode = state.page_view_mode(&doc_id);
 
-    // `EditorModeSwitch`: a 2-segment radio group in a `6px 10px` wrapper.
-    let mut switch = row_dir(dir)
-        .w_full()
-        .h(px(32.0))
-        .p(px(2.0))
-        .gap(px(4.0))
-        .rounded(px(8.0))
-        .bg(palette.bg_pill);
+    let touch_h = px(44.0);
+    let mut switch = row_dir(dir).relative().w_full().h(touch_h).child(
+        div()
+            .absolute()
+            .top(px(6.0))
+            .w_full()
+            .h(px(32.0))
+            .rounded(px(8.0))
+            .bg(palette.bg_pill),
+    );
     for (mode, label, id) in VIEW_MODE_SWITCH {
         let selected = mode == view_mode;
-        let mut segment = div()
-            .id(id)
-            .snapshot(id, Some("mobile.sheet.panel"))
-            .relative()
-            .flex_1()
+        let mut pill = div()
+            .w_full()
             .h(px(28.0))
             .rounded(px(6.0))
             .flex()
@@ -55,13 +54,23 @@ pub(super) fn render_doc_actions_content(
             .text_color(if selected {
                 palette.text_primary
             } else {
-                palette.text_secondary
+                palette.text_subtle
             })
-            .child(a11y_bounds_probe(id, a11y_bounds.clone()))
-            .child(label);
+            .child(label(strings));
         if selected {
-            segment = segment.bg(palette.bg_surface);
+            pill = pill.bg(palette.bg_surface);
         }
+        let mut segment = div()
+            .id(id)
+            .snapshot(id, Some("mobile.sheet.panel"))
+            .relative()
+            .flex_1()
+            .h(touch_h)
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .child(a11y_bounds_probe(id, a11y_bounds.clone()))
+            .child(pill);
         if accepts_input {
             let doc_id = doc_id.clone();
             segment = segment.on_click(cx.listener(move |this, _, _, cx| {
@@ -149,7 +158,7 @@ pub(super) fn render_doc_actions_content(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(div().w_full().px(px(10.0)).py(px(6.0)).child(switch))
+        .child(div().w_full().px(px(10.0)).child(switch))
         .child(actions_box)
         .into_any_element()
 }

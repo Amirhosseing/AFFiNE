@@ -6,7 +6,9 @@ use affine_client::{
     AccessibilityBounds, AccessibilityNode, AccessibilityRole, AccessibilityState, ContextState,
 };
 
-use crate::state::{DocAction, MobileAppState, MobileRoute, MobileSheet, VIEW_MODE_SWITCH};
+use crate::state::{
+    DocAction, MobileAppState, MobileRoute, MobileSheet, TocEntry, VIEW_MODE_SWITCH,
+};
 
 use super::SafeAreaMetrics;
 
@@ -206,7 +208,12 @@ pub(super) fn insert_sheet_a11y_nodes(
             let mut col: Vec<(String, String, bool, f32)> = VIEW_MODE_SWITCH
                 .iter()
                 .map(|(mode, label, id)| {
-                    (id.to_string(), label.to_string(), *mode == view_mode, 22.0)
+                    (
+                        id.to_string(),
+                        label(strings).to_string(),
+                        *mode == view_mode,
+                        22.0,
+                    )
                 })
                 .collect();
             col.extend(state.doc_actions(&doc_id).into_iter().map(|action| {
@@ -231,7 +238,7 @@ pub(super) fn insert_sheet_a11y_nodes(
                             format!("mobile.sheet.toc.{i}"),
                             e.text.clone(),
                             e.active,
-                            44.0,
+                            TocEntry::ROW_H,
                         )
                     })
                     .collect(),
@@ -458,6 +465,7 @@ pub(super) fn insert_sheet_a11y_nodes(
         }
     }
 
+    let is_toc = state.active_sheet == MobileSheet::Toc;
     for (c_idx, col) in cols.into_iter().enumerate() {
         let col_x = if is_rtl {
             (viewport_width - pad - ((c_idx + 1) as f32) * col_w - (c_idx as f32) * col_gap)
@@ -467,7 +475,12 @@ pub(super) fn insert_sheet_a11y_nodes(
         };
         let mut y = content_top + 16.0;
         for (id, name, selected, h) in col {
-            let clamped_y = y.min((panel_bottom - h).max(content_top));
+            let (row_y, row_h) = if is_toc {
+                (y - state.sheet_scroll_y, h)
+            } else {
+                let clamped_y = y.min((panel_bottom - h).max(content_top));
+                (clamped_y, h.min(panel_bottom - clamped_y).max(1.0))
+            };
             nodes.insert(
                 id.clone(),
                 AccessibilityNode {
@@ -482,9 +495,9 @@ pub(super) fn insert_sheet_a11y_nodes(
                     focused: false,
                     bounds: AccessibilityBounds {
                         x: col_x,
-                        y: clamped_y,
+                        y: row_y,
                         width: col_w,
-                        height: h.min(panel_bottom - clamped_y).max(1.0),
+                        height: row_h,
                     },
                     children: Vec::new(),
                 },

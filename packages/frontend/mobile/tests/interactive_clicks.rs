@@ -1590,7 +1590,7 @@ fn doc_actions_view_switch_default_mode_and_header_readonly_toggle_drive_the_edi
 }
 
 #[test]
-fn toc_sheet_lists_title_and_headings_and_reveals_the_tapped_heading() {
+fn toc_sheet_refreshes_headings_after_an_edit_and_reveals_the_tapped_heading() {
     use blocksuite_playground_doc::schema::ParagraphType;
 
     let t = TestApp::launch(390, 844, MobileLocale::En);
@@ -1630,6 +1630,18 @@ fn toc_sheet_lists_title_and_headings_and_reveals_the_tapped_heading() {
         ]
     );
     assert!(t.has_element("mobile.sheet.toc.2"));
+
+    add_headings(
+        &t,
+        [("toc-h3".into(), ParagraphType::H3, "Appendix".into())],
+    );
+    assert!(t.has_element("mobile.sheet.toc.3"));
+    assert_eq!(
+        t.read(|v, _| v.published_a11y_tree().nodes["mobile.sheet.toc.3"]
+            .name
+            .clone()),
+        "Appendix"
+    );
 
     t.click_id("mobile.sheet.toc.2");
     let (sheet, active) = t.read(|v, cx| {
@@ -1741,7 +1753,7 @@ fn launch_on_journal_with_twin() -> TestApp {
 }
 
 #[test]
-fn toc_sheet_scrolls_32_headings_to_the_last_one_and_reveals_it() {
+fn toc_sheet_virtualizes_rows_and_reveals_them_by_click_or_accessibility() {
     use blocksuite_playground_doc::schema::ParagraphType;
 
     let t = TestApp::launch(390, 844, MobileLocale::En);
@@ -1774,7 +1786,23 @@ fn toc_sheet_scrolls_32_headings_to_the_last_one_and_reveals_it() {
             })
             .unwrap()
     };
-    assert!(!visible(&t), "33 rows overflow the sheet");
+    assert!(
+        !t.has_element(last),
+        "screen readers can reach unmounted rows"
+    );
+    t.read(|v, _| {
+        let tree = v.published_a11y_tree();
+        let expected: Vec<_> = (0..=32).map(|i| format!("mobile.sheet.toc.{i}")).collect();
+        let children: Vec<_> = tree.nodes["app.sheet.dialog"]
+            .children
+            .iter()
+            .filter(|id| id.starts_with("mobile.sheet.toc."))
+            .cloned()
+            .collect();
+        assert_eq!(children, expected);
+        assert_eq!(tree.nodes[last].name, "Section 32");
+    });
+    assert_eq!(t.read(|v, _| v.state.sheet_extent.content), 33.0 * 44.0);
 
     let mut scrolls = Vec::new();
     for _ in 0..12 {
@@ -1795,16 +1823,249 @@ fn toc_sheet_scrolls_32_headings_to_the_last_one_and_reveals_it() {
     assert_eq!(scrolls.last().copied(), Some(max), "{scrolls:?}");
     assert!(visible(&t), "the last heading scrolls into the sheet");
 
-    t.click_id(last);
-    let (sheet, active) = t.read(|v, cx| {
-        let pv = v.page_editor().expect("editor").read(cx);
-        (
-            v.state.active_sheet,
-            pv.active_outline_heading().map(str::to_string),
-        )
+    let assert_revealed = |t: &TestApp| {
+        t.read(|v, cx| {
+            let pv = v.page_editor().expect("editor").read(cx);
+            assert_eq!(v.state.active_sheet, MobileSheet::None);
+            assert_eq!(pv.active_outline_heading(), Some("toc-32"));
+        });
+    };
+    t.click_id_with_advance(last, 0);
+    assert_revealed(&t);
+    assert_eq!(t.read(|v, _| v.state.page_session.toc.len()), 33);
+    t.platform.advance_clock(Duration::from_millis(400));
+    t.platform.run_until_parked();
+    t.headless_win.request_frame();
+    assert_eq!(t.read(|v, _| v.state.page_session.toc.capacity()), 0);
+
+    let open_toc = || {
+        t.click_id("mobile.page.more_btn");
+        t.click_id("mobile.sheet.doc_action.toc");
+        assert!(!t.has_element(last));
+    };
+    let action = |action| {
+        let handled = t
+            .app
+            .update(|cx| {
+                t.window_handle
+                    .update(cx, |v, _, cx| v.perform_a11y_action(last, action, cx))
+            })
+            .unwrap();
+        assert!(handled);
+        t.platform.run_until_parked();
+        t.headless_win.request_frame();
+    };
+    open_toc();
+    action(MobileA11yAction::Focus);
+    assert!(visible(&t), "focus reveals the offscreen semantic row");
+    t.read(|v, _| {
+        let node = &v.published_a11y_tree().nodes[last];
+        assert!(node.focused);
+        assert_eq!(node.bounds.height, 44.0);
     });
-    assert_eq!(sheet, MobileSheet::None);
-    assert_eq!(active.as_deref(), Some("toc-32"));
+    t.click_id("mobile.sheet.done_btn");
+
+    open_toc();
+    action(MobileA11yAction::Activate);
+    assert_revealed(&t);
+}
+
+#[test]
+fn published_mode_switch_bounds_and_touch_targets_match_in_all_locales() {
+    for (locale, labels) in [
+        (MobileLocale::En, ["Page", "Edgeless"]),
+        (MobileLocale::ZhHans, ["页面", "无界"]),
+        (MobileLocale::Ar, ["صفحة", "بدون حواف"]),
+    ] {
+        let t = TestApp::launch(390, 844, locale);
+        t.click_id("mobile.home.doc.doc-arch");
+        t.click_id("mobile.page.more_btn");
+        let [page, edgeless] = t
+            .app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, _| {
+                    let tree = v.published_a11y_tree();
+                    let frame = window.frame_snapshot();
+                    [
+                        "mobile.sheet.doc_action.mode.page",
+                        "mobile.sheet.doc_action.mode.edgeless",
+                    ]
+                    .map(|id| {
+                        let b = tree.nodes[id].bounds;
+                        let visual = frame.elements[id].bounds;
+                        assert_eq!(
+                            (b.x, b.y, b.width, b.height),
+                            (visual.x, visual.y, visual.width, visual.height),
+                            "{locale:?} {id}"
+                        );
+                        assert!(b.width >= 44.0 && b.height >= 44.0);
+                        (b, tree.nodes[id].name.clone())
+                    })
+                })
+            })
+            .unwrap();
+        assert_eq!([page.1.as_str(), edgeless.1.as_str()], labels);
+        assert_eq!(page.0.y, edgeless.0.y);
+        let (left, right) = if locale == MobileLocale::Ar {
+            (edgeless.0, page.0)
+        } else {
+            (page.0, edgeless.0)
+        };
+        assert!((left.x + left.width - right.x).abs() < 0.01);
+        let seam_edge = if locale == MobileLocale::Ar {
+            edgeless.0.x + edgeless.0.width - 0.5
+        } else {
+            edgeless.0.x + 0.5
+        };
+        t.headless_win
+            .simulate_click(point(px(seam_edge), px(edgeless.0.y + 2.0)));
+        t.platform.run_until_parked();
+        t.headless_win.request_frame();
+        t.read(|v, cx| {
+            assert_eq!(v.state.active_sheet, MobileSheet::None);
+            assert_eq!(
+                v.page_editor().unwrap().read(cx).mode(),
+                playground::PlaygroundMode::Edgeless
+            );
+        });
+    }
+}
+
+fn sheet_scroll(t: &TestApp, position: ui::Point<ui::Pixels>, dy: f32) {
+    t.headless_win
+        .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+            position,
+            delta: ui::ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            modifiers: ui::Modifiers::default(),
+            touch_phase: ui::TouchPhase::Moved,
+            ..Default::default()
+        }));
+    t.platform.run_until_parked();
+    t.headless_win.request_frame();
+}
+
+#[test]
+fn journal_conflict_list_clamps_after_shrinking_and_keeps_edit_bounds() {
+    for locale in [MobileLocale::En, MobileLocale::ZhHans, MobileLocale::Ar] {
+        let mut state = seed_showcase_state(locale, ThemeMode::Light, "2026-11-25");
+        let ws = state.active_workspace_mut();
+        let journal = ws.doc("doc-journal").unwrap().clone();
+        ws.docs_mut().extend((1..32).map(|i| {
+            let mut copy = journal.clone();
+            copy.id = format!("duplicate-{i}");
+            copy.title = format!("Duplicate {i}");
+            copy
+        }));
+        state.open_doc("doc-journal", Origin::Direct(DirectKind::AllDocs));
+        let t = TestApp::launch_with_state(390, 844, state);
+        t.click_id("mobile.page.more_btn");
+        t.click_id("mobile.sheet.doc_action.journal_conflicts");
+
+        let edit_id = "mobile.sheet.journal_conflict.edit.doc-journal";
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, _| {
+                    let measured = window.frame_snapshot().elements[edit_id].bounds;
+                    let published = v.published_a11y_tree().nodes[edit_id].bounds;
+                    assert_eq!(
+                        (published.x, published.y, published.width, published.height),
+                        (measured.x, measured.y, measured.width, measured.height),
+                        "{locale:?}"
+                    );
+                    assert!(published.width >= 44.0 && published.height >= 44.0);
+                    if locale == MobileLocale::Ar {
+                        assert!(published.x < 45.0);
+                    } else {
+                        assert!(published.x > 300.0);
+                    }
+                })
+            })
+            .unwrap();
+
+        sheet_scroll(&t, point(px(195.0), px(700.0)), -3000.0);
+        let extent_and_offset = || t.read(|v, _| (v.state.sheet_extent, v.state.sheet_scroll_y));
+        let (before, old_offset) = extent_and_offset();
+        assert_eq!(before.max_scroll(), old_offset);
+        assert!(old_offset > 500.0);
+
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, _, cx| {
+                    v.state.active_workspace_mut().docs_mut().retain(|doc| {
+                        doc.id
+                            .strip_prefix("duplicate-")
+                            .and_then(|i| i.parse::<usize>().ok())
+                            .is_none_or(|i| i < 16)
+                    });
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        t.headless_win.request_frame();
+        let (after, offset) = extent_and_offset();
+        assert!(after.max_scroll() < old_offset);
+        assert_eq!(offset, after.max_scroll(), "{locale:?}");
+
+        t.platform.run_until_parked();
+        t.headless_win.request_frame();
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |_, window, _| {
+                    let elements = &window.frame_snapshot().elements;
+                    let last = elements["mobile.sheet.journal_conflict.doc.duplicate-15"].bounds;
+                    let viewport = elements["mobile.sheet.scroll_viewport"].bounds;
+                    assert!(
+                        last.y >= viewport.y
+                            && last.y + last.height <= viewport.y + viewport.height
+                    );
+                })
+            })
+            .unwrap();
+        assert_eq!(extent_and_offset().1, offset);
+    }
+}
+
+#[test]
+fn compact_landscape_delete_confirmation_scrolls_the_full_button_into_view() {
+    for locale in [MobileLocale::En, MobileLocale::ZhHans, MobileLocale::Ar] {
+        let t = TestApp::launch(640, 204, locale);
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, _, cx| {
+                    let now = v.clock_ms(cx);
+                    let ws_id = v.state.active_workspace_id().to_owned();
+                    assert!(
+                        v.state
+                            .request_delete_doc_scoped(&ws_id, "doc-trash", None, now)
+                    );
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        t.platform.advance_clock(Duration::from_millis(400));
+        t.platform.run_until_parked();
+        t.headless_win.request_frame();
+
+        let bounds = || {
+            t.app
+                .update(|cx| {
+                    t.window_handle.update(cx, |_, window, _| {
+                        let elements = &window.frame_snapshot().elements;
+                        (
+                            elements["mobile.sheet.scroll_viewport"].bounds,
+                            elements["app.sheet.delete_confirm.14:ws-mobile-rustdoc-trash"].bounds,
+                        )
+                    })
+                })
+                .unwrap()
+        };
+        let (viewport, before) = bounds();
+        assert!(before.y + before.height > viewport.y + viewport.height);
+        sheet_scroll(&t, point(px(320.0), px(viewport.y + 10.0)), -300.0);
+        let (viewport, after) = bounds();
+        assert!(after.height >= 44.0);
+        assert!(after.y >= viewport.y && after.y + after.height <= viewport.y + viewport.height);
+    }
 }
 
 #[test]
@@ -1869,7 +2130,7 @@ fn journal_conflict_move_to_trash_writes_only_after_confirmation() {
 }
 
 #[test]
-fn journals_tab_conflict_row_lists_same_day_journals_and_opens_one() {
+fn journals_tab_publishes_conflict_row_and_opens_a_same_day_journal() {
     let t = launch_on_journal_with_twin();
     t.app
         .update(|cx| {
@@ -1879,8 +2140,11 @@ fn journals_tab_conflict_row_lists_same_day_journals_and_opens_one() {
             })
         })
         .unwrap();
-    assert!(t.has_element("mobile.journals.conflicts_btn"));
-    t.click_id("mobile.journals.conflicts_btn");
+    let conflict_id = "mobile.journals.conflicts_btn";
+    let published = || t.read(|v, _| v.published_a11y_tree().nodes.contains_key(conflict_id));
+    assert!(t.has_element(conflict_id));
+    assert!(published());
+    t.click_id(conflict_id);
     assert_eq!(
         t.read(|v, _| v.state.active_sheet),
         MobileSheet::JournalConflicts
@@ -1895,7 +2159,7 @@ fn journals_tab_conflict_row_lists_same_day_journals_and_opens_one() {
     t.click_id("mobile.page.back_btn");
     t.click_id("mobile.journals.day.2026-11-24");
     assert!(
-        !t.has_element("mobile.journals.conflicts_btn"),
+        !t.has_element(conflict_id) && !published(),
         "a date with one journal or none has no conflict row"
     );
 }
