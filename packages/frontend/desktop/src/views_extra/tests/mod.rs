@@ -1,3 +1,5 @@
+mod database_backlink_pickers;
+mod database_backlinks;
 mod explorer_menus;
 mod inspector_outline;
 mod journal_panel;

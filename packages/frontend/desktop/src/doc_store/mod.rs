@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use blocksuite_playground_doc::{
     read::PageSnapshot, session::PageDocSession, try_random_client_id,
 };
+pub(crate) use database_backlinks::{DatabaseBacklink, DatabaseCellEdit, select_option_rgb};
 pub(crate) use explorer_prefs::{
     DisplayPreference, ExplorerGroupBy, ExplorerOrder, ExplorerPrefsStore,
     ExplorerPropertySnapshot, ExplorerRouteScope, ExplorerViewMode, RouteExplorerState,
@@ -494,6 +495,7 @@ impl DesktopDocStore {
     }
 }
 
+mod database_backlinks;
 mod explorer_prefs;
 mod hydration;
 mod load;

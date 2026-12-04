@@ -185,6 +185,7 @@ impl Panel<'_> {
                         self.properties.custom_key("add-scroll"),
                         content,
                         self.stops[first_menu_stop..].to_vec(),
+                        (px(220.0), px(260.0)),
                         self.window,
                         self.app,
                     )
@@ -714,7 +715,7 @@ fn date_month(value: &str) -> Option<i32> {
     Some(year * 12 + month - 1)
 }
 
-fn icon(glyph: IconDef, color: ui::Hsla) -> ui::Svg {
+pub(super) fn icon(glyph: IconDef, color: ui::Hsla) -> ui::Svg {
     svg()
         .data(glyph.svg.as_bytes())
         .size(px(16.0))
@@ -733,7 +734,7 @@ fn close_menu(controls: &Entity<Controls>, window: &mut Window, app: &mut App) -
     })
 }
 
-fn activate(
+pub(super) fn activate(
     button: Stateful<Div>,
     stop: PropertyFocusStop,
     action: impl Fn(&mut Window, &mut App) + 'static,

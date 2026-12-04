@@ -1,4 +1,5 @@
 mod custom_rows;
+mod database_backlinks;
 mod focus;
 mod input_line;
 mod links;
@@ -285,6 +286,7 @@ impl RenderOnce for Properties {
         });
         let (ordered, custom, mut stops) =
             self.custom_rows(&custom_rows, writable, &builtins, tag_stop, window, app);
+        let database_backlinks = self.database_backlinks(writable, &mut stops, window, app);
         let state_ref = self.shell.read(app);
         let theme = state_ref.state.theme;
         let store = &state_ref.state.store;
@@ -476,6 +478,7 @@ impl RenderOnce for Properties {
         }
 
         properties = properties
+            .children(database_backlinks)
             .children(self.outgoing_section(outgoing, &scroll, window, app))
             .children(self.backlinks_section(
                 &backlinks,

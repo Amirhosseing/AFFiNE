@@ -15,10 +15,13 @@ struct MenuScroll {
     focused: Rc<Cell<Option<FocusHandle>>>,
 }
 
+/// `content` in a viewport `width` wide and at most `max_height` tall (less in a short window)
+/// that the wheel scrolls and that keeps the focused stop in view.
 pub(super) fn scroll_menu(
     id: ElementId,
     content: Div,
     stops: Vec<PropertyFocusStop>,
+    (width, max_height): (Pixels, Pixels),
     window: &mut Window,
     app: &mut App,
 ) -> Div {
@@ -46,7 +49,7 @@ pub(super) fn scroll_menu(
                 .set(ScrollAxis::new(axis.offset + f32::from(delta), axis.max));
         }
     }
-    let limit = (window.viewport_size().height - px(16.0)).clamp(px(0.0), px(260.0));
+    let limit = (window.viewport_size().height - px(16.0)).clamp(px(0.0), max_height);
     let axis = region.axis.clone();
     let measured = region.clone();
     let offset = region.axis.get().offset;
@@ -55,7 +58,7 @@ pub(super) fn scroll_menu(
     viewport
         .flex()
         .flex_col()
-        .w(px(220.0))
+        .w(width)
         .overflow_hidden()
         .on_key_down(move |event, window, app| {
             let direction = match event.keystroke.key.as_str() {
