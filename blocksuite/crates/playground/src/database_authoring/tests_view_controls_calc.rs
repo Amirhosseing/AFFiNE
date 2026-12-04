@@ -1,6 +1,8 @@
 //! End-to-end tests of Table footer `Calculate` statistics.
 
-use blocksuite_editor::database::{self, DatabaseViewAction, compute_stat};
+use blocksuite_editor::database::{
+    self, DatabaseAuthoringHitKind, DatabaseHitKind, DatabaseViewAction, compute_stat,
+};
 use blocksuite_playground_doc::{read::DatabaseData, schema::DatabaseCellSpec};
 
 use super::tests_view_controls::Fixture;
@@ -106,5 +108,65 @@ fn calculate_menu_round_trips_numeric_and_checkbox_statistics_and_undo() {
         assert_eq!(stat(key, &reopened, column).as_deref(), Some(value));
         f.undo();
         assert_eq!(saved_stat(&f.reopened_db(), column), None, "{key}");
+    }
+}
+
+#[test]
+fn calculate_footer_and_new_record_sit_on_distinct_non_overlapping_rows() {
+    for (theme, tag) in [
+        (PlaygroundTheme::Light, "light"),
+        (PlaygroundTheme::Dark, "dark"),
+    ] {
+        let f = Fixture::open(theme);
+        let db = f.db.clone();
+        let (add_rects, calc_rects) = f.update(|v, _, _| {
+            let add_rects: Vec<_> = v
+                .flow
+                .database_hits(&db)
+                .iter()
+                .filter(|h| matches!(h.kind, DatabaseHitKind::AddRow))
+                .map(|h| h.rect)
+                .collect();
+            let calc_rects: Vec<_> = v
+                .flow
+                .database_authoring_hits(&db)
+                .iter()
+                .filter(|h| {
+                    matches!(
+                        h.kind,
+                        DatabaseAuthoringHitKind::View(DatabaseViewAction::OpenCalcMenu { .. })
+                    )
+                })
+                .map(|h| h.rect)
+                .collect();
+            (add_rects, calc_rects)
+        });
+        assert!(!add_rects.is_empty(), "{tag}: missing AddRow hit rects");
+        assert!(
+            !calc_rects.is_empty(),
+            "{tag}: missing OpenCalcMenu hit rects"
+        );
+        for add in &add_rects {
+            for calc in &calc_rects {
+                assert!(
+                    calc.y >= add.bottom() - 0.5,
+                    "{tag}: Calculate hit {calc:?} overlaps or sits above + New record hit {add:?}"
+                );
+            }
+        }
+        if let Some(dir) = std::env::var_os("DB_FOOTER_EVIDENCE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            f.app.update(|cx| {
+                f.win
+                    .update(cx, |_, win, _| {
+                        win.render_to_image()
+                            .unwrap()
+                            .save(dir.join(format!("after-db-footer-{tag}.png")))
+                            .unwrap();
+                    })
+                    .unwrap();
+            });
+        }
     }
 }

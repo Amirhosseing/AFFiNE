@@ -13,9 +13,50 @@ mod preview;
 use super::TablePaintFrame;
 use crate::{
     PlaygroundView,
-    block_flow::{FlowLayout, FlowRect, PAGE_SURFACE_ID, PageViewport},
+    block_flow::{FlowBlock, FlowLayout, FlowRect, PAGE_SURFACE_ID, PageViewport},
     theme::{Palette, hsla},
 };
+
+fn active_note_table_rect(block: &FlowBlock, frame: TablePaintFrame, scroll_x: f32) -> FlowRect {
+    let (l, t, r, b) = block.body.table_cells.iter().fold(
+        (f32::INFINITY, f32::INFINITY, f32::MIN, f32::MIN),
+        |(l, t, r, b), c| {
+            (
+                l.min(c.rect.x),
+                t.min(c.rect.y),
+                r.max(c.rect.right()),
+                b.max(c.rect.bottom()),
+            )
+        },
+    );
+    frame.map(FlowRect::new(
+        block.x + l - scroll_x,
+        block.y + t,
+        r - l,
+        b - t,
+    ))
+}
+
+fn active_note_axis_pill_rects(
+    block: &FlowBlock,
+    frame: TablePaintFrame,
+    scroll_x: f32,
+    row_id: &str,
+    column_id: &str,
+) -> Option<(FlowRect, FlowRect)> {
+    let hit = block
+        .body
+        .table_cells
+        .iter()
+        .find(|c| c.row_id == row_id && c.column_id == column_id)?;
+    let table = active_note_table_rect(block, frame, scroll_x);
+    let focus = frame.map(hit.rect.translated(block.x - scroll_x, block.y));
+    let round_rect = |x: f32, y: f32, w: f32, h: f32| FlowRect::new(x.round(), y.round(), w, h);
+    Some((
+        round_rect(focus.x + focus.w * 0.5 - 14.0, table.y - 18.0, 28.0, 16.0),
+        round_rect(table.x - 18.0, focus.y + focus.h * 0.5 - 14.0, 16.0, 28.0),
+    ))
+}
 
 struct LazyInputDisplay<'a>(&'a blocksuite_editor::inline_input::Utf16ImeBuffer);
 
@@ -69,12 +110,35 @@ impl PlaygroundView {
         let Some(block) = layout.block(&cell.block_id) else {
             return Vec::new();
         };
-        let screen = t.rect_to_screen(&FlowRect::new(block.x, block.y, block.body.width, 40.0));
         let (dx, dy) = self.view_window_offset();
-        vec![self.build_table_axis_menu(
+        let frame = TablePaintFrame::Note {
+            transform: t,
+            vp_origin: (dx, dy),
+            width: self.window_size.0,
+            height: self.window_size.1,
+        };
+        let scroll_x = self.overlays.code_scroll_x(&cell.block_id);
+        let anchor =
+            active_note_axis_pill_rects(block, frame, scroll_x, &cell.row_id, &cell.column_id)
+                .map(|(col_pill, row_pill)| match axis_menu {
+                    blocksuite_editor::overlays::TableAxisMenu::Column => col_pill,
+                    blocksuite_editor::overlays::TableAxisMenu::Row => row_pill,
+                })
+                .unwrap_or_else(|| {
+                    let screen =
+                        t.rect_to_screen(&FlowRect::new(block.x, block.y, block.body.width, 40.0));
+                    FlowRect::new(
+                        screen.x - dx,
+                        (screen.y - dy + 8.0).max(self.topbar_height() + 8.0),
+                        28.0,
+                        16.0,
+                    )
+                });
+        let top_margin = self.topbar_height() + 8.0;
+        vec![self.build_table_axis_menu_anchored(
             axis_menu,
-            screen.x - dx,
-            (screen.y - dy + 8.0).max(self.topbar_height() + 8.0),
+            anchor,
+            top_margin,
             self.window_size.1,
             self.window_size.0,
             palette,
@@ -140,17 +204,6 @@ impl PlaygroundView {
         }
         let scroll_x = self.overlays.code_scroll_x(block_id);
         let cells = &block.body.table_cells;
-        let (l, t, r, b) = cells.iter().fold(
-            (f32::INFINITY, f32::INFINITY, f32::MIN, f32::MIN),
-            |(l, t, r, b), c| {
-                (
-                    l.min(c.rect.x),
-                    t.min(c.rect.y),
-                    r.max(c.rect.right()),
-                    b.max(c.rect.bottom()),
-                )
-            },
-        );
         let at = |x: f32, y: f32, w: f32, h: f32| {
             div()
                 .absolute()
@@ -159,12 +212,7 @@ impl PlaygroundView {
                 .w(px(w))
                 .h(px(h))
         };
-        let table = frame.map(FlowRect::new(
-            block.x + l - scroll_x,
-            block.y + t,
-            r - l,
-            b - t,
-        ));
+        let table = active_note_table_rect(block, frame, scroll_x);
         let scale = match frame {
             TablePaintFrame::Note { transform, .. } => transform.scale,
             TablePaintFrame::Page(_) => 1.0,
@@ -316,26 +364,19 @@ impl PlaygroundView {
         let Some(cell) = cell.filter(|c| c.block_id == block_id) else {
             return out;
         };
-        let Some(hit) = cells
-            .iter()
-            .find(|c| c.row_id == cell.row_id && c.column_id == cell.column_id)
+        let Some((col_pill, row_pill)) =
+            active_note_axis_pill_rects(block, frame, scroll_x, &cell.row_id, &cell.column_id)
         else {
             return out;
         };
-        let focus = frame.map(hit.rect.translated(block.x - scroll_x, block.y));
         for (axis, rect, dom_id, snap_suffix) in [
             (
                 TableAxisMenu::Column,
-                FlowRect::new(focus.x + focus.w * 0.5 - 14.0, table.y - 18.0, 28.0, 16.0),
+                col_pill,
                 "an-tbl-col-pill",
                 "col_pill",
             ),
-            (
-                TableAxisMenu::Row,
-                FlowRect::new(table.x - 18.0, focus.y + focus.h * 0.5 - 14.0, 16.0, 28.0),
-                "an-tbl-row-pill",
-                "row_pill",
-            ),
+            (TableAxisMenu::Row, row_pill, "an-tbl-row-pill", "row_pill"),
         ] {
             let (bid, rid, cid) = (
                 block_id.to_string(),

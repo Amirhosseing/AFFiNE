@@ -384,3 +384,251 @@ fn table_cell_formats_and_wraps_selection_in_single_undo_steps() {
         );
     }
 }
+
+#[test]
+fn column_axis_menu_opens_below_pill_and_flips_above_without_occlusion() {
+    use blocksuite_playground_doc::schema::ParagraphType;
+    const MENU: &str = "overlay.table_toolbar.axis_menu";
+    const PILL: &str = "overlay.table_hover.col_pill";
+    const DELETE: &str = "overlay.table_toolbar.axis_menu.delete";
+
+    for (theme, tag) in [
+        (PlaygroundTheme::Light, "light"),
+        (PlaygroundTheme::Dark, "dark"),
+    ] {
+        for (spacer_lines, vp_h, expect_below) in
+            [(0, 800_u32, true), (14, 800, false), (5, 420, false)]
+        {
+            let session = open_with_options(
+                1280,
+                vp_h,
+                PlaygroundOptions {
+                    theme,
+                    form_factor: FormFactor::Desktop,
+                    ..Default::default()
+                },
+            );
+            let mut state = DocState::new("table-axis-placement", 42).unwrap();
+            state
+                .workspace
+                .create_page(HOME_PAGE_ID, "Axis placement", 1)
+                .unwrap();
+            let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Axis placement".into(),
+                },
+                None,
+                None,
+                2,
+            )
+            .unwrap();
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                3,
+            )
+            .unwrap();
+            for i in 0..spacer_lines {
+                page.add_block(
+                    &format!("p{i}"),
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: format!("Spacer {i}"),
+                    },
+                    Some("note"),
+                    None,
+                    4 + i as u64,
+                )
+                .unwrap();
+            }
+            page.add_block(
+                "table",
+                BlockSpec::Table {
+                    rows: vec![
+                        vec!["Item".into(), "Status".into()],
+                        vec!["Draft".into(), "Ready".into()],
+                    ],
+                },
+                Some("note"),
+                None,
+                50,
+            )
+            .unwrap();
+            session.view(|view, cx| view.set_document(state, cx));
+            session.settle();
+
+            let (x, y) = cell_point(&session, 0, 60.0, 18.0);
+            session.pointer(x, y, false);
+            session.click(&session.settle(), PILL);
+            let frame = session.settle();
+            let pill = frame.elements[PILL].bounds;
+            let menu = frame.elements[MENU].bounds;
+            if expect_below {
+                assert!(
+                    menu.y >= pill.bottom(),
+                    "{tag} {spacer_lines} {vp_h}: menu={menu:?} should open below pill={pill:?}"
+                );
+            } else {
+                assert!(
+                    menu.bottom() <= pill.y,
+                    "{tag} {spacer_lines} {vp_h}: menu={menu:?} should flip above pill={pill:?}"
+                );
+            }
+            assert!(
+                menu.y >= 40.0 + 8.0 - 0.5 && menu.bottom() <= vp_h as f32 - 8.0 + 0.5,
+                "{tag} {spacer_lines} {vp_h}: menu={menu:?} outside viewport"
+            );
+            if vp_h == 800 && (spacer_lines == 0 || spacer_lines == 14) {
+                let kind = if spacer_lines == 0 { "top" } else { "low" };
+                save_evidence(&session, &format!("after-axis-menu-{kind}-{tag}.png"));
+            }
+            if vp_h == 420 {
+                let pos = ui::point(
+                    ui::px(menu.x + menu.width * 0.5),
+                    ui::px(menu.y + menu.height * 0.5),
+                );
+                session.pointer(pos.x.into(), pos.y.into(), false);
+                session
+                    .headless
+                    .dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                        position: pos,
+                        delta: ui::ScrollDelta::Pixels(ui::point(ui::px(0.0), ui::px(-260.0))),
+                        modifiers: ui::Modifiers::default(),
+                        touch_phase: ui::TouchPhase::Moved,
+                        source: ui::ScrollSource::Pointer,
+                    }));
+                let scrolled = session.settle();
+                let del = &scrolled.elements[DELETE];
+                let mid = del.bounds.y + del.bounds.height * 0.5;
+                assert!(
+                    mid >= del.content_mask.y && mid < del.content_mask.bottom(),
+                    "medium-short viewport should scroll to Delete"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn edgeless_active_note_column_axis_menu_opens_below_pill_and_flips_without_occlusion() {
+    use crate::PlaygroundMode;
+    const MENU: &str = "overlay.table_toolbar.axis_menu";
+    const PILL: &str = "overlay.table_hover.col_pill";
+
+    for (theme, tag) in [
+        (PlaygroundTheme::Light, "light"),
+        (PlaygroundTheme::Dark, "dark"),
+    ] {
+        for (pan_y, expect_below, kind) in [(-40.0_f32, true, "top"), (-440.0_f32, false, "low")] {
+            let session = open_with_options(
+                1280,
+                800,
+                PlaygroundOptions {
+                    theme,
+                    mode: PlaygroundMode::Edgeless,
+                    ..Default::default()
+                },
+            );
+            let mut state = DocState::new("active-note-axis", 42).unwrap();
+            state
+                .workspace
+                .create_page(HOME_PAGE_ID, "Active note axis", 1)
+                .unwrap();
+            let page = state.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            for (id, spec, parent) in [
+                (
+                    "root",
+                    BlockSpec::Page {
+                        title: "Active note axis".into(),
+                    },
+                    None,
+                ),
+                (
+                    "note",
+                    BlockSpec::Note {
+                        xywh: Some("[0,0,640,320]".into()),
+                    },
+                    Some("root"),
+                ),
+                (
+                    "table",
+                    BlockSpec::Table {
+                        rows: vec![
+                            vec!["Item".into(), "Status".into()],
+                            vec!["Draft".into(), "Ready".into()],
+                        ],
+                    },
+                    Some("note"),
+                ),
+            ] {
+                page.add_block(id, spec, parent, None, 2).unwrap();
+            }
+            session.view(|view, cx| view.set_document(state, cx));
+            session.settle();
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.set_edgeless_camera(-120.0, pan_y, 1.0, cx);
+                        assert!(v.edgeless_begin_inline_edit("note", w, cx));
+                    })
+                    .unwrap();
+            });
+            session.settle();
+
+            // Focus cell (0, 0) via active_overlay_target cell rect.
+            let (cx_pt, cy_pt) = session.app.update(|cx| {
+                session
+                    .window
+                    .read(cx)
+                    .unwrap()
+                    .active_overlay_target()
+                    .and_then(|(_, l, t)| {
+                        let b = l.block("table")?;
+                        let c = b.body.table_cells.first()?;
+                        let r = t?.rect_to_screen(&crate::block_flow::FlowRect::new(
+                            b.x + c.rect.x + c.rect.w * 0.5,
+                            b.y + c.rect.y + c.rect.h * 0.5,
+                            0.0,
+                            0.0,
+                        ));
+                        Some((r.x, r.y))
+                    })
+                    .expect("active note table cell")
+            });
+            session
+                .headless
+                .simulate_click(ui::point(ui::px(cx_pt), ui::px(cy_pt)));
+            session.platform.run_until_parked();
+            let frame_before = session.settle();
+            assert!(
+                frame_before.elements.contains_key(PILL),
+                "{tag} {kind}: missing col_pill"
+            );
+            session.click(&frame_before, PILL);
+            let frame = session.settle();
+            let pill = frame.elements[PILL].bounds;
+            let menu = frame.elements[MENU].bounds;
+            if expect_below {
+                assert!(
+                    menu.y >= pill.bottom() - 0.5,
+                    "{tag} {kind}: menu={menu:?} should open below pill={pill:?}"
+                );
+            } else {
+                assert!(
+                    menu.bottom() <= pill.y + 0.5,
+                    "{tag} {kind}: menu={menu:?} should flip above pill={pill:?}"
+                );
+            }
+            assert!(
+                menu.y >= 40.0 + 8.0 - 0.5 && menu.bottom() <= 800.0 - 8.0 + 0.5,
+                "{tag} {kind}: menu={menu:?} outside viewport/topbar"
+            );
+            save_evidence(&session, &format!("after-edgeless-axis-{kind}-{tag}.png"));
+        }
+    }
+}

@@ -630,4 +630,78 @@ mod tests {
         key("enter");
         assert_eq!(tags(), attached);
     }
+
+    #[test]
+    fn inline_tag_picker_and_options_stay_within_inspector_and_page_info_bounds() {
+        const DOC: &str = "doc-sync";
+        for (in_dialog, vp_w, vp_h, label) in [
+            (false, 1280_u32, 800_u32, "inspector-320"),
+            (false, 280, 800, "inspector-280"),
+            (false, 248, 800, "inspector-248"),
+            (true, 640, 400, "pageinfo-640"),
+        ] {
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.open_doc_in_active_pane(DOC);
+            state.inspector_tab = (!in_dialog).then_some(DocInspectorTab::Info);
+            let (_, app, handle, window) = open_test_shell(state, vp_w, vp_h);
+            window.request_frame();
+
+            let click_id = |id: &str| {
+                let bounds = app.update(|cx| {
+                    handle
+                        .update(cx, |_, win, _| {
+                            win.frame_snapshot()
+                                .elements
+                                .get(id)
+                                .unwrap_or_else(|| panic!("{label}: missing {id}"))
+                                .bounds
+                        })
+                        .expect("desktop view")
+                });
+                window.simulate_click(point(
+                    px(bounds.x + bounds.width * 0.5),
+                    px(bounds.y + bounds.height * 0.5),
+                ));
+                window.request_frame();
+            };
+
+            let prefix = if in_dialog {
+                click_id("desktop.topbar.more");
+                click_id("desktop.header.menu.doc_info");
+                "desktop.header.info"
+            } else {
+                "desktop.inspector"
+            };
+            click_id(&format!("{prefix}.tag.add"));
+
+            let snap = app.update(|cx| {
+                handle
+                    .update(cx, |_, win, _| win.frame_snapshot().clone())
+                    .expect("desktop view")
+            });
+            let list = snap.elements[&format!("{prefix}.tag.list")].bounds;
+            let opt_prefix = format!("{prefix}.tag.option.");
+            let opt = snap
+                .elements
+                .iter()
+                .find(|(id, _)| id.starts_with(&opt_prefix))
+                .map(|(_, el)| el.bounds)
+                .unwrap_or_else(|| panic!("{label}: missing candidate option in {prefix}"));
+            assert!(
+                list.x >= 0.0 && list.x + list.width <= vp_w as f32 - 8.0 + 0.5,
+                "{label}: tag list={list:?} overflowed viewport {vp_w}"
+            );
+            assert!(
+                opt.x >= list.x - 0.5 && opt.x + opt.width <= list.x + list.width + 0.5,
+                "{label}: tag option={opt:?} exceeded tag list={list:?}"
+            );
+            if in_dialog {
+                let card = snap.elements["desktop.header.dialog"].bounds;
+                assert!(
+                    list.x + list.width <= card.x + card.width - 8.0 + 0.5,
+                    "{label}: tag list={list:?} exceeded dialog card={card:?}"
+                );
+            }
+        }
+    }
 }

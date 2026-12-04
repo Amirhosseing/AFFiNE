@@ -538,14 +538,14 @@ impl PlaygroundView {
         }
 
         if let Some(axis_menu) = focused_cell.and_then(|c| c.axis_menu) {
-            let (ax, ay) = match axis_menu {
-                TableAxisMenu::Column => (col_pill_anchor.x, col_pill_anchor.bottom() + 4.0),
-                TableAxisMenu::Row => (row_pill_anchor.right() + 4.0, row_pill_anchor.y),
+            let anchor = match axis_menu {
+                TableAxisMenu::Column => col_pill_anchor,
+                TableAxisMenu::Row => row_pill_anchor,
             };
-            layer = layer.child(self.build_table_axis_menu(
+            layer = layer.child(self.build_table_axis_menu_anchored(
                 axis_menu,
-                ax,
-                ay,
+                anchor,
+                8.0,
                 v.height,
                 viewport_width,
                 palette,

@@ -19,6 +19,36 @@ use crate::{
     doc_store::{DatabaseBacklink, DatabaseCellEdit, select_option_rgb},
 };
 
+const PICKER_DEFAULT_W: f32 = 220.0;
+const PICKER_MIN_W: f32 = 120.0;
+const PICKER_EDGE_MARGIN: f32 = 8.0;
+const PICKER_SCROLL_INSET: f32 = 8.0;
+const PAGE_INFO_CARD_MAX_W: f32 = 504.0;
+const PAGE_INFO_CARD_EDGE_INSET: f32 = 32.0;
+
+fn picker_horizontal_layout(in_dialog: bool, viewport_w: f32, anchor_left: f32) -> (f32, f32) {
+    let half_vp = (viewport_w * 0.5).max(0.0);
+    let edge = PICKER_EDGE_MARGIN.min(half_vp);
+    let (min_left, max_right) = if in_dialog {
+        let card_w = (viewport_w - PAGE_INFO_CARD_EDGE_INSET).clamp(0.0, PAGE_INFO_CARD_MAX_W);
+        let min_l =
+            ((viewport_w - card_w) * 0.5 + PICKER_EDGE_MARGIN).min((viewport_w - edge).max(0.0));
+        let max_r = ((viewport_w + card_w) * 0.5 - PICKER_EDGE_MARGIN).max(min_l);
+        (min_l, max_r)
+    } else {
+        (edge, (viewport_w - edge).max(edge))
+    };
+    let avail_w = (max_right - min_left).max(0.0);
+    let menu_w = if avail_w >= PICKER_MIN_W {
+        PICKER_DEFAULT_W.min(avail_w)
+    } else {
+        avail_w.max(1.0)
+    };
+    let max_left = (max_right - menu_w).max(min_left);
+    let shift_x = anchor_left.clamp(min_left, max_left) - anchor_left;
+    (menu_w.round(), shift_x.round())
+}
+
 impl Panel<'_> {
     pub(super) fn options(
         &mut self,
@@ -136,8 +166,14 @@ impl Panel<'_> {
         let theme = self.properties.shell.read(self.app).state.theme;
         let multiple = column.column_type == "multi-select";
         let prefix = self.properties.location.snapshot_prefix();
+        let (menu_w, shift_x) = picker_horizontal_layout(
+            prefix == "desktop.header.info",
+            f32::from(self.window.viewport_size().width),
+            f32::from(bounds.origin.x),
+        );
+        let scroll_w = (menu_w - PICKER_SCROLL_INSET).max(80.0);
         let mut menu = div()
-            .w(px(220.0))
+            .w(px(menu_w))
             .occlude()
             .snapshot(ui::snap_id!("{prefix}.database.{key}.picker"), None)
             .flex()
@@ -283,7 +319,7 @@ impl Panel<'_> {
             self.properties.database_key(&format!("{key}.options")),
             list,
             rows,
-            (px(212.0), px(200.0)),
+            (px(scroll_w), px(200.0)),
             self.window,
             self.app,
         ));
@@ -293,7 +329,7 @@ impl Panel<'_> {
         deferred(
             anchored()
                 .attach(bounds, Anchor::BottomLeft)
-                .offset(point(px(0.0), px(4.0)))
+                .offset(point(px(shift_x), px(4.0)))
                 .child(
                     menu.on_mouse_down_out(move |event, _, app| {
                         if !anchor_bounds
@@ -464,4 +500,233 @@ fn option_chip(label: &str, rgb: u32, palette: DesktopPalette) -> Div {
         .text_size(px(12.0))
         .text_color(palette.text_primary)
         .child(div().truncate().child(label.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    use blocksuite_playground_doc::schema::{
+        BlockSpec, DatabaseCellSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec,
+        ParagraphType,
+    };
+    use serde_json::json;
+    use ui::{point, px};
+    use ui_tokens::ThemeMode;
+    use y_octo::{AHashMap, Any, TextDeltaOp, TextInsert, TypePath, TypeTarget};
+
+    use crate::{DesktopAppState, DocInspectorTab, editor_host::tests::open_test_shell};
+
+    fn state_with_select_backlink(theme: ThemeMode) -> DesktopAppState {
+        let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+        let options = json!({
+            "options": [
+                {"id": "opt-todo", "value": "Todo", "color": "var(--affine-tag-blue)"},
+                {"id": "opt-done", "value": "In Progress Verification Label", "color": "var(--affine-tag-green)"}
+            ]
+        });
+        let entry = state.store.docs.get_mut("doc-arch").unwrap();
+        let note = entry.note_id.clone();
+        let mut reference = AHashMap::default();
+        reference.insert("type".to_owned(), Any::String("LinkedPage".into()));
+        reference.insert("pageId".to_owned(), Any::String("doc-sync".into()));
+        let format = BTreeMap::from([("reference".to_owned(), Any::Object(Box::new(reference)))]);
+        entry
+            .session
+            .structural_edit(100, move |page| {
+                page.add_block(
+                    "db-picker-test",
+                    BlockSpec::Database(DatabaseSpec {
+                        title: "Roadmap".into(),
+                        columns: vec![
+                            DatabaseColumnSpec {
+                                id: "col-title".into(),
+                                column_type: "title".into(),
+                                name: "Title".into(),
+                                data: json!({}),
+                            },
+                            DatabaseColumnSpec {
+                                id: "col-status".into(),
+                                column_type: "select".into(),
+                                name: "Status".into(),
+                                data: options.clone(),
+                            },
+                        ],
+                        views: vec![DatabaseViewSpec {
+                            id: "v-table".into(),
+                            name: "Table".into(),
+                            mode: "table".into(),
+                            raw: json!({"columns": []}),
+                        }],
+                        cells: BTreeMap::from([(
+                            "row-sync".into(),
+                            BTreeMap::from([(
+                                "col-status".into(),
+                                DatabaseCellSpec::Text("opt-todo".into()),
+                            )]),
+                        )]),
+                    }),
+                    Some(&note),
+                    None,
+                    101,
+                )?;
+                page.add_block(
+                    "row-sync",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: String::new(),
+                    },
+                    Some("db-picker-test"),
+                    None,
+                    102,
+                )?;
+                page.inner_mut().text_apply_delta(
+                    &TypeTarget::Path(TypePath::root("blocks").key("row-sync").key("prop:text")),
+                    &[TextDeltaOp::Insert {
+                        insert: TextInsert::Text(" ".into()),
+                        format: Some(format),
+                    }],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        entry.snapshot = entry.session.read_page_snapshot().unwrap();
+        entry.revision = entry.session.revision();
+        state.store.index_doc_links("doc-arch");
+        state.open_doc_in_active_pane("doc-sync");
+        state.inspector_tab = Some(DocInspectorTab::Info);
+        state
+    }
+
+    fn save_evidence(
+        app: &ui::ApplicationHandle,
+        handle: ui::WindowHandle<crate::DesktopShellView>,
+        name: &str,
+    ) {
+        let Some(dir) = std::env::var_os("DATABASE_BACKLINK_EVIDENCE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| window.render_to_image().unwrap())
+                .expect("desktop view")
+        });
+        image.save(dir.join(name)).unwrap();
+    }
+
+    #[test]
+    fn option_picker_fits_within_viewport_margin_and_shows_done_and_more_controls() {
+        let key = "doc-arch/db-picker-test/row-sync";
+        for (theme, theme_tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            for (in_dialog, vp_w, vp_h, tag) in [
+                (false, 1280_u32, 800_u32, "inspector-320"),
+                (false, 280, 800, "narrow-280"),
+                (false, 248, 800, "narrow-248"),
+                (true, 640, 400, "pageinfo-640"),
+            ] {
+                let mut state = state_with_select_backlink(theme);
+                if in_dialog {
+                    state.inspector_tab = None;
+                }
+                let (_, app, handle, window) = open_test_shell(state, vp_w, vp_h);
+                window.request_frame();
+
+                let click_id = |id: &str| {
+                    let bounds = app.update(|cx| {
+                        handle
+                            .update(cx, |_, win, _| {
+                                win.frame_snapshot()
+                                    .elements
+                                    .get(id)
+                                    .unwrap_or_else(|| panic!("{theme_tag} {tag}: missing {id}"))
+                                    .bounds
+                            })
+                            .expect("view")
+                    });
+                    window.simulate_click(point(
+                        px(bounds.x + bounds.width * 0.5),
+                        px(bounds.y + bounds.height * 0.5),
+                    ));
+                    window.request_frame();
+                };
+
+                let prefix = if in_dialog {
+                    click_id("desktop.topbar.more");
+                    click_id("desktop.header.menu.doc_info");
+                    "desktop.header.info"
+                } else {
+                    "desktop.inspector"
+                };
+                click_id(&format!("{prefix}.database.{key}"));
+                if in_dialog {
+                    let card = app.update(|cx| {
+                        handle
+                            .update(cx, |_, win, _| {
+                                win.frame_snapshot().elements["desktop.header.dialog"].bounds
+                            })
+                            .expect("view")
+                    });
+                    window.dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+                        position: point(
+                            px(card.x + card.width * 0.5),
+                            px(card.y + card.height * 0.5),
+                        ),
+                        delta: ui::ScrollDelta::Pixels(point(px(0.0), px(-240.0))),
+                        modifiers: ui::Modifiers::default(),
+                        touch_phase: ui::TouchPhase::Moved,
+                        source: ui::ScrollSource::Pointer,
+                    }));
+                    window.request_frame();
+                }
+                click_id(&format!("{prefix}.database.{key}.cell.col-status.value"));
+                window.request_frame();
+
+                let snap = app.update(|cx| {
+                    handle
+                        .update(cx, |_, win, _| win.frame_snapshot().clone())
+                        .expect("view")
+                });
+                let get_bounds = |suffix: &str| {
+                    let id = format!("{prefix}.database.{key}.cell.col-status.{suffix}");
+                    snap.elements
+                        .get(&id)
+                        .unwrap_or_else(|| {
+                            let keys: Vec<_> = snap
+                                .elements
+                                .keys()
+                                .filter(|k| k.contains("col-status") || k.contains("picker"))
+                                .collect();
+                            panic!("{theme_tag} {tag}: missing {id}; matching keys={keys:?}")
+                        })
+                        .bounds
+                };
+                let picker = get_bounds("picker");
+                let pick = get_bounds("option.opt-todo");
+                let more = get_bounds("option.opt-todo.more");
+
+                assert!(
+                    picker.x >= 8.0 - 0.5 && picker.x + picker.width <= vp_w as f32 - 8.0 + 0.5,
+                    "{theme_tag} {tag}: picker={picker:?} must keep 8px viewport margin"
+                );
+                if in_dialog {
+                    let card = snap.elements["desktop.header.dialog"].bounds;
+                    assert!(
+                        picker.x + picker.width <= card.x + card.width - 8.0 + 0.5,
+                        "{theme_tag} {tag}: picker={picker:?} overflowed dialog card={card:?}"
+                    );
+                }
+                assert!(
+                    more.x >= pick.x + pick.width - 0.5
+                        && more.x + more.width <= picker.x + picker.width + 0.5,
+                    "{theme_tag} {tag}: option controls pick={pick:?} more={more:?} clipped outside picker={picker:?}"
+                );
+
+                if matches!(tag, "inspector-320" | "pageinfo-640") {
+                    save_evidence(&app, handle, &format!("after-picker-{tag}-{theme_tag}.png"));
+                }
+            }
+        }
+    }
 }

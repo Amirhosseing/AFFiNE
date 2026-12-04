@@ -6,6 +6,7 @@ use ui::{AnyElement, FontWeight, MouseButton, div, prelude::*, px};
 
 use crate::{
     PlaygroundMode, PlaygroundView,
+    block_flow::FlowRect,
     overlays::{
         TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_RADIUS, TOOLBAR_MENU_MIN_W, TOOLBAR_MENU_PADDING,
         TOOLBAR_MENU_ROW_H, TableAxisMenu, chrome_border_color, chrome_error_bg, chrome_error_fg,
@@ -13,6 +14,11 @@ use crate::{
     },
     theme::{Palette, TYPOGRAPHY},
 };
+
+const AXIS_MENU_NATURAL_H: f32 = 327.0;
+const AXIS_MENU_EDGE_MARGIN: f32 = 8.0;
+const AXIS_MENU_GAP: f32 = 4.0;
+const AXIS_MENU_MIN_SIDE_H: f32 = 160.0;
 
 const SWATCHES: [(&str, &str, &str, &str); 9] = [
     (
@@ -83,12 +89,54 @@ impl PlaygroundView {
         palette: &Palette,
         cx: &mut ui::Context<Self>,
     ) -> AnyElement {
-        let is_row = axis == TableAxisMenu::Row;
         let menu_w = TOOLBAR_MENU_MIN_W.max(196.0);
-        let max_height = (viewport_h - 16.0).max(120.0);
-        let menu_h = (292.0 + TOOLBAR_MENU_ROW_H).min(max_height);
-        let left = x.clamp(8.0, (viewport_w - menu_w - 8.0).max(8.0)).round();
-        let top = y.clamp(8.0, (viewport_h - menu_h - 8.0).max(8.0)).round();
+        let max_height = (viewport_h - 2.0 * AXIS_MENU_EDGE_MARGIN).max(120.0);
+        let menu_h = AXIS_MENU_NATURAL_H.min(max_height);
+        let left = x
+            .clamp(
+                AXIS_MENU_EDGE_MARGIN,
+                (viewport_w - menu_w - AXIS_MENU_EDGE_MARGIN).max(AXIS_MENU_EDGE_MARGIN),
+            )
+            .round();
+        let top = y
+            .clamp(
+                AXIS_MENU_EDGE_MARGIN,
+                (viewport_h - menu_h - AXIS_MENU_EDGE_MARGIN).max(AXIS_MENU_EDGE_MARGIN),
+            )
+            .round();
+        self.build_table_axis_menu_at(axis, left, top, menu_w, max_height, viewport_w, palette, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_table_axis_menu_anchored(
+        &self,
+        axis: TableAxisMenu,
+        anchor: FlowRect,
+        top_margin: f32,
+        viewport_h: f32,
+        viewport_w: f32,
+        palette: &Palette,
+        cx: &mut ui::Context<Self>,
+    ) -> AnyElement {
+        let menu_w = TOOLBAR_MENU_MIN_W.max(196.0);
+        let (left, top, max_height) =
+            place_table_axis_menu(axis, anchor, menu_w, top_margin, viewport_w, viewport_h);
+        self.build_table_axis_menu_at(axis, left, top, menu_w, max_height, viewport_w, palette, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_table_axis_menu_at(
+        &self,
+        axis: TableAxisMenu,
+        left: f32,
+        top: f32,
+        menu_w: f32,
+        max_height: f32,
+        viewport_w: f32,
+        palette: &Palette,
+        cx: &mut ui::Context<Self>,
+    ) -> AnyElement {
+        let is_row = axis == TableAxisMenu::Row;
         let menu = div()
             .id("table-axis-menu")
             .absolute()
@@ -262,6 +310,67 @@ impl PlaygroundView {
             }));
         clip.style().max_size.height = Some(px(visible).into());
         menu.child(clip.child(contents)).into_any_element()
+    }
+}
+
+fn place_table_axis_menu(
+    axis: TableAxisMenu,
+    anchor: FlowRect,
+    menu_w: f32,
+    top_margin: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32, f32) {
+    let margin = AXIS_MENU_EDGE_MARGIN;
+    let top_min = top_margin.max(margin);
+    let gap = AXIS_MENU_GAP;
+    let max_vp_h = (viewport_h - top_min - margin).max(120.0);
+    let max_left = (viewport_w - menu_w - margin).max(margin);
+    match axis {
+        TableAxisMenu::Column => {
+            let below_y = anchor.bottom() + gap;
+            let room_below = ((viewport_h - margin) - below_y).max(0.0);
+            let room_above = ((anchor.y - gap) - top_min).max(0.0);
+            let left = anchor.x.clamp(margin, max_left).round();
+            if AXIS_MENU_NATURAL_H <= room_below {
+                return (left, below_y.round(), max_vp_h);
+            }
+            if AXIS_MENU_NATURAL_H <= room_above {
+                return (
+                    left,
+                    (anchor.y - gap - AXIS_MENU_NATURAL_H).round(),
+                    max_vp_h,
+                );
+            }
+            let side_room = room_above.max(room_below);
+            if side_room >= AXIS_MENU_MIN_SIDE_H {
+                let top = if room_above > room_below {
+                    top_min.round()
+                } else {
+                    below_y.round()
+                };
+                return (left, top, side_room);
+            }
+            let menu_h = AXIS_MENU_NATURAL_H.min(max_vp_h);
+            let top = below_y
+                .clamp(top_min, (viewport_h - menu_h - margin).max(top_min))
+                .round();
+            (left, top, max_vp_h)
+        }
+        TableAxisMenu::Row => {
+            let menu_h = AXIS_MENU_NATURAL_H.min(max_vp_h);
+            let right_x = anchor.right() + gap;
+            let left =
+                if right_x + menu_w <= viewport_w - margin || anchor.x - gap - menu_w < margin {
+                    right_x.clamp(margin, max_left)
+                } else {
+                    anchor.x - gap - menu_w
+                };
+            let top = anchor
+                .y
+                .clamp(top_min, (viewport_h - menu_h - margin).max(top_min));
+            (left.round(), top.round(), max_vp_h)
+        }
     }
 }
 
