@@ -1,3 +1,4 @@
+mod cache;
 mod confirm;
 mod header;
 mod menu;
@@ -5,7 +6,7 @@ mod new_tab;
 mod rows;
 mod tag_search;
 
-use std::{collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use affine_store::directory::DocMode;
 use ui::{
@@ -15,6 +16,7 @@ use ui::{
 };
 use ui_tokens::FONT_SANS;
 
+use cache::ExplorerOrderCache;
 pub(super) use confirm::{TrashPrompt, render_trash_prompt};
 use header::{new_doc_button, tag_breadcrumb};
 use menu::render_menu;
@@ -25,7 +27,7 @@ use super::{
     PaneLocation, button,
     doc_order::{DocOrder, order_docs},
     menu_button,
-    scroll::{DocRowKey, RowStyle, virtual_scroll},
+    scroll::{DocRowKey, RowStyle, virtual_scroll_shared},
     update_tag, vertical_scroll,
 };
 use crate::{
@@ -84,6 +86,7 @@ struct ExplorerState {
     /// The row that the last selection click toggled. `Shift+Click` selects from it.
     anchor: Option<String>,
     popup: Option<Popup>,
+    order_cache: RefCell<Option<ExplorerOrderCache>>,
 }
 
 struct DocsExplorer {
@@ -397,23 +400,21 @@ impl RenderOnce for DocsExplorer {
             );
         }
 
-        let available = if overview {
-            Vec::new()
-        } else {
-            self.ids
-                .iter()
-                .filter_map(|id| store.get_doc(id).map(|entry| &entry.meta))
-                .collect()
-        };
-        let docs = order_docs(store, available, state.filter, state.order, state.ascending);
-        let selected: Vec<_> = if state.selecting {
-            docs.iter()
-                .filter(|doc| state.selected.contains(&doc.id))
-                .map(|doc| doc.id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let cached = (!overview).then(|| {
+            ExplorerOrderCache::resolve(
+                &state.order_cache,
+                store,
+                self.ids,
+                state.filter,
+                state.order,
+                state.ascending,
+            )
+        });
+        let selected = cached
+            .as_ref()
+            .filter(|_| state.selecting)
+            .map(|cached| cached.selected(&state.selected))
+            .unwrap_or_default();
         let writable = !store.is_readonly_sqlite();
         let escape = {
             let state = controls.state.clone();
@@ -583,12 +584,16 @@ impl RenderOnce for DocsExplorer {
                     .child(self.heading),
             );
         }
-        if state.selecting && !overview && writable {
-            let all_selected = !docs.is_empty() && docs.len() == selected.len();
+        if state.selecting
+            && writable
+            && let Some(cached) = cached.as_ref()
+        {
+            let all_selected =
+                !cached.order_ids.is_empty() && cached.order_ids.len() == selected.len();
             let shown = if all_selected {
                 BTreeSet::new()
             } else {
-                docs.iter().map(|doc| doc.id.clone()).collect()
+                cached.order_ids.iter().cloned().collect()
             };
             root = root.child(
                 div()
@@ -711,29 +716,26 @@ impl RenderOnce for DocsExplorer {
                         .on_click(controls.navigate(route, None)),
                 );
             }
-        } else if docs.is_empty() {
+        } else if cached
+            .as_ref()
+            .is_some_and(|cached| cached.order_ids.is_empty())
+        {
             content = content.child(empty("No documents", palette));
         }
         let scroll_key = format!("desktop.explorer.scroll.{}", self.pane_idx);
-        root = if overview || docs.is_empty() {
-            root.child(vertical_scroll(scroll_key, content))
-        } else {
-            let render_controls = controls.clone();
-            let grid = state.grid;
+        root = if let Some(cached) = cached.filter(|cached| !cached.order_ids.is_empty()) {
+            let (render_controls, grid) = (controls.clone(), state.grid);
             let selecting = state.selecting && writable;
             let style = if grid {
                 RowStyle::Grid { selecting }
             } else {
                 RowStyle::List { selecting }
             };
-            let views = store.views();
-            let order = Rc::new(docs.iter().map(|doc| doc.id.clone()).collect::<Vec<_>>());
-            root.child(virtual_scroll(
+            let order = cached.order_ids;
+            root.child(virtual_scroll_shared(
                 scroll_key,
                 controls.location.key("desktop.explorer.scroll"),
-                docs.into_iter()
-                    .map(|doc| DocRowKey::explorer(doc, &views))
-                    .collect(),
+                cached.row_keys,
                 style,
                 move |keys, app| {
                     doc_row(
@@ -746,6 +748,8 @@ impl RenderOnce for DocsExplorer {
                     )
                 },
             ))
+        } else {
+            root.child(vertical_scroll(scroll_key, content))
         };
         if let Some((popup, menu)) = popup_menu {
             if !matches!(popup, Menu::TagSwitch(..)) {

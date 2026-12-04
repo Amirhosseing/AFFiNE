@@ -172,7 +172,7 @@ pub(super) struct RowGeometry {
 }
 
 pub(super) struct RowLayout {
-    documents: Vec<DocRowKey>,
+    documents: Rc<Vec<DocRowKey>>,
     geometry: Option<RowGeometry>,
     list: VirtualList,
     measured: Vec<bool>,
@@ -185,7 +185,7 @@ pub(super) struct RowLayout {
 impl Default for RowLayout {
     fn default() -> Self {
         Self {
-            documents: Vec::new(),
+            documents: Rc::new(Vec::new()),
             geometry: None,
             list: VirtualList::fixed(0, 0.0),
             measured: Vec::new(),
@@ -198,10 +198,21 @@ impl Default for RowLayout {
 }
 
 impl RowLayout {
-    pub(super) fn configure(&mut self, documents: Vec<DocRowKey>, geometry: RowGeometry) {
+    pub(super) fn configure(
+        &mut self,
+        documents: impl Into<Rc<Vec<DocRowKey>>>,
+        geometry: RowGeometry,
+    ) {
+        let documents = documents.into();
         let same_geometry = self.geometry.as_ref() == Some(&geometry);
-        if same_geometry && self.documents == documents {
-            return;
+        if same_geometry {
+            if Rc::ptr_eq(&self.documents, &documents) {
+                return;
+            }
+            if *self.documents == *documents {
+                self.documents = documents;
+                return;
+            }
         }
 
         let columns = geometry.style.columns();
@@ -398,6 +409,16 @@ pub(super) fn virtual_scroll(
     style: RowStyle,
     render: impl Fn(&[DocRowKey], &App) -> AnyElement + 'static,
 ) -> impl IntoElement {
+    virtual_scroll_shared(id, state_key, Rc::new(documents), style, render)
+}
+
+pub(super) fn virtual_scroll_shared(
+    id: impl Into<ElementId>,
+    state_key: impl Into<ElementId>,
+    documents: Rc<Vec<DocRowKey>>,
+    style: RowStyle,
+    render: impl Fn(&[DocRowKey], &App) -> AnyElement + 'static,
+) -> impl IntoElement {
     ui::ViewElement::new(VirtualScroll {
         id: id.into(),
         state_key: state_key.into(),
@@ -410,7 +431,7 @@ pub(super) fn virtual_scroll(
 struct VirtualScroll<F> {
     id: ElementId,
     state_key: ElementId,
-    documents: Vec<DocRowKey>,
+    documents: Rc<Vec<DocRowKey>>,
     style: RowStyle,
     render: F,
 }
@@ -511,5 +532,12 @@ impl<F: Fn(&[DocRowKey], &App) -> AnyElement + 'static> RenderOnce for VirtualSc
                 });
             })
             .child(draw)
+    }
+}
+
+#[cfg(test)]
+impl RowLayout {
+    pub(super) fn shares_documents(&self, documents: &Rc<Vec<DocRowKey>>) -> bool {
+        Rc::ptr_eq(&self.documents, documents)
     }
 }
