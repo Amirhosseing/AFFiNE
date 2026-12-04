@@ -1,3 +1,5 @@
+mod trash_confirm;
+
 use affine_store::directory::DocMode;
 use ui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
@@ -5,24 +7,20 @@ use ui::{
 };
 
 use crate::{
-    DesktopFlexExt, INFO_ICON_SVG, TRASH_ICON_SVG, split_view::DocViewMode, state::DocInspectorTab,
+    DesktopFlexExt, split_view::DocViewMode, state::DocInspectorTab,
     views_extra::render_doc_info_body,
 };
 
 use ui_tokens::icons;
 
 use super::{
-    DesktopPalette, DesktopShellView, DocTarget, SPLIT_BREAKPOINT, button, button_with_hover,
+    DesktopPalette, DesktopShellView, DocTarget, SPLIT_BREAKPOINT, backdrop, button,
+    button_with_hover,
     doc_link::{ShareUrlBase, build_share_doc_url},
     glyph, icon_button,
 };
 
-// Menu glyphs from @blocksuite/icons 2.2.17.
-const EDIT_ICON_SVG: &[u8] = icons::EDIT.svg.as_bytes();
-const SHARE_ICON_SVG: &[u8] = icons::SHARE.svg.as_bytes();
-const OPEN_IN_NEW_ICON_SVG: &[u8] = icons::OPEN_IN_NEW.svg.as_bytes();
-const TOC_ICON_SVG: &[u8] = icons::TOC.svg.as_bytes();
-const FRAME_ICON_SVG: &[u8] = icons::FRAME.svg.as_bytes();
+use trash_confirm::{OverlayScroll, TrashConfirm, center_dialog};
 
 pub(in crate::workbench) struct HeaderOverlay {
     target: DocTarget,
@@ -34,8 +32,9 @@ enum OverlayKind {
         right: f32,
         top: f32,
         show_share: bool,
+        scroll: OverlayScroll,
     },
-    Trash,
+    Trash(TrashConfirm),
     Info,
     Share {
         choices: bool,
@@ -51,6 +50,7 @@ impl HeaderOverlay {
                 right,
                 top,
                 show_share,
+                scroll: OverlayScroll::default(),
             },
         }
     }
@@ -64,8 +64,9 @@ impl HeaderOverlay {
 
     fn is_current(&self, shell: &DesktopShellView) -> bool {
         match self.kind {
-            OverlayKind::Info | OverlayKind::Trash => {
-                doc_dialog_target_is_current(&self.target, shell)
+            OverlayKind::Info | OverlayKind::Trash(_) => {
+                shell.state.store.active_workspace().id == self.target.workspace
+                    && shell.state.is_openable_doc(&self.target.doc)
             }
             OverlayKind::Menu { .. } | OverlayKind::Share { .. } => {
                 self.target.pane_index(shell).is_some()
@@ -82,11 +83,6 @@ impl HeaderOverlay {
             },
         }
     }
-}
-
-fn doc_dialog_target_is_current(target: &DocTarget, shell: &DesktopShellView) -> bool {
-    shell.state.store.active_workspace().id == target.workspace
-        && shell.state.is_openable_doc(&target.doc)
 }
 
 impl DesktopShellView {
@@ -107,18 +103,12 @@ impl DesktopShellView {
             tab: pane.active_tab().id,
             doc: doc.to_owned(),
         };
-        self.show_header_overlay(
-            HeaderOverlay {
-                target,
-                kind: if trash {
-                    OverlayKind::Trash
-                } else {
-                    OverlayKind::Info
-                },
-            },
-            window,
-            cx,
-        );
+        let overlay = if trash {
+            HeaderOverlay::trash(target, cx)
+        } else {
+            HeaderOverlay::info(target)
+        };
+        self.show_header_overlay(overlay, window, cx);
     }
 
     pub(in crate::workbench) fn drop_stale_header_controls(&mut self, cx: &mut Context<Self>) {
@@ -244,14 +234,7 @@ fn run_menu_action(
             shell.state.inspector_tab = Some(DocInspectorTab::Frame);
         }
         MenuAction::Trash => {
-            shell.show_header_overlay(
-                HeaderOverlay {
-                    target: target.clone(),
-                    kind: OverlayKind::Trash,
-                },
-                window,
-                cx,
-            );
+            shell.show_header_overlay(HeaderOverlay::trash(target.clone(), cx), window, cx);
             return;
         }
         MenuAction::Info => {
@@ -301,6 +284,7 @@ pub(in crate::workbench) fn render_header_overlay(
         right,
         top,
         show_share,
+        ref scroll,
     } = overlay.kind
     {
         if entry.meta.trashed {
@@ -332,46 +316,31 @@ pub(in crate::workbench) fn render_header_overlay(
         let row = |action, id, label, icon| Some((action, id, label, icon));
         let convert = SwitchMode(mode, view_mode);
         let groups: &[&[_]] = &[
-            &[show_share.then_some((Share, "share", "Share", SHARE_ICON_SVG))],
+            &[show_share.then_some((Share, "share", "Share", icons::SHARE))],
             &[
-                (!is_journal).then_some((Rename, "rename", "Rename", EDIT_ICON_SVG)),
-                row(
-                    convert,
-                    "switch_mode",
-                    convert_label,
-                    convert_icon.svg.as_bytes(),
-                ),
-                row(
-                    Favorite,
-                    "favorite",
-                    favorite_label,
-                    favorite_icon.svg.as_bytes(),
-                ),
+                (!is_journal).then_some((Rename, "rename", "Rename", icons::EDIT)),
+                row(convert, "switch_mode", convert_label, convert_icon),
+                row(Favorite, "favorite", favorite_label, favorite_icon),
             ],
             &[
-                row(NewTab, "new_tab", "Open in new tab", OPEN_IN_NEW_ICON_SVG),
+                row(NewTab, "new_tab", "Open in new tab", icons::OPEN_IN_NEW),
                 (width >= SPLIT_BREAKPOINT).then_some((
                     Split,
                     "split",
                     "Open in split view",
-                    icons::SPLIT_VIEW.svg.as_bytes(),
+                    icons::SPLIT_VIEW,
                 )),
             ],
             &[
-                row(Info, "doc_info", "View info", INFO_ICON_SVG),
+                row(Info, "doc_info", "View info", icons::INFORMATION),
                 if is_page {
-                    row(Outline, "toc", "View table of contents", TOC_ICON_SVG)
+                    row(Outline, "toc", "View table of contents", icons::TOC)
                 } else {
-                    row(Frames, "frames", "View all frames", FRAME_ICON_SVG)
+                    row(Frames, "frames", "View all frames", icons::FRAME)
                 },
             ],
-            &[(!is_journal).then_some((
-                Duplicate,
-                "duplicate",
-                "Duplicate",
-                icons::DUPLICATE.svg.as_bytes(),
-            ))],
-            &[row(Trash, "trash", "Move to Trash", TRASH_ICON_SVG)],
+            &[(!is_journal).then_some((Duplicate, "duplicate", "Duplicate", icons::DUPLICATE))],
+            &[row(Trash, "trash", "Move to Trash", icons::DELETE)],
         ];
         let groups = groups
             .iter()
@@ -407,10 +376,10 @@ pub(in crate::workbench) fn render_header_overlay(
             ))
             .occlude();
         menu.style().max_size.height = Some(px((height - top - 8.0).max(0.0)).into());
-        menu.style().overflow.y = Some(ui::Overflow::Scroll);
+        let mut rows = div().flex().flex_col();
         for (index, group) in groups.enumerate() {
             if index != 0 {
-                menu = menu.child(
+                rows = rows.child(
                     div()
                         .h(px(1.0))
                         .my(px(4.0))
@@ -427,7 +396,7 @@ pub(in crate::workbench) fn render_header_overlay(
                     palette.text_primary
                 };
                 let target = target.clone();
-                menu = menu.child(
+                rows = rows.child(
                     button(
                         super::ControlId::new(id, ui::snap_id!("desktop.header.menu.{id}")),
                         disabled,
@@ -446,7 +415,7 @@ pub(in crate::workbench) fn render_header_overlay(
                             .w_full()
                             .items_center()
                             .gap(px(8.0))
-                            .child(glyph(icon, color))
+                            .child(glyph(icon.svg.as_bytes(), color))
                             .child(label),
                     ),
                 );
@@ -466,16 +435,19 @@ pub(in crate::workbench) fn render_header_overlay(
                             shell.close_header_overlay(window, cx)
                         })),
                 )
-                .child(menu)
+                .child(menu.child(scroll.viewport(rows, cx.entity_id())))
                 .into_any_element(),
         );
     }
 
+    if let OverlayKind::Trash(ref prompt) = overlay.kind {
+        let card = prompt.render(target, shell, size, palette, cx);
+        return Some(center_dialog(card, palette, cx));
+    }
     let (title, max_width) = match overlay.kind {
-        OverlayKind::Trash => ("Move to Trash?", 480.0),
         OverlayKind::Info => ("Page information", 504.0),
         OverlayKind::Share { .. } => ("Share", 480.0),
-        OverlayKind::Menu { .. } => return None,
+        OverlayKind::Menu { .. } | OverlayKind::Trash(_) => return None,
     };
     let heading = div()
         .flex()
@@ -492,9 +464,6 @@ pub(in crate::workbench) fn render_header_overlay(
             palette,
             cx.listener(|shell, _, window, cx| shell.close_header_overlay(window, cx)),
         ));
-    let name = shell
-        .state
-        .route_title(&crate::split_view::DesktopRoute::Doc(target.doc.clone()));
     let mut card = div()
         .id("desktop.header.dialog")
         .snapshot("desktop.header.dialog", Some("desktop.shell.root"))
@@ -516,72 +485,6 @@ pub(in crate::workbench) fn render_header_overlay(
         .child(heading);
     card.style().max_size.height = Some(px((height - 32.0).max(0.0)).into());
     match overlay.kind {
-        OverlayKind::Trash => {
-            let target = target.clone();
-            card = card
-                .child(
-                    div()
-                        .snapshot("desktop.header.trash.body", Some("desktop.header.dialog"))
-                        .min_h_0()
-                        .overflow_hidden()
-                        .text_size(px(14.0))
-                        .child(div().truncate().child(name))
-                        .child("This page will move to Trash. You can restore it from there."),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink(0.0)
-                        .gap(px(8.0))
-                        .child(div().flex_1())
-                        .child(
-                            button(
-                                "desktop.header.trash.cancel",
-                                false,
-                                palette,
-                                cx.listener(|shell, _, window, cx| {
-                                    shell.close_header_overlay(window, cx)
-                                }),
-                            )
-                            .px(px(12.0))
-                            .text_size(px(14.0))
-                            .child("Cancel"),
-                        )
-                        .child(
-                            button_with_hover(
-                                "desktop.header.trash.confirm",
-                                false,
-                                palette.danger.opacity(0.88),
-                                palette,
-                                cx.listener(move |shell, _, window, cx| {
-                                    if doc_dialog_target_is_current(&target, shell)
-                                        && !shell.state.store.is_readonly_sqlite()
-                                    {
-                                        shell.sync_editors(cx);
-                                        let pane = target.pane_index(shell).or_else(|| {
-                                            shell.state.split.panes.iter().position(|pane| {
-                                                pane.active_route().doc_id()
-                                                    == Some(target.doc.as_str())
-                                            })
-                                        });
-                                        if let Some(pane) = pane {
-                                            shell.state.split.focus_pane(pane);
-                                            shell.state.trash_header_doc(&target.doc);
-                                        } else {
-                                            shell.state.trash_doc(&target.doc);
-                                        }
-                                    }
-                                    shell.close_header_overlay(window, cx);
-                                }),
-                            )
-                            .px(px(12.0))
-                            .bg(palette.danger)
-                            .text_color(ui::white())
-                            .text_size(px(14.0))
-                            .child("Move to Trash"),
-                        ),
-                );
-        }
         OverlayKind::Info => {
             card = card.child(render_doc_info_body(
                 cx.entity(),
@@ -630,6 +533,9 @@ pub(in crate::workbench) fn render_header_overlay(
                 .text_size(px(14.0))
                 .child(label)
             };
+            let name = shell
+                .state
+                .route_title(&crate::split_view::DesktopRoute::Doc(target.doc.clone()));
             card = card
                 .child(div().truncate().child(name))
                 .child(
@@ -662,39 +568,26 @@ pub(in crate::workbench) fn render_header_overlay(
                         )),
                 )
                 .children(choices.then(|| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(copy(
-                            "desktop.header.share.page",
-                            "Copy Page link",
-                            Some(DocViewMode::Page),
-                        ))
-                        .child(copy(
-                            "desktop.header.share.edgeless",
-                            "Copy Edgeless link",
-                            Some(DocViewMode::Edgeless),
-                        ))
+                    div().flex().flex_col().gap(px(4.0)).children(
+                        [
+                            (
+                                "desktop.header.share.page",
+                                "Copy Page link",
+                                DocViewMode::Page,
+                            ),
+                            (
+                                "desktop.header.share.edgeless",
+                                "Copy Edgeless link",
+                                DocViewMode::Edgeless,
+                            ),
+                        ]
+                        .map(|(id, label, mode)| copy(id, label, Some(mode))),
+                    )
                 }));
         }
-        OverlayKind::Menu { .. } => return None,
+        OverlayKind::Menu { .. } | OverlayKind::Trash(_) => return None,
     }
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(super::backdrop(
-                "desktop.header.dialog.backdrop",
-                palette,
-                cx.listener(|shell, _, window, cx| shell.close_header_overlay(window, cx)),
-            ))
-            .child(card)
-            .into_any_element(),
-    )
+    Some(center_dialog(card, palette, cx))
 }
 
 #[cfg(test)]
