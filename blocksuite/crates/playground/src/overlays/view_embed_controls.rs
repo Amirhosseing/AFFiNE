@@ -4,7 +4,7 @@ use ui::{Context, Window};
 #[cfg(target_arch = "wasm32")]
 use crate::block_flow::EmbedCardState;
 use crate::{
-    ImageResizeDrag, PlaygroundView,
+    ImageResizeDrag, PlaygroundMode, PlaygroundView,
     block_flow::{FlowKind, FlowLayout},
 };
 
@@ -36,6 +36,11 @@ fn sniff_image_mime_and_ext(bytes: &[u8]) -> (&'static str, &'static str) {
 }
 
 impl PlaygroundView {
+    fn active_mode_readonly(&self) -> bool {
+        (self.mode == PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == PlaygroundMode::Edgeless && self.edgeless_readonly)
+    }
+
     pub(super) fn toolbar_can_download(&self, attachment: Option<&BlockNode>) -> bool {
         match attachment.map(|node| &node.content) {
             Some(BlockContent::Attachment { source_id, .. }) => self.can_download_blob(source_id),
@@ -181,11 +186,7 @@ impl PlaygroundView {
         self.env_rev += 1;
         let unchanged = (drag.preview_w - drag.start_w.round()).abs() < 0.5
             && (drag.preview_h - drag.start_h.round()).abs() < 0.5;
-        if !drag.moved
-            || unchanged
-            || (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
-            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
-        {
+        if !drag.moved || unchanged || self.active_mode_readonly() {
             cx.notify();
             return;
         }
@@ -224,9 +225,7 @@ impl PlaygroundView {
     ) -> blocksuite_playground_doc::DocResult {
         use blocksuite_playground_doc::{DocError, schema::BlockSpec};
 
-        if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
-            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
-        {
+        if self.active_mode_readonly() {
             return Ok(());
         }
         let snapshot = self
@@ -538,9 +537,7 @@ impl PlaygroundView {
                 side,
                 start_x,
             } => {
-                if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
-                    || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
-                {
+                if self.active_mode_readonly() {
                     return true;
                 }
                 let Some(layout) = self.flow_layout() else {
@@ -610,7 +607,7 @@ impl PlaygroundView {
                 block_id,
                 action: AttachmentToolbarAction::Rename,
             } => {
-                if !self.page_readonly
+                if !self.active_mode_readonly()
                     && let Some(BlockContent::Attachment { name, .. }) = self
                         .snapshot
                         .as_ref()
@@ -738,8 +735,7 @@ impl PlaygroundView {
                     let url = url.trim();
                     if *kind == ExternalEmbedKind::Iframe
                         && url.is_empty()
-                        && !self.page_readonly
-                        && (self.mode == crate::PlaygroundMode::Page || !self.edgeless_readonly)
+                        && !self.active_mode_readonly()
                     {
                         self.focus_iframe_url_prompt(block_id.clone(), window, cx);
                     } else if *activate && *kind == ExternalEmbedKind::Html {
@@ -793,6 +789,234 @@ impl PlaygroundView {
                 true
             }
             _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::{
+        read::{BlockContent, ExternalEmbedKind},
+        schema::BlockSpec,
+    };
+
+    use crate::{
+        HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme,
+        overlays::{
+            OverlayEvent,
+            tests::{Session, element, open_with_options},
+        },
+        room_client::DocState,
+    };
+
+    fn open_empty_iframe(
+        mode: PlaygroundMode,
+        page_readonly: bool,
+        edgeless_readonly: bool,
+    ) -> Session {
+        let session = open_with_options(
+            1280,
+            800,
+            PlaygroundOptions {
+                mode,
+                theme: PlaygroundTheme::Light,
+                page_readonly,
+                edgeless_readonly,
+                ..Default::default()
+            },
+        );
+        let mut state = DocState::new("iframe-readonly-matrix", 73).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Iframe Matrix", 1)
+            .unwrap();
+        {
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            for (id, spec, parent) in [
+                (
+                    "root",
+                    BlockSpec::Page {
+                        title: "Iframe Matrix".into(),
+                    },
+                    None,
+                ),
+                (
+                    "n",
+                    BlockSpec::Note {
+                        xywh: Some("[0,0,800,600]".into()),
+                    },
+                    Some("root"),
+                ),
+                (
+                    "iframe",
+                    BlockSpec::ExternalEmbed {
+                        kind: ExternalEmbedKind::Iframe,
+                        url: String::new(),
+                        title: None,
+                        description: None,
+                        html: None,
+                        caption: String::new(),
+                    },
+                    Some("n"),
+                ),
+            ] {
+                page.add_block(id, spec, parent, None, 2).unwrap();
+            }
+        }
+        session.view(|v, cx| v.set_document(state, cx));
+        session.settle();
+        if mode == PlaygroundMode::Edgeless {
+            let started = session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| v.edgeless_begin_inline_edit("n", w, cx))
+                    .unwrap()
+            });
+            assert_eq!(started, !edgeless_readonly);
+            session.settle();
+        }
+        session
+    }
+
+    fn iframe_url(session: &Session) -> String {
+        session.view(|v, _| {
+            let snap = v.page_snapshot().unwrap();
+            match &snap.block("iframe").unwrap().content {
+                BlockContent::ExternalEmbed { kind, url, .. } => {
+                    assert_eq!(*kind, ExternalEmbedKind::Iframe);
+                    url.clone()
+                }
+                other => panic!("unexpected block content: {other:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn empty_iframe_url_prompt_and_writeback_follow_active_mode_readonly_matrix() {
+        for mode in [PlaygroundMode::Page, PlaygroundMode::Edgeless] {
+            for (page_readonly, edgeless_readonly) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let expected_writable = match mode {
+                    PlaygroundMode::Page => !page_readonly,
+                    PlaygroundMode::Edgeless => !edgeless_readonly,
+                };
+                let case = format!(
+                    "{mode:?} page_readonly={page_readonly} edgeless_readonly={edgeless_readonly}"
+                );
+                let session = open_empty_iframe(mode, page_readonly, edgeless_readonly);
+                let written_before = session.written();
+                let frame = session.settle();
+                if mode == PlaygroundMode::Page || !edgeless_readonly {
+                    assert!(
+                        frame
+                            .elements
+                            .contains_key("page.block.iframe.embed_shield"),
+                        "{case}: embed shield must be rendered"
+                    );
+                    session.click(&frame, "page.block.iframe.embed_shield");
+                } else {
+                    session.overlay(OverlayEvent::ExternalEmbedInteract {
+                        block_id: "iframe".into(),
+                        activate: false,
+                    });
+                }
+                let after_click = session.settle();
+                assert_eq!(
+                    session.view(|v, _| v.overlays().bookmark_prompt().is_some()),
+                    expected_writable,
+                    "{case}: prompt open state must match active mode writability"
+                );
+                assert_eq!(
+                    after_click.elements.contains_key("overlay.bookmark_prompt"),
+                    expected_writable,
+                    "{case}: rendered prompt must match active mode writability"
+                );
+                assert_eq!(
+                    session.written(),
+                    written_before,
+                    "{case}: clicking empty iframe writes nothing"
+                );
+
+                if expected_writable {
+                    let input_bounds =
+                        element(&after_click, "overlay.bookmark_prompt.input").bounds;
+                    assert!(input_bounds.width > 0.0 && input_bounds.height > 0.0);
+                    session.app.update(|cx| {
+                        session
+                            .window
+                            .update(cx, |v, w, cx| {
+                                ui::EntityInputHandler::replace_text_in_range(
+                                    v,
+                                    None,
+                                    "https://example.com/embed",
+                                    w,
+                                    cx,
+                                );
+                            })
+                            .unwrap();
+                    });
+                    session.click(&session.settle(), "overlay.bookmark_prompt.apply");
+                    session.settle();
+                    assert_eq!(
+                        iframe_url(&session),
+                        "https://example.com/embed",
+                        "{case}: writable submit must persist iframe url"
+                    );
+                    assert!(
+                        session.view(|v, _| v.overlays().bookmark_prompt().is_none()),
+                        "{case}: prompt closes after apply"
+                    );
+
+                    // Undo back to empty URL, reopen prompt while writable, then lock active mode
+                    // before applying and verify writeback is still blocked.
+                    session.undo();
+                    session.settle();
+                    assert_eq!(iframe_url(&session), "");
+                    session.click(&session.settle(), "page.block.iframe.embed_shield");
+                    assert!(session.view(|v, _| v.overlays().bookmark_prompt().is_some()));
+                    session.app.update(|cx| {
+                        session
+                            .window
+                            .update(cx, |v, w, cx| {
+                                ui::EntityInputHandler::replace_text_in_range(
+                                    v,
+                                    None,
+                                    "https://example.com/blocked",
+                                    w,
+                                    cx,
+                                );
+                                match mode {
+                                    PlaygroundMode::Page => v.set_page_readonly(true, cx),
+                                    PlaygroundMode::Edgeless => {
+                                        v.set_edgeless_readonly(true, w, cx)
+                                    }
+                                }
+                            })
+                            .unwrap();
+                    });
+                    let written_locked = session.written();
+                    session.overlay(OverlayEvent::BookmarkApply);
+                    session.settle();
+                    assert_eq!(
+                        session.written(),
+                        written_locked,
+                        "{case}: writeback must remain blocked when active mode becomes readonly"
+                    );
+                    assert_eq!(iframe_url(&session), "");
+                } else {
+                    // Direct event dispatch in readonly active mode also keeps prompt closed and
+                    // performs zero writes.
+                    session.overlay(OverlayEvent::ExternalEmbedInteract {
+                        block_id: "iframe".into(),
+                        activate: false,
+                    });
+                    session.settle();
+                    assert!(session.view(|v, _| v.overlays().bookmark_prompt().is_none()));
+                    assert_eq!(session.written(), written_before);
+                    assert_eq!(iframe_url(&session), "");
+                }
+            }
         }
     }
 }

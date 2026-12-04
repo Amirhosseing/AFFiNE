@@ -3,7 +3,7 @@
 //! preview of the axis under the pointer and an indicator on the target gap, and the release
 //! moves the axis there in one undo step.
 
-use blocksuite_editor::overlays::{TableAxisDrag, TableAxisMenu};
+use blocksuite_editor::overlays::{InlineTableCell, TableAxisDrag, TableAxisMenu};
 use blocksuite_playground_doc::read::TableData;
 use ui::{
     AnyElement, BoxShadow, ContentMask, Context, ScaledPixels, TransformationMatrix, Window, div,
@@ -13,83 +13,21 @@ use ui::{
 use super::TablePaintFrame;
 use crate::{
     PlaygroundView,
-    block_flow::{FlowBlock, FlowRect, FlowTextLayout, TableCellHit},
+    block_flow::{FlowBlock, FlowRect, FlowTextLayout},
     theme::Palette,
 };
 
 /// Screen distance along the axis that turns a pill press into a drag.
 const DRAG_THRESHOLD: f32 = 10.0;
 
-/// Edges of the rows or columns of a laid-out table along one axis, in block-local flow units.
-struct AxisEdges {
-    /// The start edge of every row or column in visible order, then the end edge of the last.
-    /// Columns of a right-to-left table run leftward, so their edges are negated `x` values.
-    offsets: Vec<f32>,
-    /// `-1.0` when the logical order runs against the physical axis.
-    sign: f32,
-}
-
-impl AxisEdges {
-    fn of(cells: &[TableCellHit], table: &TableData, axis: TableAxisMenu) -> Option<Self> {
-        let rects: Vec<FlowRect> = match axis {
-            TableAxisMenu::Row => {
-                let column = &table.columns.first()?.column_id;
-                table
-                    .rows
-                    .iter()
-                    .map(|row| axis_cell(cells, &row.row_id, column))
-                    .collect::<Option<_>>()?
-            }
-            TableAxisMenu::Column => {
-                let row = &table.rows.first()?.row_id;
-                table
-                    .columns
-                    .iter()
-                    .map(|column| axis_cell(cells, row, &column.column_id))
-                    .collect::<Option<_>>()?
-            }
-        };
-        let last = *rects.last()?;
-        if axis == TableAxisMenu::Row {
-            let mut offsets: Vec<f32> = rects.iter().map(|r| r.y).collect();
-            offsets.push(last.bottom());
-            return Some(Self { offsets, sign: 1.0 });
-        }
-        let sign = if rects.len() > 1 && rects[1].x < rects[0].x {
-            -1.0
-        } else {
-            1.0
-        };
-        let start = |r: &FlowRect| if sign > 0.0 { r.x } else { -r.right() };
-        let mut offsets: Vec<f32> = rects.iter().map(start).collect();
-        offsets.push(if sign > 0.0 { last.right() } else { -last.x });
-        Some(Self { offsets, sign })
+fn axis_source(table: &TableData, cell: &InlineTableCell, axis: TableAxisMenu) -> Option<usize> {
+    match axis {
+        TableAxisMenu::Row => table.rows.iter().position(|r| r.row_id == cell.row_id),
+        TableAxisMenu::Column => table
+            .columns
+            .iter()
+            .position(|c| c.column_id == cell.column_id),
     }
-
-    /// Gap (`0..=len`) the axis at `source` moves into when its band starts at `band_start`,
-    /// like BlockSuite `getTargetIndexByDraggingOffset`: the band must pass the center of a
-    /// row or column to take its place. `None` keeps the axis in place.
-    fn drop_gap(&self, source: usize, band_start: f32) -> Option<usize> {
-        let o = &self.offsets;
-        let start = *o.get(source)?;
-        let band_end = band_start + (o.get(source + 1)? - start);
-        let center = |i: usize| (o[i] + o[i + 1]) * 0.5;
-        if band_start > start {
-            (source + 1..o.len() - 1)
-                .rev()
-                .find(|&i| band_end > center(i))
-                .map(|i| i + 1)
-        } else {
-            (0..source).find(|&i| band_start < center(i))
-        }
-    }
-}
-
-fn axis_cell(cells: &[TableCellHit], row: &str, column: &str) -> Option<FlowRect> {
-    cells
-        .iter()
-        .find(|c| c.row_id == row && c.column_id == column)
-        .map(|c| c.rect)
 }
 
 impl PlaygroundView {
@@ -111,27 +49,15 @@ impl PlaygroundView {
         if !same_cell {
             self.focus_table_cell(block_id, row_id, column_id, None, window, cx);
         }
-        let Some(source) = self.table_cell.as_ref().and_then(|cell| {
-            let table = self.focused_table(cell)?;
-            match axis {
-                TableAxisMenu::Row => table.rows.iter().position(|r| r.row_id == cell.row_id),
-                TableAxisMenu::Column => table
-                    .columns
-                    .iter()
-                    .position(|c| c.column_id == cell.column_id),
-            }
-        }) else {
+        let source = self
+            .table_cell
+            .as_ref()
+            .and_then(|cell| axis_source(self.focused_table(cell)?, cell, axis));
+        if source.is_none() {
             return;
-        };
+        }
         if let Some(cell) = self.table_cell.as_mut() {
-            cell.axis_drag = Some(TableAxisDrag {
-                axis,
-                source,
-                start_screen: position,
-                pointer_screen: position,
-                active: false,
-                drop_gap: None,
-            });
+            cell.axis_drag = Some(TableAxisDrag::new(axis, position));
         }
         cx.notify();
     }
@@ -139,22 +65,6 @@ impl PlaygroundView {
     /// Follow the pointer of a pill press: past the threshold, close the axis menu and track the
     /// gap the dragged axis would move into. Writes nothing.
     pub(super) fn table_axis_drag_move(&mut self, position: (f32, f32), cx: &mut Context<Self>) {
-        let note = self.active_note_table_target();
-        let scale = note.as_ref().map_or(1.0, |(_, t)| t.scale.max(0.05));
-        let layout = match note {
-            Some((layout, _)) => Some(layout),
-            None => self.flow_layout(),
-        };
-        let Some(cell) = self.table_cell.as_ref() else {
-            return;
-        };
-        let edges = layout
-            .as_ref()
-            .zip(self.focused_table(cell))
-            .and_then(|(l, table)| {
-                let drag = cell.axis_drag.as_ref()?;
-                AxisEdges::of(&l.block(&cell.block_id)?.body.table_cells, table, drag.axis)
-            });
         let Some(cell) = self.table_cell.as_mut() else {
             return;
         };
@@ -162,23 +72,52 @@ impl PlaygroundView {
             return;
         };
         drag.pointer_screen = position;
-        let along = match drag.axis {
-            TableAxisMenu::Row => position.1 - drag.start_screen.1,
-            TableAxisMenu::Column => position.0 - drag.start_screen.0,
-        };
-        if !drag.active && along.abs() <= DRAG_THRESHOLD {
-            return;
-        }
         if !drag.active {
+            if drag.along_screen().abs() <= DRAG_THRESHOLD {
+                return;
+            }
             drag.active = true;
             cell.axis_menu = None;
             cell.area = None;
         }
-        drag.drop_gap = edges.and_then(|e| {
-            let start = *e.offsets.get(drag.source)?;
-            e.drop_gap(drag.source, start + e.sign * along / scale)
-        });
+
+        let Some(cell) = self.table_cell.as_ref() else {
+            return;
+        };
+        let Some(drag) = cell.axis_drag.as_ref() else {
+            return;
+        };
+        let Some((table, source)) = self
+            .focused_table(cell)
+            .and_then(|table| axis_source(table, cell, drag.axis).map(|source| (table, source)))
+        else {
+            self.cancel_table_axis_drag(cx);
+            return;
+        };
+        self.table_axis_drop_gap(cell, drag, table, source);
         cx.notify();
+    }
+
+    fn table_axis_drop_gap(
+        &self,
+        cell: &InlineTableCell,
+        drag: &TableAxisDrag,
+        table: &TableData,
+        source: usize,
+    ) -> Option<usize> {
+        let (layout, scale) = match self.active_note_table_target() {
+            Some((layout, transform)) => (layout, transform.scale.max(0.05)),
+            None => (self.flow_layout()?, 1.0),
+        };
+        let block = layout.block(&cell.block_id)?;
+        drag.resolve_drop_gap(
+            block,
+            table,
+            source,
+            (&cell.row_id, &cell.column_id),
+            (self.doc_rev, layout.width, layout.direction.is_rtl(), scale),
+            drag.along_screen(),
+        )
     }
 
     /// Toggle the axis menu on a click of the pill of `axis`, like the BlockSuite pill `click`:
@@ -205,26 +144,33 @@ impl PlaygroundView {
     /// End a pill press. A drag moves its axis into the tracked gap in one undo step; a press
     /// that never passed the threshold only ends.
     pub(crate) fn finish_table_axis_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((block_id, row_id, column_id, drag)) = self.table_cell.as_mut().and_then(|c| {
-            let drag = c.axis_drag.take()?;
-            Some((
-                c.block_id.clone(),
-                c.row_id.clone(),
-                c.column_id.clone(),
-                drag,
-            ))
-        }) else {
+        let Some(drag) = self.table_cell.as_mut().and_then(|c| c.axis_drag.take()) else {
             return;
         };
         if !drag.active {
             return;
         }
         cx.notify();
-        let Some(gap) = drag.drop_gap.filter(|_| !self.table_is_readonly()) else {
+        if self.table_is_readonly() {
+            return;
+        }
+        let Some(cell) = self.table_cell.as_ref() else {
+            return;
+        };
+        let Some(gap) = self.focused_table(cell).and_then(|table| {
+            let source = axis_source(table, cell, drag.axis)?;
+            self.table_axis_drop_gap(cell, &drag, table, source)
+        }) else {
             return;
         };
         let is_row = drag.axis == TableAxisMenu::Row;
-        let axis_id = if is_row { row_id } else { column_id };
+        let block_id = cell.block_id.clone();
+        let axis_id = if is_row {
+            &cell.row_id
+        } else {
+            &cell.column_id
+        }
+        .clone();
         let now_ms = self.now_ms(cx) as u64;
         let res = self.page_mut().and_then(|page| {
             page.stop_capturing()?;
@@ -276,193 +222,175 @@ impl PlaygroundView {
         }) else {
             return out;
         };
-        let cells = &block.body.table_cells;
         let Some(table) = self.focused_table(cell) else {
             return out;
         };
-        let Some(edges) = AxisEdges::of(cells, table, drag.axis) else {
+        let Some(source) = axis_source(table, cell, drag.axis) else {
             return out;
         };
-        let scale = match frame {
-            TablePaintFrame::Page(_) => 1.0,
-            TablePaintFrame::Note { transform, .. } => transform.scale.max(0.05),
+        let (layout, scale) = match frame {
+            TablePaintFrame::Page(_) => (self.flow_layout(), 1.0),
+            TablePaintFrame::Note { transform, .. } => (
+                self.active_note_table_target().map(|(l, _)| l),
+                transform.scale.max(0.05),
+            ),
         };
-        let row = drag.axis == TableAxisMenu::Row;
-        let source: Vec<&TableCellHit> = cells
-            .iter()
-            .filter(|c| match row {
-                true => c.row_id == cell.row_id,
-                false => c.column_id == cell.column_id,
-            })
-            .collect();
-        let Some(first) = cells.first().map(|c| c.rect) else {
-            return out;
-        };
-        let table_box = cells.iter().fold(
-            (first.x, first.y, first.right(), first.bottom()),
-            |(l, t, r, b), c| {
-                (
-                    l.min(c.rect.x),
-                    t.min(c.rect.y),
-                    r.max(c.rect.right()),
-                    b.max(c.rect.bottom()),
-                )
+        let layout_width = layout.as_ref().map_or(block.body.width, |l| l.width);
+        let direction_rtl = layout.as_ref().is_some_and(|l| l.direction.is_rtl());
+
+        drag.with_cached_preview(
+            block,
+            table,
+            source,
+            (&cell.row_id, &cell.column_id),
+            (self.doc_rev, layout_width, direction_rtl, scale),
+            |source_rects, indicator_edge, table_box, band_pieces| {
+                let row = drag.axis == TableAxisMenu::Row;
+                let scroll_x = self.overlays.code_scroll_x(&block.block_id);
+                let (dx, dy) = (block.x - scroll_x, block.y);
+                let (vis_left, vis_right) = (block.x, block.x + block.body.width);
+                let clip = |r: FlowRect| {
+                    let r = r.translated(dx, dy);
+                    let (l, rt) = (r.x.max(vis_left), r.right().min(vis_right));
+                    (rt > l).then(|| frame.map(FlowRect::new(l, r.y, rt - l, r.h)))
+                };
+                let at = |m: FlowRect| {
+                    div()
+                        .absolute()
+                        .left(px(m.x))
+                        .top(px(m.y))
+                        .w(px(m.w))
+                        .h(px(m.h))
+                };
+
+                let tint = palette.brand.opacity(0.12);
+                for &rect in source_rects {
+                    if let Some(m) = clip(rect) {
+                        out.push(at(m).bg(tint).into_any_element());
+                    }
+                }
+
+                // The indicator goes over the preview so the target gap stays visible under it.
+                let indicator = indicator_edge.and_then(|b| {
+                    let (l, t, r, bottom) = table_box;
+                    let line = match row {
+                        true => FlowRect::new(l - 1.0, b - 2.0, r - l + 2.0, 5.0),
+                        false => FlowRect::new(b - 2.0, t - 1.0, 5.0, bottom - t + 2.0),
+                    };
+                    let color = palette
+                        .theme
+                        .css_var("--affine-v2-table-indicator-activated")
+                        .unwrap_or(palette.brand);
+                    Some(
+                        at(clip(line)?)
+                            .bg(color)
+                            .snapshot("overlay.table_hover.drag_indicator", Some("root.canvas"))
+                            .into_any_element(),
+                    )
+                });
+
+                let along = drag.along_screen() / scale;
+                let Some((band, pieces)) = band_pieces else {
+                    return;
+                };
+                let separator = palette
+                    .theme
+                    .css_var("--affine-v2-layer-insideBorder-border")
+                    .unwrap_or(palette.border);
+                let moved = match row {
+                    true => band.translated(0.0, along),
+                    false => band.translated(along, 0.0),
+                };
+                let screen = frame.map(moved.translated(dx, dy));
+                out.push(
+                    at(screen)
+                        .opacity(0.8)
+                        .bg(palette
+                            .theme
+                            .css_var("--affine-v2-layer-background-primary")
+                            .unwrap_or(palette.panel))
+                        .shadow(
+                            vec![BoxShadow {
+                                color: hsla(0.0, 0.0, 0.0, 0.1),
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(10.0),
+                                spread_radius: px(0.0),
+                                inset: false,
+                            }]
+                            .into(),
+                        )
+                        .snapshot("overlay.table_hover.drag_preview", Some("root.canvas"))
+                        .child(
+                            ui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, cx| {
+                                    let paint = |window: &mut Window, cx: &mut ui::App| {
+                                        for (index, (rect, text, layout)) in
+                                            pieces.iter().enumerate()
+                                        {
+                                            let cell_bounds = rect.bounds(point(px(0.0), px(0.0)));
+                                            if index > 0 {
+                                                let edge = match row {
+                                                    true => {
+                                                        FlowRect::new(rect.x, rect.y, 1.0, rect.h)
+                                                    }
+                                                    false => {
+                                                        FlowRect::new(rect.x, rect.y, rect.w, 1.0)
+                                                    }
+                                                };
+                                                window.paint_quad(ui::fill(
+                                                    edge.bounds(point(px(0.0), px(0.0))),
+                                                    separator,
+                                                ));
+                                            }
+                                            let origin =
+                                                point(px(rect.x + text.0), px(rect.y + text.1));
+                                            window.with_local_paint_mask(
+                                                ContentMask {
+                                                    bounds: cell_bounds,
+                                                },
+                                                |window| match layout {
+                                                    FlowTextLayout::Rich(rich) => rich.paint_at(
+                                                        origin,
+                                                        &[],
+                                                        &[],
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    ),
+                                                    FlowTextLayout::Plain(plain) => {
+                                                        plain.paint(origin, window, cx)
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    };
+                                    let sf = window.scale_factor();
+                                    let transform = TransformationMatrix::unit()
+                                        .translate(point(
+                                            ScaledPixels(f32::from(bounds.origin.x) * sf),
+                                            ScaledPixels(f32::from(bounds.origin.y) * sf),
+                                        ))
+                                        .scale(size(scale, scale));
+                                    window.with_paint_transformation(transform, |w| paint(w, cx));
+                                },
+                            )
+                            .size_full(),
+                        )
+                        .into_any_element(),
+                );
+                out.extend(indicator);
             },
         );
-        let scroll_x = self.overlays.code_scroll_x(&block.block_id);
-        let (dx, dy) = (block.x - scroll_x, block.y);
-        let (vis_left, vis_right) = (block.x, block.x + block.body.width);
-        let clip = |r: FlowRect| {
-            let r = r.translated(dx, dy);
-            let (l, rt) = (r.x.max(vis_left), r.right().min(vis_right));
-            (rt > l).then(|| frame.map(FlowRect::new(l, r.y, rt - l, r.h)))
-        };
-        let at = |m: FlowRect| {
-            div()
-                .absolute()
-                .left(px(m.x))
-                .top(px(m.y))
-                .w(px(m.w))
-                .h(px(m.h))
-        };
-
-        let tint = palette.brand.opacity(0.12);
-        for hit in &source {
-            if let Some(m) = clip(hit.rect) {
-                out.push(at(m).bg(tint).into_any_element());
-            }
-        }
-
-        // The indicator goes over the preview so the target gap stays visible under it.
-        let indicator = drag.drop_gap.and_then(|gap| {
-            let b = edges.sign * edges.offsets.get(gap)?;
-            let (l, t, r, bottom) = table_box;
-            let line = match row {
-                true => FlowRect::new(l - 1.0, b - 2.0, r - l + 2.0, 5.0),
-                false => FlowRect::new(b - 2.0, t - 1.0, 5.0, bottom - t + 2.0),
-            };
-            let color = palette
-                .theme
-                .css_var("--affine-v2-table-indicator-activated")
-                .unwrap_or(palette.brand);
-            Some(
-                at(clip(line)?)
-                    .bg(color)
-                    .snapshot("overlay.table_hover.drag_indicator", Some("root.canvas"))
-                    .into_any_element(),
-            )
-        });
-
-        let along = match row {
-            true => drag.pointer_screen.1 - drag.start_screen.1,
-            false => drag.pointer_screen.0 - drag.start_screen.0,
-        } / scale;
-        let Some(band) = source.iter().map(|c| c.rect).reduce(|a, c| {
-            let (l, t) = (a.x.min(c.x), a.y.min(c.y));
-            FlowRect::new(
-                l,
-                t,
-                a.right().max(c.right()) - l,
-                a.bottom().max(c.bottom()) - t,
-            )
-        }) else {
-            return out;
-        };
-        let separator = palette
-            .theme
-            .css_var("--affine-v2-layer-insideBorder-border")
-            .unwrap_or(palette.border);
-        let pieces: Vec<(FlowRect, (f32, f32), FlowTextLayout)> = source
-            .iter()
-            .map(|hit| {
-                let local = hit.rect.translated(-band.x, -band.y);
-                let text = (
-                    hit.text_origin.0 - hit.rect.x,
-                    hit.text_origin.1 - hit.rect.y,
-                );
-                (local, text, hit.text.clone())
-            })
-            .collect();
-        let moved = match row {
-            true => band.translated(0.0, along),
-            false => band.translated(along, 0.0),
-        };
-        let screen = frame.map(moved.translated(dx, dy));
-        out.push(
-            at(screen)
-                .opacity(0.8)
-                .bg(palette
-                    .theme
-                    .css_var("--affine-v2-layer-background-primary")
-                    .unwrap_or(palette.panel))
-                .shadow(
-                    vec![BoxShadow {
-                        color: hsla(0.0, 0.0, 0.0, 0.1),
-                        offset: point(px(0.0), px(0.0)),
-                        blur_radius: px(10.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }]
-                    .into(),
-                )
-                .snapshot("overlay.table_hover.drag_preview", Some("root.canvas"))
-                .child(
-                    ui::canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, cx| {
-                            let paint = |window: &mut Window, cx: &mut ui::App| {
-                                for (index, (rect, text, layout)) in pieces.iter().enumerate() {
-                                    let cell_bounds = rect.bounds(point(px(0.0), px(0.0)));
-                                    if index > 0 {
-                                        let edge = match row {
-                                            true => FlowRect::new(rect.x, rect.y, 1.0, rect.h),
-                                            false => FlowRect::new(rect.x, rect.y, rect.w, 1.0),
-                                        };
-                                        window.paint_quad(ui::fill(
-                                            edge.bounds(point(px(0.0), px(0.0))),
-                                            separator,
-                                        ));
-                                    }
-                                    let origin = point(px(rect.x + text.0), px(rect.y + text.1));
-                                    window.with_local_paint_mask(
-                                        ContentMask {
-                                            bounds: cell_bounds,
-                                        },
-                                        |window| match layout {
-                                            FlowTextLayout::Rich(rich) => {
-                                                rich.paint_at(origin, &[], &[], None, window, cx)
-                                            }
-                                            FlowTextLayout::Plain(plain) => {
-                                                plain.paint(origin, window, cx)
-                                            }
-                                        },
-                                    );
-                                }
-                            };
-                            let sf = window.scale_factor();
-                            let transform = TransformationMatrix::unit()
-                                .translate(point(
-                                    ScaledPixels(f32::from(bounds.origin.x) * sf),
-                                    ScaledPixels(f32::from(bounds.origin.y) * sf),
-                                ))
-                                .scale(size(scale, scale));
-                            window.with_paint_transformation(transform, |w| paint(w, cx));
-                        },
-                    )
-                    .size_full(),
-                )
-                .into_any_element(),
-        );
-        out.extend(indicator);
         out
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use blocksuite_editor::overlays::TableAxisDrag;
     use blocksuite_playground_doc::{read::TableData, schema::BlockSpec};
 
-    use super::AxisEdges;
     use crate::{
         HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions, PlaygroundTheme,
         overlays::tests::{Session, element, open_with_options},
@@ -481,10 +409,7 @@ mod tests {
     #[test]
     fn drop_gap_follows_block_suite_band_centers() {
         // Four 40-unit rows; the dragged band must pass a neighbour's center to take its place.
-        let edges = AxisEdges {
-            offsets: vec![0.0, 40.0, 80.0, 120.0, 160.0],
-            sign: 1.0,
-        };
+        let offsets = [0.0, 40.0, 80.0, 120.0, 160.0];
         for (source, band_start, gap) in [
             (0, 0.0, None),
             (0, 19.0, None),
@@ -499,7 +424,7 @@ mod tests {
             (1, 10.0, Some(0)),
         ] {
             assert_eq!(
-                edges.drop_gap(source, band_start),
+                TableAxisDrag::axis_drop_gap(&offsets, source, band_start),
                 gap,
                 "{source} at {band_start}"
             );
@@ -811,6 +736,416 @@ mod tests {
                     "{case}: the release ends the press"
                 );
             }
+        }
+    }
+
+    fn cache_build_count(session: &Session) -> u64 {
+        session.view(|v, _| {
+            v.active_table_cell()
+                .and_then(|c| c.axis_drag.as_ref())
+                .map_or(0, |d| d.cache_build_count())
+        })
+    }
+
+    fn cache_is_populated(session: &Session) -> bool {
+        session.view(|v, _| {
+            v.active_table_cell()
+                .and_then(|c| c.axis_drag.as_ref())
+                .is_some_and(|d| d.cache_is_populated())
+        })
+    }
+
+    #[test]
+    fn axis_drag_cache_builds_lazily_past_threshold_reuses_and_invalidates_on_layout_change() {
+        for mode in [PlaygroundMode::Page, PlaygroundMode::Edgeless] {
+            let session = open_table(mode, PlaygroundTheme::Light);
+            let (px, py) = pill(&session, 0, 1, "row_pill");
+
+            // 1. Pressing and moving within DRAG_THRESHOLD builds 0 times.
+            session.press(px, py, 1);
+            assert_eq!(cache_build_count(&session), 0);
+            assert!(!cache_is_populated(&session));
+            for dy in [3.0, 6.0, 9.5] {
+                session.pointer(px, py + dy, true);
+                let frame = session.frame();
+                assert!(!frame.elements.contains_key(PREVIEW), "{mode:?} dy={dy}");
+                assert_eq!(
+                    cache_build_count(&session),
+                    0,
+                    "{mode:?}: sub-threshold dy={dy}"
+                );
+                assert!(!cache_is_populated(&session));
+            }
+
+            // 2. Crossing DRAG_THRESHOLD triggers exactly 1 build shared between move and paint.
+            let ((_, top), unit) = cell_center(&session, 0, 1);
+            let ((_, second), _) = cell_center(&session, 1, 1);
+            let ((_, third), _) = cell_center(&session, 2, 1);
+            session.pointer(px, py + 12.0, true);
+            assert_eq!(
+                cache_build_count(&session),
+                1,
+                "{mode:?}: first active move builds once"
+            );
+            assert!(cache_is_populated(&session));
+            let frame = session.frame();
+            assert!(frame.elements.contains_key(PREVIEW));
+            assert_eq!(
+                cache_build_count(&session),
+                1,
+                "{mode:?}: render shares cached edges/pieces with zero rebuild"
+            );
+
+            // 3. Multiple subsequent moves and frames on unchanged layout stay at 1 build.
+            for (step, y) in [
+                py + (second - top) * 0.6,
+                py + (second - top) + 2.0 * unit,
+                py + (third - top) + 4.0 * unit,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                session.pointer(px, y, true);
+                let frame = session.frame();
+                assert!(frame.elements.contains_key(PREVIEW));
+                if step >= 1 {
+                    assert!(frame.elements.contains_key(INDICATOR));
+                }
+                assert_eq!(
+                    cache_build_count(&session),
+                    1,
+                    "{mode:?}: same-layout reuse"
+                );
+            }
+
+            // 4. Mid-drag layout change invalidates and rebuilds once, then reuses again.
+            if mode == PlaygroundMode::Page {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |_, window, cx| {
+                            window.set_root_layout_direction(ui::Direction::Rtl);
+                            cx.notify();
+                        })
+                        .unwrap();
+                });
+            } else {
+                session.view(|v, cx| v.set_edgeless_zoom(0.5, cx));
+            }
+            let _ = session.frame();
+            assert_eq!(
+                cache_build_count(&session),
+                2,
+                "{mode:?}: mid-drag layout/zoom change rebuilds cache once"
+            );
+            session.pointer(px, py + (third - top) + 6.0 * unit, true);
+            let _ = session.frame();
+            assert_eq!(
+                cache_build_count(&session),
+                2,
+                "{mode:?}: rebuilt cache is reused across subsequent moves/frames"
+            );
+
+            // 5. Release drops `axis_drag` (and its RAII cache) immediately.
+            session.release(px, py + (third - top) + 6.0 * unit);
+            session.settle();
+            assert!(
+                session.view(|v, _| v.active_table_cell().is_some_and(|c| c.axis_drag.is_none())),
+                "{mode:?}: drag state and RAII cache released on finish"
+            );
+        }
+    }
+
+    #[test]
+    fn axis_drag_uses_current_layout_for_indicator_and_release() {
+        use LayoutChange::{ColumnWidth, Direction, Zoom};
+
+        #[derive(Clone, Copy, Debug)]
+        enum LayoutChange {
+            ColumnWidth,
+            Direction,
+            Zoom,
+        }
+
+        let columns = &["col-0", "col-1", "col-2"][..];
+        let rows = &["row-1", "row-2", "row-3", "row-0"][..];
+        for (change, expected) in [(ColumnWidth, columns), (Direction, columns), (Zoom, rows)] {
+            let row = matches!(change, Zoom);
+            let (mode, pill_id) = if row {
+                (PlaygroundMode::Edgeless, "row_pill")
+            } else {
+                (PlaygroundMode::Page, "col_pill")
+            };
+            let [direct, same_position_move] = [false, true].map(|repeat| {
+                let session = open_table(mode, PlaygroundTheme::Light);
+                let (x, y) = pill(&session, 0, 0, pill_id);
+                let ((x0, y0), _) = cell_center(&session, 0, 0);
+                let ((x1, y1), _) = cell_center(&session, usize::from(row), usize::from(!row));
+                let (end_x, end_y) = (x + (x1 - x0), y + (y1 - y0));
+
+                session.press(x, y, 1);
+                session.pointer(end_x, end_y, true);
+                assert!(
+                    session.frame().elements.contains_key(INDICATOR),
+                    "{change:?}"
+                );
+                let builds = cache_build_count(&session);
+                assert_eq!(builds, 1, "{change:?}");
+
+                match change {
+                    ColumnWidth => session.app.update(|cx| {
+                        session
+                            .window
+                            .update(cx, |v, w, cx| {
+                                assert!(v.table_resize_column("t", "col-1", 800.0, w, cx));
+                            })
+                            .unwrap();
+                    }),
+                    Direction => session.app.update(|cx| {
+                        session
+                            .window
+                            .update(cx, |_, w, cx| {
+                                w.set_root_layout_direction(ui::Direction::Rtl);
+                                cx.notify();
+                            })
+                            .unwrap();
+                    }),
+                    Zoom => session.view(|v, cx| v.set_edgeless_zoom(0.25, cx)),
+                }
+
+                let frame = session.frame();
+                assert_eq!(cache_build_count(&session), builds + 1, "{change:?}");
+                if row {
+                    let ((_, last_center), scale) = cell_center(&session, 3, 0);
+                    let ((_, third_center), _) = cell_center(&session, 2, 0);
+                    let last_edge = last_center + (last_center - third_center) * 0.5;
+                    let indicator = element(&frame, INDICATOR).bounds;
+                    assert!(
+                        (indicator.y - (last_edge - 2.0 * scale)).abs() <= 1.0,
+                        "{change:?}: the indicator is at the end of the last row"
+                    );
+                } else {
+                    assert!(!frame.elements.contains_key(INDICATOR), "{change:?}");
+                }
+
+                if repeat {
+                    session.pointer(end_x, end_y, true);
+                    session.frame();
+                    assert_eq!(cache_build_count(&session), builds + 1, "{change:?}");
+                }
+                save_evidence(
+                    &session,
+                    &format!("{change:?}-before-up-repeat-{repeat}.png"),
+                );
+                session.release(end_x, end_y);
+                session.settle();
+                save_evidence(
+                    &session,
+                    &format!("{change:?}-after-up-repeat-{repeat}.png"),
+                );
+
+                let data = table(&session);
+                if row {
+                    data.rows.into_iter().map(|r| r.row_id).collect::<Vec<_>>()
+                } else {
+                    data.columns
+                        .into_iter()
+                        .map(|c| c.column_id)
+                        .collect::<Vec<_>>()
+                }
+            });
+            assert_eq!(direct, expected, "{change:?}: release");
+            assert_eq!(direct, same_position_move, "{change:?}: same position move");
+        }
+    }
+
+    #[test]
+    fn axis_edges_and_drag_match_ltr_and_rtl_insertion_positions() {
+        use blocksuite_editor::overlays::TableAxisMenu;
+
+        // Verify single-pass AxisEdges parity across LTR, RTL, and shuffled cell order.
+        for direction in [ui::Direction::Ltr, ui::Direction::Rtl] {
+            let session = open_table(PlaygroundMode::Page, PlaygroundTheme::Light);
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |_, window, cx| {
+                        window.set_root_layout_direction(direction);
+                        cx.notify();
+                    })
+                    .unwrap();
+            });
+            let _ = session.settle();
+            let table_data = table(&session);
+            let cells = session.view(|v, _| {
+                v.flow_layout()
+                    .unwrap()
+                    .block("t")
+                    .unwrap()
+                    .body
+                    .table_cells
+                    .clone()
+            });
+            let mut reversed_cells = cells.clone();
+            reversed_cells.reverse();
+
+            for axis in [TableAxisMenu::Row, TableAxisMenu::Column] {
+                let (fast_offsets, fast_sign) =
+                    TableAxisDrag::axis_edges_of(&cells, &table_data, axis).unwrap();
+                let (fallback_offsets, fallback_sign) =
+                    TableAxisDrag::axis_edges_of(&reversed_cells, &table_data, axis).unwrap();
+                let expected_sign = if axis == TableAxisMenu::Column && direction.is_rtl() {
+                    -1.0
+                } else {
+                    1.0
+                };
+                assert_eq!(fast_sign, expected_sign, "{direction:?} {axis:?}");
+                assert_eq!(fast_sign, fallback_sign);
+                assert_eq!(fast_offsets, fallback_offsets);
+                for gap in 0..fast_offsets.len() {
+                    let target = fast_offsets[gap]
+                        + if gap == 0 {
+                            -20.0
+                        } else {
+                            (fast_offsets[gap] - fast_offsets[gap - 1]) * 0.6
+                        };
+                    assert_eq!(
+                        TableAxisDrag::axis_drop_gap(&fast_offsets, 0, target),
+                        TableAxisDrag::axis_drop_gap(&fallback_offsets, 0, target)
+                    );
+                }
+            }
+
+            // End-to-end RTL column pill drag reorders to exact logical gap and undoes.
+            if direction == ui::Direction::Rtl {
+                let cell_center_by_id = |row_id: &str, col_id: &str| -> (f32, f32) {
+                    session.view(|v, _| {
+                        let layout = v.flow_layout().unwrap();
+                        let block = layout.block("t").unwrap();
+                        let rect = block
+                            .body
+                            .table_cells
+                            .iter()
+                            .find(|c| c.row_id == row_id && c.column_id == col_id)
+                            .unwrap()
+                            .rect;
+                        let geometry = v.current_page_geometry(v.window_size.0);
+                        (
+                            geometry.column_x + block.x + rect.x + rect.w * 0.5,
+                            v.topbar_height() + block.y + rect.y + rect.h * 0.5 - v.scroll_y,
+                        )
+                    })
+                };
+                let before = table(&session);
+                let (x0, y0) = cell_center_by_id("row-1", "col-0");
+                let (x1, _) = cell_center_by_id("row-1", "col-1");
+                assert!(
+                    x1 < x0,
+                    "RTL col-1 ({x1}) must sit to the left of col-0 ({x0})"
+                );
+                session.press(x0, y0, 1);
+                session.release(x0, y0);
+                session.pointer(x0, y0, false);
+                let b = element(&session.settle(), "overlay.table_hover.col_pill").bounds;
+                let (px, py) = (b.x + b.width * 0.5, b.y + b.height * 0.5);
+                let target = px + (x1 - x0);
+                session.press(px, py, 1);
+                session.pointer(target, py, true);
+                assert!(session.frame().elements.contains_key(INDICATOR));
+                session.release(target, py);
+                session.settle();
+                let after = table(&session);
+                let ids: Vec<&str> = after.columns.iter().map(|c| c.column_id.as_str()).collect();
+                assert_eq!(ids, ["col-1", "col-0", "col-2"], "RTL column drag");
+                assert_eq!(grid(&after)[0], "r0c1 r0c0 r0c2");
+                session.undo();
+                assert_eq!(table(&session), before);
+            }
+        }
+    }
+
+    #[test]
+    fn same_cell_ime_preedit_survives_row_drag_reorder_and_commits_once_to_moved_row() {
+        use ui::EntityInputHandler;
+
+        for mode in [PlaygroundMode::Page, PlaygroundMode::Edgeless] {
+            let session = open_table(mode, PlaygroundTheme::Light);
+            let ((cx_cell, cy_cell), _) = cell_center(&session, 0, 1);
+            session.press(cx_cell, cy_cell, 1);
+            session.release(cx_cell, cy_cell);
+            let _ = session.settle();
+
+            // Start an active IME preedit in (row-0, col-1).
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.replace_and_mark_text_in_range(None, "編", None, w, cx);
+                    })
+                    .unwrap();
+            });
+            let _ = session.settle();
+            let written_before_drag = session.written();
+
+            // Press the same cell's row_pill and drag row-0 down past row-2.
+            let b = element(&session.settle(), "overlay.table_hover.row_pill").bounds;
+            let (px, py) = (b.x + b.width * 0.5, b.y + b.height * 0.5);
+            let ((_, top), unit) = cell_center(&session, 0, 1);
+            let ((_, third), _) = cell_center(&session, 2, 1);
+            let target = py + (third - top) + 4.0 * unit;
+
+            session.press(px, py, 1);
+            assert!(
+                session.view(|v, _| v.active_table_cell().is_some_and(|c| c.input.composing())),
+                "{mode:?}: pressing same_cell pill must keep active IME preedit"
+            );
+            assert_eq!(
+                session.written(),
+                written_before_drag,
+                "{mode:?}: pressing pill writes nothing"
+            );
+            session.pointer(px, py + 12.0, true);
+            session.pointer(px, target, true);
+            let _ = session.frame();
+            assert!(
+                session.view(|v, _| v.active_table_cell().is_some_and(|c| c.input.composing())),
+                "{mode:?}: dragging row keeps active IME preedit"
+            );
+            session.release(px, target);
+            session.settle();
+
+            // Row moved to index 2, and preedit is still active with 0 preedit text writes yet.
+            let moved = table(&session);
+            assert_eq!(moved.rows[2].row_id, "row-0", "{mode:?}");
+            assert_eq!(
+                moved.cells[&("row-0".into(), "col-1".into())].text.plain,
+                "r0c1",
+                "{mode:?}: preedit not committed until unmark"
+            );
+            assert!(
+                session.view(|v, _| v.active_table_cell().is_some_and(|c| c.input.composing())),
+                "{mode:?}: preedit remains active after drop"
+            );
+
+            // Platform unmark commits "編" cleanly once into the moved row's cell.
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| v.unmark_text(w, cx))
+                    .unwrap();
+            });
+            session.settle();
+            let committed = table(&session);
+            assert_eq!(
+                grid(&committed),
+                [
+                    "r1c0 r1c1 r1c2",
+                    "r2c0 r2c1 r2c2",
+                    "r0c0 r0c1編 r0c2",
+                    "r3c0 r3c1 r3c2",
+                ],
+                "{mode:?}: unmark must commit once into the moved target row without corrupting other cells"
+            );
         }
     }
 }
