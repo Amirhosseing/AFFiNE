@@ -151,7 +151,7 @@ fn text_end_tag_len(tail: &str) -> Option<usize> {
     None
 }
 
-/// Split text at a complete end tag with a matching name.
+/// Split text at the start of its matching end tag.
 fn end_text_element<'a>(html: &'a str, name: &str) -> (&'a str, &'a str) {
     for (start, _) in html.match_indices("</") {
         let Some((tag, tail)) = html[start + 2..].split_at_checked(name.len()) else {
@@ -166,7 +166,7 @@ fn end_text_element<'a>(html: &'a str, name: &str) -> (&'a str, &'a str) {
             if let Some(len) = text_end_tag_len(tail) {
                 return (&html[..start], &tail[len..]);
             }
-            break;
+            return (&html[..start], "");
         }
     }
     (html, "")
@@ -440,28 +440,88 @@ mod tests {
 ["depth-1","<table><tbody><tr><td><TABLE><TBODY><TR><TH>Avalue</tbody>loose</TABLE></td><td>last</td></tr></tbody></table>",[["looseAvalue","Avalue","last"],["Avalue"]]],
 ["depth-2","<table><tbody><tr><td><TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>Avalue</tbody>loose</TABLE></tbody>loose</TABLE></td><td>last</td></tr></tbody></table>",[["looseAlooseAvalue","AlooseAvalue","Avalue","last"],["AlooseAvalue","Avalue"],["Avalue"]]],
 ["depth-3","<table><tbody><tr><td><TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>Avalue</tbody>loose</TABLE></tbody>loose</TABLE></tbody>loose</TABLE></td><td>last</td></tr></tbody></table>",[["looseAlooseAlooseAvalue","AlooseAlooseAvalue","AlooseAvalue","Avalue","last"],["AlooseAlooseAvalue","AlooseAvalue","Avalue"],["AlooseAvalue","Avalue"],["Avalue"]]],
-["depth-4","<table><tbody><tr><td><TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>Avalue</tbody>loose</TABLE></tbody>loose</TABLE></tbody>loose</TABLE></tbody>loose</TABLE></td><td>last</td></tr></tbody></table>",[["looseAlooseAlooseAlooseAvalue","AlooseAlooseAlooseAvalue","AlooseAlooseAvalue","AlooseAvalue","Avalue","last"],["AlooseAlooseAlooseAvalue","AlooseAlooseAvalue","AlooseAvalue","Avalue"],["AlooseAlooseAvalue","AlooseAvalue","Avalue"],["AlooseAvalue","Avalue"],["Avalue"]]]
+["depth-4","<table><tbody><tr><td><TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>A<TABLE><TBODY><TR><TH>Avalue</tbody>loose</TABLE></tbody>loose</TABLE></tbody>loose</TABLE></tbody>loose</TABLE></td><td>last</td></tr></tbody></table>",[["looseAlooseAlooseAlooseAvalue","AlooseAlooseAlooseAvalue","AlooseAlooseAvalue","AlooseAvalue","Avalue","last"],["AlooseAlooseAlooseAvalue","AlooseAlooseAvalue","AlooseAvalue","Avalue"],["AlooseAlooseAvalue","AlooseAvalue","Avalue"],["AlooseAvalue","Avalue"],["Avalue"]]],
+["textarea-end-0","<table><tr><td>alpha<textarea>beta</textarea",[["alphabeta</textarea"]]],
+["textarea-end-1","<table><tr><td>alpha<textarea>beta</textarea ",[["alphabeta"]]],
+["textarea-end-2","<table><tr><td>alpha<textarea>beta</textarea/",[["alphabeta"]]],
+["textarea-end-3","<table><tr><td>alpha<textarea>beta</textarea class",[["alphabeta"]]],
+["textarea-end-4","<table><tr><td>alpha<textarea>beta</textarea x=",[["alphabeta"]]],
+["textarea-end-5","<table><tr><td>alpha<textarea>beta</textarea x=\"unfinished",[["alphabeta"]]],
+["textarea-end-6","<table><tr><td>alpha<textarea>beta</textarea x=unfinished",[["alphabeta"]]],
+["textarea-end-7","<table><tr><td>alpha<textarea>beta</textarea x=\"a>b\">tail",[["alphabetatail"]]],
+["textarea-end-8","<table><tr><td>alpha<textarea>beta</textarea x=bare>tail",[["alphabetatail"]]],
+["textarea-end-9","<table><tr><td>alpha<textarea>beta</textareaY>tail",[["alphabeta</textareaY>tail"]]],
+["title-end-0","<table><tr><td>alpha<title>beta</title",[["alphabeta</title"]]],
+["title-end-1","<table><tr><td>alpha<title>beta</title ",[["alphabeta"]]],
+["title-end-2","<table><tr><td>alpha<title>beta</title/",[["alphabeta"]]],
+["title-end-3","<table><tr><td>alpha<title>beta</title class",[["alphabeta"]]],
+["title-end-4","<table><tr><td>alpha<title>beta</title x=",[["alphabeta"]]],
+["title-end-5","<table><tr><td>alpha<title>beta</title x=\"unfinished",[["alphabeta"]]],
+["title-end-6","<table><tr><td>alpha<title>beta</title x=unfinished",[["alphabeta"]]],
+["title-end-7","<table><tr><td>alpha<title>beta</title x=\"a>b\">tail",[["alphabetatail"]]],
+["title-end-8","<table><tr><td>alpha<title>beta</title x=bare>tail",[["alphabetatail"]]],
+["title-end-9","<table><tr><td>alpha<title>beta</titleY>tail",[["alphabeta</titleY>tail"]]],
+["xmp-end-0","<table><tr><td>alpha<xmp>beta</xmp",[["alphabeta</xmp"]]],
+["xmp-end-1","<table><tr><td>alpha<xmp>beta</xmp ",[["alphabeta"]]],
+["xmp-end-2","<table><tr><td>alpha<xmp>beta</xmp/",[["alphabeta"]]],
+["xmp-end-3","<table><tr><td>alpha<xmp>beta</xmp class",[["alphabeta"]]],
+["xmp-end-4","<table><tr><td>alpha<xmp>beta</xmp x=",[["alphabeta"]]],
+["xmp-end-5","<table><tr><td>alpha<xmp>beta</xmp x=\"unfinished",[["alphabeta"]]],
+["xmp-end-6","<table><tr><td>alpha<xmp>beta</xmp x=unfinished",[["alphabeta"]]],
+["xmp-end-7","<table><tr><td>alpha<xmp>beta</xmp x=\"a>b\">tail",[["alphabetatail"]]],
+["xmp-end-8","<table><tr><td>alpha<xmp>beta</xmp x=bare>tail",[["alphabetatail"]]],
+["xmp-end-9","<table><tr><td>alpha<xmp>beta</xmpY>tail",[["alphabeta</xmpY>tail"]]],
+["line-0","<table><tr><td>A<textarea>\rté</textarea>Z</td><td>last</td></tr></table>",[["AtéZ","last"]]],
+["line-1","<table><tr><td>A<textarea>\r\nté</textarea>Z</td><td>last</td></tr></table>",[["AtéZ","last"]]],
+["line-2","<table><tr><td>A<textarea>\nté</textarea>Z</td><td>last</td></tr></table>",[["AtéZ","last"]]],
+["line-3","<table><tr><td>A<textarea>&#xA;té</textarea>Z</td><td>last</td></tr></table>",[["AtéZ","last"]]],
+["line-4","<table><tr><td>A<textarea>&#10;té</textarea>Z</td><td>last</td></tr></table>",[["AtéZ","last"]]],
+["line-5","<table><tr><td>A<textarea>&NewLine;té</textarea>Z</td><td>last</td></tr></table>",[["AtéZ","last"]]]
 ]"#;
 
+    // Chromium rows after TSV conversion, for cases where conversion changes the rows.
+    const CHROMIUM_TSV_OVERRIDES: &str = r#"{
+"empty-then-plain":null,
+"textarea-blank":[["a"],["b"]],
+"cell-textarea-windows":[["beforeX"],["Y"],["Zafter","last"]],
+"nest-textarea-windows":[["outerbeforeX"],["Y"],["Zafterend","beforeX"],["Y"],["Zafter","last"],["beforeX"],["Y"],["Zafter"]]
+}"#;
+
     #[test]
-    fn table_rows_match_chromium() {
+    fn table_rows_and_clipboard_paste_match_chromium() {
+        use crate::clipboard::read_table_area;
+        use serde_json::json;
+        use std::collections::HashMap;
+        use ui::ClipboardItem;
+
         let cases: Vec<(&str, String, Vec<Vec<String>>)> =
             serde_json::from_str(CHROMIUM_CASES).expect("Chromium table fixtures");
-        assert_eq!(cases.len(), 83);
-        for batch in [&cases[..43], &cases[43..]] {
-            let mismatches = batch
-                .iter()
-                .filter_map(|(name, html, expected)| {
-                    let actual = first_html_table_rows(html);
-                    (actual.as_ref() != Some(expected)).then_some((name, actual, expected))
-                })
-                .collect::<Vec<_>>();
-            eprintln!(
-                "Chromium table cases: {}/{}",
-                batch.len() - mismatches.len(),
-                batch.len()
+        let tsv_overrides: HashMap<&str, Option<Vec<Vec<String>>>> =
+            serde_json::from_str(CHROMIUM_TSV_OVERRIDES).expect("Chromium TSV fixtures");
+        assert_eq!(cases.len(), 119);
+        for (name, html, expected) in &cases {
+            assert_eq!(
+                first_html_table_rows(html).as_ref(),
+                Some(expected),
+                "{name}: HTML table rows"
             );
-            assert!(mismatches.is_empty(), "{mismatches:#?}");
+
+            let item = ClipboardItem::new_string_with_json_metadata(
+                String::new(),
+                json!({"text/html": html}),
+            );
+            let expected_tsv = tsv_overrides
+                .get(name)
+                .map_or(Some(expected), Option::as_ref);
+            assert_eq!(
+                read_table_area(&item).as_ref(),
+                expected_tsv,
+                "{name}: clipboard paste rows"
+            );
         }
+        eprintln!(
+            "Chromium HTML and clipboard paste cases: {0}/{0} each",
+            cases.len()
+        );
     }
 }
