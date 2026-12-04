@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod confirm_modal;
 pub mod doc_store;
 pub use affine_client::draft_store;
 pub mod editor_host;

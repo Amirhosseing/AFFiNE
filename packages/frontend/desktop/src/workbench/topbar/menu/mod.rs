@@ -15,7 +15,6 @@ use ui_tokens::icons;
 
 use super::{
     DesktopPalette, DesktopShellView, DocTarget, SPLIT_BREAKPOINT, backdrop, button,
-    button_with_hover,
     doc_link::{ShareUrlBase, build_share_doc_url},
     glyph, icon_button,
 };

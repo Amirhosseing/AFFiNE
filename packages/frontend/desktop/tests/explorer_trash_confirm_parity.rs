@@ -15,6 +15,7 @@ use ui::{
 use ui_tokens::ThemeMode;
 
 const PROMPT: &str = "desktop.trash_prompt";
+const PROMPT_CLOSE: &str = "desktop.trash_prompt.close";
 const PROMPT_BODY: &str = "desktop.trash_prompt.body";
 const PROMPT_DESCRIPTION: &str = "desktop.trash_prompt.description";
 const PROMPT_CANCEL: &str = "desktop.trash_prompt.cancel";
@@ -33,14 +34,21 @@ fn explorer_trash_prompt_traps_focus_and_dispatches_each_key_once() -> Result<()
             assert!(desktop.element(PROMPT_DELETE)?.focused, "{ignored}");
             assert!(!desktop.trashed(&doc)?, "{ignored}");
         }
-        for tab in ["tab", "shift-tab", "shift-tab", "tab"] {
-            let cancel = desktop.element(PROMPT_CANCEL)?.focused;
+        for (tab, next) in [
+            ("tab", PROMPT_CLOSE),
+            ("tab", PROMPT_CANCEL),
+            ("tab", PROMPT_DELETE),
+            ("shift-tab", PROMPT_CANCEL),
+            ("shift-tab", PROMPT_CLOSE),
+            ("shift-tab", PROMPT_DELETE),
+        ] {
             desktop.key(tab, false)?;
-            assert_eq!(desktop.element(PROMPT_CANCEL)?.focused, !cancel, "{tab}");
-            assert_eq!(desktop.element(PROMPT_DELETE)?.focused, cancel, "{tab}");
+            for id in [PROMPT_CLOSE, PROMPT_CANCEL, PROMPT_DELETE] {
+                assert_eq!(desktop.element(id)?.focused, id == next, "{tab} {id}");
+            }
         }
 
-        desktop.key("tab", false)?;
+        desktop.key("shift-tab", false)?;
         desktop.key(cancel_key, false)?;
         assert!(desktop.find(PROMPT)?.is_none());
         assert!(!desktop.trashed(&doc)?);
@@ -66,7 +74,7 @@ fn explorer_trash_prompt_returns_focus_to_the_selection_on_cancel() -> Result<()
         desktop.click(&format!("desktop.list.doc.{doc}"))?;
         desktop.click("desktop.explorer.trash")?;
         if cancel == "enter" {
-            desktop.key("tab", false)?;
+            desktop.key("shift-tab", false)?;
             assert!(desktop.element(PROMPT_CANCEL)?.focused);
         }
         desktop.key(cancel, false)?;
@@ -97,9 +105,14 @@ fn explorer_trash_prompt_blocks_delete_in_readonly_workspace() -> Result<()> {
             0,
         ));
     })?;
-    for key in ["tab", "shift-tab", "tab"] {
+    for (key, next) in [
+        ("tab", PROMPT_CLOSE),
+        ("tab", PROMPT_CANCEL),
+        ("shift-tab", PROMPT_CLOSE),
+        ("shift-tab", PROMPT_CANCEL),
+    ] {
         desktop.key(key, false)?;
-        assert!(desktop.element(PROMPT_CANCEL)?.focused, "{key}");
+        assert!(desktop.element(next)?.focused, "{key}");
         assert!(!desktop.element(PROMPT_DELETE)?.focused, "{key}");
     }
     desktop.click(PROMPT_DELETE)?;
@@ -121,7 +134,7 @@ fn explorer_trash_prompt_matches_confirm_modal_and_scrolls_only_the_body() -> Re
             let delete = desktop.element(PROMPT_DELETE)?.bounds;
             let body = desktop.element(PROMPT_BODY)?.bounds;
             let label = format!("{theme:?} {width}x{height}");
-            assert!(card.width <= 440.0, "{label}");
+            assert_eq!(card.width, ((width - 20) as f32).min(480.0), "{label}");
             assert!(
                 card.y >= 16.0 && card.bottom() <= height as f32 - 16.0,
                 "{label}"

@@ -21,6 +21,7 @@ const ROW_DELETE: &str = "desktop.trash.delete.doc-legacy-draft";
 const RESTORE: &str = "desktop.trash.footer.restore";
 const DELETE: &str = "desktop.trash.footer.delete";
 const CONFIRM: &str = "desktop.trash.confirm";
+const CLOSE: &str = "desktop.trash.confirm.close";
 const CANCEL: &str = "desktop.trash.confirm.cancel";
 const CONFIRM_DELETE: &str = "desktop.trash.confirm.delete";
 const BODY: &str = "desktop.trash.confirm.body";
@@ -48,14 +49,21 @@ fn trash_confirmation_traps_focus_and_dispatches_each_key_once() -> Result<()> {
             assert!(desktop.element(CONFIRM_DELETE)?.focused);
             assert!(desktop.has_doc()?);
         }
-        for tab in ["tab", "shift-tab", "shift-tab", "tab"] {
-            let cancel = desktop.element(CANCEL)?.focused;
+        for (tab, next) in [
+            ("tab", CLOSE),
+            ("tab", CANCEL),
+            ("tab", CONFIRM_DELETE),
+            ("shift-tab", CANCEL),
+            ("shift-tab", CLOSE),
+            ("shift-tab", CONFIRM_DELETE),
+        ] {
             desktop.key(tab, false)?;
-            assert_eq!(desktop.element(CANCEL)?.focused, !cancel);
-            assert_eq!(desktop.element(CONFIRM_DELETE)?.focused, cancel);
+            for id in [CLOSE, CANCEL, CONFIRM_DELETE] {
+                assert_eq!(desktop.element(id)?.focused, id == next, "{tab} {id}");
+            }
         }
 
-        desktop.key("tab", false)?;
+        desktop.key("shift-tab", false)?;
         desktop.key(cancel_key, false)?;
         assert!(desktop.find(CONFIRM)?.is_none());
         assert!(desktop.element(DELETE)?.focused);
@@ -95,10 +103,15 @@ fn trash_confirmation_restores_row_focus_and_blocks_delete_in_readonly_workspace
     })?;
     desktop.frame();
     assert!(desktop.element(CANCEL)?.focused);
-    for key in ["tab", "shift-tab"] {
+    for (key, next) in [
+        ("tab", CLOSE),
+        ("tab", CANCEL),
+        ("shift-tab", CLOSE),
+        ("shift-tab", CANCEL),
+    ] {
         desktop.key(key, false)?;
-        assert!(desktop.element(CANCEL)?.focused);
-        assert!(!desktop.element(CONFIRM_DELETE)?.focused);
+        assert!(desktop.element(next)?.focused, "{key}");
+        assert!(!desktop.element(CONFIRM_DELETE)?.focused, "{key}");
     }
     desktop.click(CONFIRM_DELETE)?;
     assert!(desktop.has_doc()?);
