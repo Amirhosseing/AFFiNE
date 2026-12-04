@@ -145,6 +145,23 @@ impl MobileWorkspaceBridge {
         Ok(changed)
     }
 
+    /// Persist the tag IDs of `doc_id` in `meta.pages` and mirror them into `MobileAppState`.
+    pub fn set_doc_tags(
+        &mut self,
+        state: &mut MobileAppState,
+        ws_id: &str,
+        doc_id: &str,
+        tags: Vec<String>,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        if ws_id != self.session.space_id() || !state.doc_by_id(doc_id).is_some_and(|d| !d.trashed)
+        {
+            return Ok(false);
+        }
+        self.session.set_document_tags(doc_id, &tags, now_ms)?;
+        Ok(state.set_doc_tags_scoped(ws_id, doc_id, tags))
+    }
+
     /// Persist a primary mode in `db$docProperties` and mirror into `MobileAppState`.
     pub fn set_doc_primary_mode(
         &mut self,

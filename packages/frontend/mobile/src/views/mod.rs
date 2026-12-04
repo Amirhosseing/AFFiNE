@@ -1,10 +1,14 @@
 //! L4 mobile shell GPU UI views (`MobileShellView`, 4-TabBar, routes, modal sheets,
 //! `Focusable` + `EntityInputHandler` for Search IME, and live `AccessibilityTree` publication).
 
+mod doc_info_sheet;
 mod drawer;
+mod experimental_sheet;
 mod explorer;
 mod explorer_rows;
+mod field_text;
 mod journal_conflicts;
+mod journal_date_strip;
 mod journals;
 mod page;
 mod page_directory;
@@ -17,7 +21,8 @@ mod sheet_actions;
 mod tabs;
 mod toc_sheet;
 
-pub(crate) use journals::{shift_iso_date, week_days_for_date};
+pub(crate) use doc_info_sheet::{doc_info_rows, doc_info_tag_id};
+pub(crate) use journals::{format_utc_ms, shift_iso_date, week_days_for_date};
 pub(super) use palette::{MobilePalette, palette_for};
 
 use std::{
@@ -38,12 +43,13 @@ use ui_kit::{BreadcrumbBarLayout, LogicalStyled, SafeArea, SafeAreaEdges};
 use ui_tokens::FONT_SANS;
 
 pub(super) use crate::a11y::{A11yBoundsMap, a11y_bounds_probe, a11y_bounds_probe_border};
+pub(super) use crate::state::utf16_to_byte;
 use crate::{
     a11y::{
         InMemoryPlatformAccessibility, MobileA11yAction, SafeAreaMetrics, apply_measured_bounds,
         build_accessibility_tree_with_layout, perform_a11y_action_with_layout,
     },
-    state::{MobileAppState, MobileRoute, MobileSheet},
+    state::{CaretMove, MobileAppState, MobileRoute, MobileSheet},
 };
 
 pub(super) trait MobileFlexExt: Styled {
@@ -239,69 +245,41 @@ impl MobileShellView {
         now.saturating_duration_since(origin).as_secs_f64() * 1000.0
     }
 
-    /// Control-key handler for `Search` (`Backspace`, `Delete`, `Escape`).
+    /// Control-key handler of the active text field (`Backspace`, `Delete`, `Escape`, caret
+    /// keys with `Shift` to extend, and `Cmd` / `Ctrl` + `A`).
     /// Printable character insertion flows exclusively through [`EntityInputHandler`] so
     /// physical keyboard events never duplicate characters on Web or native hosts.
-    fn handle_search_key_down(
+    fn handle_text_key_down(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.route != MobileRoute::Search {
+        let rtl = self.state.locale().direction().is_rtl();
+        let Some(mut field) = self.state.active_text_field() else {
             return;
-        }
+        };
+        let modifiers = &event.keystroke.modifiers;
+        let (back, forward) = if rtl {
+            ("right", "left")
+        } else {
+            ("left", "right")
+        };
         match event.keystroke.key.as_str() {
-            "backspace" => {
-                self.state.search_preedit = None;
-                let total = self.state.search_query.encode_utf16().count();
-                let start = self.state.search_selection.start.min(total);
-                let end = self.state.search_selection.end.min(total).max(start);
-                if end > start {
-                    let bs = utf16_to_byte(&self.state.search_query, start);
-                    let be = utf16_to_byte(&self.state.search_query, end);
-                    self.state.search_query.replace_range(bs..be, "");
-                    self.state.search_selection = start..start;
-                } else if start > 0 {
-                    let be = utf16_to_byte(&self.state.search_query, start);
-                    if let Some((prev_b, prev_ch)) =
-                        self.state.search_query[..be].char_indices().next_back()
-                    {
-                        self.state.search_query.replace_range(prev_b..be, "");
-                        let new_pos = start.saturating_sub(prev_ch.len_utf16());
-                        self.state.search_selection = new_pos..new_pos;
-                    }
-                }
-                cx.stop_propagation();
-                cx.notify();
+            "backspace" => field.delete(true),
+            "delete" => field.delete(false),
+            "escape" => *field.preedit = None,
+            "a" if modifiers.platform || modifiers.control => {
+                field.move_caret(CaretMove::All, false)
             }
-            "delete" => {
-                self.state.search_preedit = None;
-                let total = self.state.search_query.encode_utf16().count();
-                let start = self.state.search_selection.start.min(total);
-                let end = self.state.search_selection.end.min(total).max(start);
-                if end > start {
-                    let bs = utf16_to_byte(&self.state.search_query, start);
-                    let be = utf16_to_byte(&self.state.search_query, end);
-                    self.state.search_query.replace_range(bs..be, "");
-                    self.state.search_selection = start..start;
-                } else if start < total {
-                    let bs = utf16_to_byte(&self.state.search_query, start);
-                    if let Some(next_ch) = self.state.search_query[bs..].chars().next() {
-                        let be = bs + next_ch.len_utf8();
-                        self.state.search_query.replace_range(bs..be, "");
-                    }
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "escape" => {
-                self.state.search_preedit = None;
-                cx.stop_propagation();
-                cx.notify();
-            }
-            _ => {}
+            key if key == back => field.move_caret(CaretMove::Back, modifiers.shift),
+            key if key == forward => field.move_caret(CaretMove::Forward, modifiers.shift),
+            "home" => field.move_caret(CaretMove::Start, modifiers.shift),
+            "end" => field.move_caret(CaretMove::End, modifiers.shift),
+            _ => return,
         }
+        cx.stop_propagation();
+        cx.notify();
     }
 }
 
@@ -311,6 +289,7 @@ impl Focusable for MobileShellView {
     }
 }
 
+/// Platform text input of the `Search` query and the `WorkspaceDrawer` filter.
 impl EntityInputHandler for MobileShellView {
     fn text_for_range(
         &mut self,
@@ -319,13 +298,9 @@ impl EntityInputHandler for MobileShellView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let total = self.state.search_query.encode_utf16().count();
-        let s = range.start.min(total);
-        let e = range.end.min(total).max(s);
-        *adjusted_range = Some(s..e);
-        let bs = utf16_to_byte(&self.state.search_query, s);
-        let be = utf16_to_byte(&self.state.search_query, e);
-        Some(self.state.search_query[bs..be].to_string())
+        let (text, range) = self.state.active_text_field()?.text_for_range(range);
+        *adjusted_range = Some(range);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -334,13 +309,31 @@ impl EntityInputHandler for MobileShellView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let total = self.state.search_query.encode_utf16().count();
-        let start = self.state.search_selection.start.min(total);
-        let end = self.state.search_selection.end.min(total).max(start);
+        let field = self.state.active_text_field()?;
         Some(UTF16Selection {
-            range: start..end,
-            reversed: false,
+            range: field.selected_range(),
+            reversed: *field.reversed,
         })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut field) = self.state.active_text_field() {
+            field.select(range_utf16);
+            cx.notify();
+        }
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.state.active_text_field()?.len_utf16())
     }
 
     fn marked_text_range(
@@ -348,12 +341,18 @@ impl EntityInputHandler for MobileShellView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.state.search_preedit.clone()
+        if self.state.active_sheet == MobileSheet::WorkspaceDrawer {
+            self.state.drawer_filter_preedit.clone()
+        } else {
+            self.state.search_preedit.clone()
+        }
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.state.search_preedit = None;
-        cx.notify();
+        if let Some(field) = self.state.active_text_field() {
+            *field.preedit = None;
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -363,23 +362,10 @@ impl EntityInputHandler for MobileShellView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let total = self.state.search_query.encode_utf16().count();
-        let target = range
-            .or_else(|| self.state.search_preedit.take())
-            .unwrap_or_else(|| {
-                let s = self.state.search_selection.start.min(total);
-                let e = self.state.search_selection.end.min(total).max(s);
-                s..e
-            });
-        let start_u16 = target.start.min(total);
-        let end_u16 = target.end.min(total).max(start_u16);
-        let bs = utf16_to_byte(&self.state.search_query, start_u16);
-        let be = utf16_to_byte(&self.state.search_query, end_u16);
-        self.state.search_query.replace_range(bs..be, text);
-        let new_caret = start_u16 + text.encode_utf16().count();
-        self.state.search_selection = new_caret..new_caret;
-        self.state.search_preedit = None;
-        cx.notify();
+        if let Some(mut field) = self.state.active_text_field() {
+            field.replace(range, text);
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -390,31 +376,10 @@ impl EntityInputHandler for MobileShellView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let total = self.state.search_query.encode_utf16().count();
-        let target = range
-            .or_else(|| self.state.search_preedit.clone())
-            .unwrap_or_else(|| {
-                let s = self.state.search_selection.start.min(total);
-                let e = self.state.search_selection.end.min(total).max(s);
-                s..e
-            });
-        let start_u16 = target.start.min(total);
-        let end_u16 = target.end.min(total).max(start_u16);
-        let bs = utf16_to_byte(&self.state.search_query, start_u16);
-        let be = utf16_to_byte(&self.state.search_query, end_u16);
-        self.state.search_query.replace_range(bs..be, new_text);
-        let inserted_len = new_text.encode_utf16().count();
-        self.state.search_preedit = if inserted_len > 0 {
-            Some(start_u16..(start_u16 + inserted_len))
-        } else {
-            None
-        };
-        let sel = new_selected_range.map_or(
-            (start_u16 + inserted_len)..(start_u16 + inserted_len),
-            |r| (start_u16 + r.start)..(start_u16 + r.end),
-        );
-        self.state.search_selection = sel;
-        cx.notify();
+        if let Some(mut field) = self.state.active_text_field() {
+            field.replace_and_mark(range, new_text, new_selected_range);
+            cx.notify();
+        }
     }
 
     fn bounds_for_range(
@@ -425,11 +390,12 @@ impl EntityInputHandler for MobileShellView {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let char_w = 8.0 * self.state.font_scale.max(0.5);
+        let inset = self.state.active_text_field()?.text_inset;
         let origin_x: f32 = element_bounds.origin.x.into();
         let origin_y: f32 = element_bounds.origin.y.into();
         let max_w: f32 = element_bounds.size.width.into();
-        let x = (origin_x + 36.0 + (range_utf16.start as f32) * char_w)
-            .min(origin_x + (max_w - 48.0).max(36.0));
+        let x = (origin_x + inset + (range_utf16.start as f32) * char_w)
+            .min(origin_x + (max_w - 48.0).max(inset));
         let w = ((range_utf16.end.saturating_sub(range_utf16.start) as f32) * char_w).max(2.0);
         Some(Bounds::new(
             Point::new(px(x), px(origin_y + 12.0)),
@@ -443,10 +409,12 @@ impl EntityInputHandler for MobileShellView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let total = self.state.search_query.encode_utf16().count();
         let char_w = 8.0 * self.state.font_scale.max(0.5);
+        let field = self.state.active_text_field()?;
+        let total = field.text.encode_utf16().count();
         let px_x: f32 = point.x.into();
-        let rel = (px_x - 52.0).max(0.0);
+        // Both fields sit inside a 16 pt content inset.
+        let rel = (px_x - 16.0 - field.text_inset).max(0.0);
         Some(((rel / char_w).round() as usize).min(total))
     }
 }
@@ -540,9 +508,9 @@ impl Render for MobileShellView {
             )
             .into_any_element(),
             MobileRoute::Page(doc_id) => {
-                let editor_entity = self
-                    .page_editor
-                    .sync(&mut self.state, &doc_id, content_w, cx);
+                let editor_entity =
+                    self.page_editor
+                        .sync(&mut self.state, &doc_id, content_w, window, cx);
                 let (el, bc_layout) = page::render_page(
                     &mut self.state,
                     &doc_id,
@@ -601,7 +569,7 @@ impl Render for MobileShellView {
             .id("mobile.shell.root")
             .snapshot("mobile.shell.root", None)
             .track_focus(&self.search_focus)
-            .on_key_down(cx.listener(Self::handle_search_key_down))
+            .on_key_down(cx.listener(Self::handle_text_key_down))
             .size_full()
             .relative()
             .pt(safe.top)
@@ -659,6 +627,7 @@ impl Render for MobileShellView {
                 viewport_h,
                 sheet_snap.progress as f32,
                 sheet_snap.accepts_input,
+                (&self.search_focus, search_focused),
                 palette,
                 dir,
                 strings,
@@ -688,40 +657,5 @@ impl Render for MobileShellView {
         );
 
         root
-    }
-}
-
-/// Convert a UTF-16 offset to a UTF-8 boundary. Round up inside a surrogate pair.
-fn utf16_to_byte(text: &str, utf16_offset: usize) -> usize {
-    let mut units = 0usize;
-    for (byte_idx, ch) in text.char_indices() {
-        if units >= utf16_offset {
-            return byte_idx;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
-}
-
-#[cfg(test)]
-mod utf16_tests {
-    use super::utf16_to_byte;
-
-    #[test]
-    fn utf16_offsets_round_up_inside_surrogate_pairs() {
-        for (text, offsets) in [
-            ("A😀B", &[0, 1, 5, 5, 6, 6][..]),
-            ("😀", &[0, 4, 4, 4][..]),
-            ("é中", &[0, 2, 5, 5][..]),
-            ("", &[0, 0][..]),
-        ] {
-            for (offset, &expected) in offsets.iter().enumerate() {
-                assert_eq!(
-                    utf16_to_byte(text, offset),
-                    expected,
-                    "{text:?} at {offset}"
-                );
-            }
-        }
     }
 }

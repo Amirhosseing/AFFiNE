@@ -2,7 +2,9 @@
 //! dispatch, multi-workspace isolation, Explorer drill-down & ancestor breadcrumbs,
 //! `d0 -> cur` location pick + `Return to Trail`, Search focus + keyboard + IME commit,
 //! live frame-1 `published_a11y_tree` Dialog children + focus restoration, closing-sheet
-//! content retention & click-through, and compact `568x320` landscape sheet reachability.
+//! content retention & click-through, compact `568x320` landscape sheet reachability, editor
+//! write gates, `Experimental` and `View Info` sheets, the journal week strip, and the typed
+//! drawer filter.
 
 use std::{
     cell::RefCell,
@@ -489,9 +491,24 @@ fn compact_landscape_location_sheet_keeps_owner_locations_and_use_trail_reachabl
     );
 
     // Pick cur's own location, reopen sheet, and verify `Return to Trail` is mounted and >= 44x44.
+    // The compact menu scrolls its rows, so the reopen goes through the accessibility actions.
     t.click_id("mobile.sheet.loc.0");
     t.click_id("mobile.page.more_btn");
-    t.click_id("mobile.sheet.doc_action.location_trail");
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                assert!(v.perform_a11y_action(
+                    "mobile.sheet.doc_action.location_trail",
+                    MobileA11yAction::Activate,
+                    cx,
+                ));
+            })
+        })
+        .unwrap();
+    t.platform.run_until_parked();
+    t.platform.advance_clock(Duration::from_millis(400));
+    t.platform.run_until_parked();
+    t.headless_win.request_frame();
     let use_trail_bounds = t
         .app
         .update(|cx| {
@@ -2162,4 +2179,298 @@ fn journals_tab_publishes_conflict_row_and_opens_a_same_day_journal() {
         !t.has_element(conflict_id) && !published(),
         "a date with one journal or none has no conflict row"
     );
+}
+
+#[test]
+fn editor_gates_follow_the_readonly_toggle_and_the_edgeless_editing_flag() {
+    use playground::PlaygroundMode;
+
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    // `(page, database, edgeless)` read-only gates of the embedded editor.
+    let gates = |t: &TestApp| {
+        t.read(|v, cx| {
+            let pv = v.page_editor().expect("editor").read(cx);
+            (
+                pv.page_readonly(),
+                pv.database_readonly(),
+                pv.edgeless_readonly(),
+            )
+        })
+    };
+    assert_eq!(
+        gates(&t),
+        (false, false, true),
+        "an editable doc unlocks Database"
+    );
+    t.click_id("mobile.page.readonly_toggle");
+    assert_eq!(gates(&t), (true, true, true));
+    t.click_id("mobile.page.readonly_toggle");
+
+    t.click_id("mobile.page.back_btn");
+    t.click_id("mobile.home.settings_btn");
+    t.click_id("mobile.settings.row.experimental");
+    assert_eq!(
+        t.read(|v, _| v.state.active_sheet),
+        MobileSheet::Experimental
+    );
+    t.click_id("mobile.sheet.experimental.enable_mobile_edgeless_editing");
+    let (enabled, checked) = t.read(|v, _| {
+        (
+            v.state.settings.enable_mobile_edgeless_editing,
+            v.published_a11y_tree().nodes["mobile.sheet.experimental.enable_mobile_edgeless_editing"]
+                .state
+                .checked,
+        )
+    });
+    assert_eq!((enabled, checked), (true, Some(true)));
+    t.click_id("mobile.sheet.done_btn");
+    t.click_id("mobile.settings.back_btn");
+
+    t.click_id("mobile.home.doc.doc-arch");
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.mode.edgeless");
+    let mode = t.read(|v, cx| v.page_editor().expect("editor").read(cx).mode());
+    assert_eq!(mode, PlaygroundMode::Edgeless);
+    assert_eq!(
+        gates(&t),
+        (false, false, false),
+        "the flag unlocks Edgeless edits"
+    );
+    assert!(t.has_element("mobile.page.readonly_toggle"));
+    t.click_id("mobile.page.readonly_toggle");
+    assert_eq!(gates(&t), (true, true, true));
+}
+
+#[test]
+fn view_info_sheet_toggles_doc_tags_and_lists_times_and_link_counts() {
+    let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+    let ws = state.active_workspace_mut();
+    ws.doc_created_ms
+        .insert("doc-arch".into(), 1_763_712_000_000);
+    ws.doc_mut("doc-arch").expect("doc").updated_at_ms = 1_764_072_000_000;
+    let t = TestApp::launch_with_state(390, 844, state);
+    t.click_id("mobile.home.doc.doc-arch");
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.view_info");
+    assert_eq!(t.read(|v, _| v.state.active_sheet), MobileSheet::DocInfo);
+    let tags = |t: &TestApp| t.read(|v, _| v.state.doc_by_id("doc-arch").unwrap().tags.clone());
+    for expected in [vec!["rust", "mobile", "sync"], vec!["rust", "mobile"]] {
+        t.click_id("mobile.sheet.doc_info.tag.sync");
+        assert_eq!(tags(&t), expected);
+    }
+    t.click_id("mobile.sheet.doc_info.tag.rust");
+    assert_eq!(tags(&t), vec!["mobile"]);
+    let (names, rust_checked, errors) = t.read(|v, _| {
+        let tree = v.published_a11y_tree();
+        (
+            [
+                "mobile.sheet.doc_info.created",
+                "mobile.sheet.doc_info.updated",
+                "mobile.sheet.doc_info.backlinks",
+                "mobile.sheet.doc_info.outgoing_links",
+            ]
+            .map(|id| tree.nodes[id].name.clone()),
+            tree.nodes["mobile.sheet.doc_info.tag.rust"].state.checked,
+            validate_accessibility_tree(tree),
+        )
+    });
+    assert_eq!(
+        names,
+        [
+            "Created: 2025-11-21 08:00".to_string(),
+            "Updated: 2025-11-25 12:00".to_string(),
+            "Backlinks: 2".to_string(),
+            "Outgoing links: 0".to_string(),
+        ]
+    );
+    assert_eq!(rust_checked, Some(false));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn journal_strip_returns_to_today_and_opens_a_dated_journal_in_place_or_an_empty_day_on_the_journals_tab()
+ {
+    let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+    let ws = state.active_workspace_mut();
+    let mut monday = ws.doc("doc-journal").expect("journal").clone();
+    monday.id = "doc-journal-monday".into();
+    monday.journal_date = Some("2026-11-23".into());
+    ws.docs_mut().push(monday);
+    let t = TestApp::launch_with_state(390, 844, state);
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                v.state.open_doc("doc-journal", Origin::Journal);
+                cx.notify();
+            })
+        })
+        .unwrap();
+    let can_back = |t: &TestApp| t.read(|v, _| v.state.active_workspace().history.can_back());
+    let back_before = can_back(&t);
+    assert!(!t.has_element("mobile.page.journal_strip.today_btn"));
+
+    // Two weeks back from today's journal, `Today` returns the strip without navigating.
+    t.click_id("mobile.page.journal_strip.prev_btn");
+    t.click_id("mobile.page.journal_strip.prev_btn");
+    assert!(t.has_element("mobile.page.journal_strip.day.2026-11-09"));
+    let today_node = t.read(|v, _| {
+        v.published_a11y_tree()
+            .nodes
+            .contains_key("mobile.page.journal_strip.today_btn")
+    });
+    assert!(today_node);
+    t.click_id("mobile.page.journal_strip.today_btn");
+    assert!(t.has_element("mobile.page.journal_strip.day.2026-11-25"));
+    assert!(!t.has_element("mobile.page.journal_strip.today_btn"));
+    let route = t.read(|v, _| v.state.route.clone());
+    assert_eq!(route, MobileRoute::Page("doc-journal".into()));
+    assert_eq!(
+        can_back(&t),
+        back_before,
+        "returning the strip keeps the history"
+    );
+
+    t.click_id("mobile.page.journal_strip.day.2026-11-23");
+    let route = t.read(|v, _| v.state.route.clone());
+    assert_eq!(route, MobileRoute::Page("doc-journal-monday".into()));
+    assert_eq!(
+        can_back(&t),
+        back_before,
+        "the picked journal replaces the entry"
+    );
+    t.click_id("mobile.page.journal_strip.today_btn");
+    let route = t.read(|v, _| v.state.route.clone());
+    assert_eq!(route, MobileRoute::Page("doc-journal".into()));
+
+    t.click_id("mobile.page.journal_strip.prev_btn");
+    assert!(t.has_element("mobile.page.journal_strip.day.2026-11-16"));
+    t.click_id("mobile.page.journal_strip.next_btn");
+    t.click_id("mobile.page.journal_strip.day.2026-11-27");
+    let (route, date) =
+        t.read(|v, _| (v.state.route.clone(), v.state.selected_journal_date.clone()));
+    assert_eq!(
+        (route, date.as_str()),
+        (MobileRoute::Journals, "2026-11-27")
+    );
+}
+
+#[test]
+fn drawer_filter_takes_ime_text_moves_and_draws_the_caret_filters_rows_and_clears() {
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    t.click_id("mobile.page.drawer_btn");
+    t.click_id("mobile.drawer.filter_bar");
+    let key = |t: &TestApp, keystroke: &'static str| {
+        t.headless_win
+            .dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse(keystroke).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            }));
+        t.platform.run_until_parked();
+    };
+    let typed = |t: &TestApp, text: &'static str| {
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    v.replace_text_in_range(None, text, window, cx);
+                })
+            })
+            .unwrap();
+        t.platform.run_until_parked();
+    };
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, window, cx| {
+                v.replace_and_mark_text_in_range(None, "Sy", None, window, cx);
+                assert_eq!(v.marked_text_range(window, cx), Some(0..2));
+                v.replace_text_in_range(None, "Syc", window, cx);
+                assert_eq!(v.text_length_utf16(window, cx), Some(3));
+            })
+        })
+        .unwrap();
+    t.platform.run_until_parked();
+    assert!(!t.has_element("mobile.drawer.doc.doc-sync"));
+    let caret_x = |t: &TestApp| {
+        t.headless_win.request_frame();
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |_, window, _| {
+                    window.frame_snapshot().elements["mobile.drawer.filter_bar.caret"]
+                        .bounds
+                        .x
+                })
+            })
+            .unwrap()
+    };
+    let at_end = caret_x(&t);
+
+    // A typo fixed in place: `Left` then `n` turns `Syc` into `Sync`, and the caret is drawn
+    // where it inserts.
+    key(&t, "left");
+    assert!(caret_x(&t) < at_end, "the caret moves into the word");
+    typed(&t, "n");
+    assert_eq!(t.read(|v, _| v.state.drawer_filter.clone()), "Sync");
+    assert!(t.has_element("mobile.drawer.doc.doc-sync"));
+    assert!(!t.has_element("mobile.drawer.doc.doc-arch"));
+
+    // `End`, `Home`, then `Shift+Right`: each frame draws the field differently, as the caret
+    // moves to the start and the first character gets the selection highlight.
+    let field_pixels = |t: &TestApp| {
+        t.headless_win.request_frame();
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |_, window, _| {
+                    let b = window.frame_snapshot().elements["mobile.drawer.filter_bar"].bounds;
+                    let image = window.render_to_image().expect("render frame");
+                    let width = image.width() as usize;
+                    let raw = image.as_raw();
+                    let mut pixels = Vec::new();
+                    for y in b.y as usize..(b.y + b.height) as usize {
+                        let row = (y * width + b.x as usize) * 4;
+                        pixels.extend_from_slice(&raw[row..row + b.width as usize * 4]);
+                    }
+                    pixels
+                })
+            })
+            .unwrap()
+    };
+    let mut frames = Vec::new();
+    for k in ["end", "home", "shift-right"] {
+        key(&t, k);
+        frames.push(field_pixels(&t));
+    }
+    let selection = t.read(|v, _| v.state.drawer_filter_selection.clone());
+    assert_eq!(selection, 0..1);
+    for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+        assert_ne!(
+            frames[a], frames[b],
+            "frames {a} and {b} draw the same field"
+        );
+    }
+    key(&t, "end");
+
+    for (keys, text, filter) in [
+        (&["home", "shift-right"][..], "X", "Xync"),
+        (&["end", "backspace"][..], "", "Xyn"),
+        (&["cmd-a"][..], "Sync", "Sync"),
+    ] {
+        for k in keys {
+            key(&t, k);
+        }
+        if !text.is_empty() {
+            typed(&t, text);
+        }
+        assert_eq!(
+            t.read(|v, _| v.state.drawer_filter.clone()),
+            filter,
+            "{keys:?}"
+        );
+    }
+
+    t.click_id("mobile.drawer.filter_clear_btn");
+    let (filter, sheet) = t.read(|v, _| (v.state.drawer_filter.clone(), v.state.active_sheet));
+    assert_eq!((filter.as_str(), sheet), ("", MobileSheet::WorkspaceDrawer));
+    assert!(t.has_element("mobile.drawer.doc.doc-arch"));
 }

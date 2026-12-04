@@ -1,4 +1,4 @@
-//! Modal bottom-sheet accessibility tree builder (`LocationAndTrail`, `WorkspaceSelector`, `Backlinks`).
+//! Modal bottom-sheet accessibility tree builder (every `MobileSheet`, the drawer included).
 
 use std::collections::BTreeMap;
 
@@ -6,8 +6,12 @@ use affine_client::{
     AccessibilityBounds, AccessibilityNode, AccessibilityRole, AccessibilityState, ContextState,
 };
 
-use crate::state::{
-    DocAction, MobileAppState, MobileRoute, MobileSheet, TocEntry, VIEW_MODE_SWITCH,
+use crate::{
+    state::{
+        DocAction, ExperimentalFlag, MobileAppState, MobileRoute, MobileSheet, TocEntry,
+        VIEW_MODE_SWITCH,
+    },
+    views::{doc_info_rows, doc_info_tag_id},
 };
 
 use super::SafeAreaMetrics;
@@ -39,6 +43,8 @@ pub(super) fn insert_sheet_a11y_nodes(
     let mut intro_nodes: Vec<(String, AccessibilityRole, String, f32)> = Vec::new();
     let mut confirm_rows: Option<(String, String, String, String)> = None;
     let mut cols: Vec<Vec<(String, String, bool, f32)>> = Vec::new();
+    // Rows of `cols` that switch a setting on and off: their flag is `checked`.
+    let mut switch_rows = false;
     match state.active_sheet {
         MobileSheet::LocationAndTrail => {
             let derivation = state.derive_breadcrumb();
@@ -281,9 +287,63 @@ pub(super) fn insert_sheet_a11y_nodes(
                 ),
             ]);
         }
+        MobileSheet::Experimental => {
+            switch_rows = true;
+            cols.push(
+                ExperimentalFlag::ALL
+                    .iter()
+                    .map(|flag| {
+                        (
+                            flag.a11y_id(),
+                            flag.name(strings).to_string(),
+                            state.settings.flag(*flag),
+                            64.0,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        MobileSheet::DocInfo => {
+            let doc_id = state.page_doc_id().unwrap_or_default().to_string();
+            let (times, links) = doc_info_rows(state, &doc_id);
+            for (id, _, label, value) in times.into_iter().chain(links) {
+                intro_nodes.push((
+                    id.to_string(),
+                    AccessibilityRole::Region,
+                    format!("{label}: {value}"),
+                    44.0,
+                ));
+            }
+            switch_rows = true;
+            let doc_tags = state
+                .doc_by_id(&doc_id)
+                .map(|d| d.tags.clone())
+                .unwrap_or_default();
+            cols.push(
+                state
+                    .active_workspace()
+                    .tags
+                    .iter()
+                    .map(|(tag_id, name)| {
+                        (
+                            doc_info_tag_id(tag_id),
+                            name.clone(),
+                            doc_tags.contains(tag_id),
+                            44.0,
+                        )
+                    })
+                    .collect(),
+            );
+        }
         MobileSheet::WorkspaceDrawer => {
             let is_tablet = viewport_width >= 720.0 && !compact;
             let sections = state.drawer_sections();
+            intro_nodes.push((
+                "mobile.drawer.filter_bar".to_string(),
+                AccessibilityRole::TextField,
+                strings.drawer_filter_placeholder.to_string(),
+                44.0,
+            ));
             let mut items = vec![
                 (
                     "mobile.drawer.close_btn".to_string(),
@@ -304,6 +364,14 @@ pub(super) fn insert_sheet_a11y_nodes(
                     44.0,
                 ),
             ];
+            if !state.drawer_filter.is_empty() {
+                items.push((
+                    "mobile.drawer.filter_clear_btn".to_string(),
+                    strings.clear_label.to_string(),
+                    false,
+                    44.0,
+                ));
+            }
             if compact {
                 for (id, title) in sections.all_docs.iter().take(2) {
                     items.push((
@@ -429,6 +497,10 @@ pub(super) fn insert_sheet_a11y_nodes(
         intro_y += h;
     }
 
+    if let Some(field) = nodes.get_mut("mobile.drawer.filter_bar") {
+        field.value = Some(state.drawer_filter.clone());
+    }
+
     if let Some((cancel_id, cancel_name, confirm_id, confirm_name)) = confirm_rows {
         let btn_w = ((inner_w - 10.0) * 0.5).max(44.0);
         let btn_y =
@@ -489,7 +561,8 @@ pub(super) fn insert_sheet_a11y_nodes(
                     name,
                     value: None,
                     state: AccessibilityState {
-                        selected,
+                        selected: selected && !switch_rows,
+                        checked: switch_rows.then_some(selected),
                         ..AccessibilityState::default()
                     },
                     focused: false,
@@ -508,20 +581,7 @@ pub(super) fn insert_sheet_a11y_nodes(
     }
 
     let sheet_id = "app.sheet.dialog".to_string();
-    let sheet_name = match state.active_sheet {
-        MobileSheet::WorkspaceSelector => strings.switch_workspace,
-        MobileSheet::WorkspaceDrawer => strings.drawer_title,
-        MobileSheet::DocActions => strings.doc_actions_title,
-        MobileSheet::LocationAndTrail => strings.location_trail_title,
-        MobileSheet::Backlinks => strings.backlinks_label,
-        MobileSheet::ConfirmDeleteDoc => strings.confirm_delete_title,
-        MobileSheet::ConfirmTrashDoc => strings.confirm_trash_title,
-        MobileSheet::Toc => strings.toc_title,
-        MobileSheet::JournalConflicts | MobileSheet::JournalConflictOps => {
-            strings.journal_conflicts
-        }
-        MobileSheet::None => "",
-    };
+    let sheet_name = state.active_sheet.title(strings);
     nodes.insert(
         sheet_id.clone(),
         AccessibilityNode {

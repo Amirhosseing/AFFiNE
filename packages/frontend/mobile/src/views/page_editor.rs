@@ -16,7 +16,7 @@ use playground::{
     FormFactor, PlaygroundMode, PlaygroundOptions, PlaygroundTheme, PlaygroundView,
     room_client::DocState,
 };
-use ui::{Context, Entity, prelude::*};
+use ui::{Context, Entity, Window, prelude::*};
 use ui_tokens::ThemeMode;
 
 use super::page_directory::{
@@ -199,12 +199,30 @@ pub(super) fn load_doc_into_playground_state(
     doc_state.workspace = ws;
 }
 
+/// Write gates of the embedded editor: `page` gates Page text and Database edits, `edgeless`
+/// gates Edgeless authoring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct EditorGates {
+    pub page: bool,
+    pub edgeless: bool,
+}
+
+impl EditorGates {
+    fn for_doc(state: &MobileAppState, doc_id: &str) -> Self {
+        let page = state.page_readonly(doc_id);
+        Self {
+            page,
+            edgeless: page || !state.settings.enable_mobile_edgeless_editing,
+        }
+    }
+}
+
 /// Create the embedded `Entity<PlaygroundView>` configured for the mobile shell.
 pub(super) fn create_mobile_playground(
     theme: ThemeMode,
     viewport_w: f32,
     mode: PlaygroundMode,
-    readonly: bool,
+    gates: EditorGates,
     shared: Rc<RefCell<MobileDirShared>>,
     cx: &mut Context<super::MobileShellView>,
 ) -> Entity<PlaygroundView> {
@@ -220,9 +238,9 @@ pub(super) fn create_mobile_playground(
     };
     options.mode = mode;
     options.hide_chrome = true;
-    options.page_readonly = readonly;
-    options.edgeless_readonly = true;
-    options.database_readonly = true;
+    options.page_readonly = gates.page;
+    options.edgeless_readonly = gates.edgeless;
+    options.database_readonly = gates.page;
 
     let open_shared = shared.clone();
     cx.new(|cx| {
@@ -340,6 +358,8 @@ pub(super) struct EmbeddedPageEditor {
     dir_snapshot: Option<(String, u64, u64, crate::strings::MobileLocale)>,
     last_seen_view_sv: Vec<u8>,
     last_doc_rev: u64,
+    /// Gates last applied to the editor; `None` until the first sync of a new editor.
+    applied_gates: Option<EditorGates>,
     syncing: Rc<std::cell::Cell<bool>>,
     _observer: Option<ui::Subscription>,
 }
@@ -366,11 +386,12 @@ impl EmbeddedPageEditor {
         state: &mut MobileAppState,
         doc_id: &str,
         content_w: f32,
+        window: &mut Window,
         cx: &mut Context<super::MobileShellView>,
     ) -> Option<Entity<PlaygroundView>> {
         let resolved_theme = state.resolved_theme();
         state.doc_by_id(doc_id)?;
-        let readonly = state.page_readonly(doc_id);
+        let gates = EditorGates::for_doc(state, doc_id);
         let mode = match state.page_view_mode(doc_id) {
             DocMode::Page => PlaygroundMode::Page,
             DocMode::Edgeless => PlaygroundMode::Edgeless,
@@ -406,6 +427,7 @@ impl EmbeddedPageEditor {
             self.entity = None;
             self._observer = None;
             self.loaded_doc = None;
+            self.applied_gates = None;
             self.last_seen_view_sv.clear();
         }
 
@@ -416,7 +438,7 @@ impl EmbeddedPageEditor {
                 resolved_theme,
                 content_w,
                 mode,
-                readonly,
+                gates,
                 self.dir.clone(),
                 cx,
             );
@@ -500,7 +522,14 @@ impl EmbeddedPageEditor {
         let (doc_rev, next_sv) = entity.update(cx, |pv, cx| {
             pv.set_theme(pg_theme, cx);
             pv.set_mode_immediate(mode, cx);
-            pv.set_page_readonly(readonly, cx);
+            // A phone editor starts with Database edits gated, so the first sync applies the
+            // gates too. Each gate change leaves the editor in one consistent state.
+            if self.applied_gates != Some(gates) {
+                pv.set_page_readonly(gates.page, cx);
+                pv.set_readonly_immediate(gates.page, cx);
+                pv.set_edgeless_readonly(gates.edgeless, window, cx);
+                self.applied_gates = Some(gates);
+            }
             let crdt_update = ws.doc_crdt_updates().get(doc_id).map(Vec::as_slice);
             if switched_doc && let Some(doc) = ws.doc(doc_id) {
                 pv.edit_document(cx, |doc_state| {

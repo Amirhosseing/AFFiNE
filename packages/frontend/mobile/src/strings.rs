@@ -1,5 +1,6 @@
 //! Localized UI strings for `en`, `zh-Hans`, and `ar` (RTL) mobile shell views.
 
+use affine_client::WorkspaceSyncStatus;
 use ui::Direction;
 
 /// Supported showcase and audit locales for the mobile shell.
@@ -148,6 +149,18 @@ pub struct MobileStrings {
     pub no_locations_label: &'static str,
     pub today_btn_label: &'static str,
     pub sign_in_label: &'static str,
+    pub experimental_features: &'static str,
+    pub edgeless_editing_name: &'static str,
+    pub edgeless_editing_description: &'static str,
+    pub view_info: &'static str,
+    pub doc_info_created: &'static str,
+    pub doc_info_updated: &'static str,
+    pub outgoing_links: &'static str,
+    pub storage_local: &'static str,
+    pub storage_cloud: &'static str,
+    pub clear_label: &'static str,
+    pub prev_week_label: &'static str,
+    pub next_week_label: &'static str,
 }
 
 impl MobileStrings {
@@ -159,11 +172,34 @@ impl MobileStrings {
         }
     }
 
-    pub fn flags_count(&self, locale: MobileLocale, count: usize) -> String {
+    pub fn flags_enabled(&self, locale: MobileLocale, enabled: usize, total: usize) -> String {
         match locale {
-            MobileLocale::En | MobileLocale::RtlFallback => format!("{count} flags"),
-            MobileLocale::ZhHans => format!("{count} 项开关"),
-            MobileLocale::Ar => format!("{count} خيارات"),
+            MobileLocale::En | MobileLocale::RtlFallback => format!("{enabled} of {total} on"),
+            MobileLocale::ZhHans => format!("已开启 {enabled}/{total}"),
+            MobileLocale::Ar => format!("{enabled} من {total} مفعّلة"),
+        }
+    }
+
+    /// Label of a workspace sync status, with the count of local updates still to push.
+    pub fn sync_status_label(&self, status: WorkspaceSyncStatus) -> String {
+        let (label, pending) = match status {
+            WorkspaceSyncStatus::Synced => (self.sync_synced, 0),
+            WorkspaceSyncStatus::Syncing { pending_updates } => {
+                (self.sync_syncing, pending_updates)
+            }
+            WorkspaceSyncStatus::Connecting => (self.sync_connecting, 0),
+            WorkspaceSyncStatus::ReconnectScheduled {
+                pending_updates, ..
+            } => (self.sync_offline, pending_updates),
+            WorkspaceSyncStatus::Offline => (self.sync_offline, 0),
+            WorkspaceSyncStatus::AuthRequired | WorkspaceSyncStatus::PermissionRevoked => {
+                (self.sync_auth_required, 0)
+            }
+        };
+        if pending > 0 {
+            format!("{label} ({pending})")
+        } else {
+            label.to_string()
         }
     }
 
@@ -348,6 +384,18 @@ const EN_STRINGS: MobileStrings = MobileStrings {
     no_locations_label: "Not filed in any folder",
     today_btn_label: "Today",
     sign_in_label: "Sign in",
+    experimental_features: "Experimental features",
+    edgeless_editing_name: "Enable Edgeless Editing",
+    edgeless_editing_description: "Once enabled, users can edit edgeless canvas.",
+    view_info: "View Info",
+    doc_info_created: "Created",
+    doc_info_updated: "Updated",
+    outgoing_links: "Outgoing links",
+    storage_local: "On this device",
+    storage_cloud: "Cloud",
+    clear_label: "Clear",
+    prev_week_label: "Previous week",
+    next_week_label: "Next week",
 };
 
 const ZH_STRINGS: MobileStrings = MobileStrings {
@@ -447,6 +495,18 @@ const ZH_STRINGS: MobileStrings = MobileStrings {
     no_locations_label: "尚未归入文件夹",
     today_btn_label: "今天",
     sign_in_label: "登录",
+    experimental_features: "实验性功能",
+    edgeless_editing_name: "启用无界编辑",
+    edgeless_editing_description: "一旦启用，用户就可以编辑无界。",
+    view_info: "查看信息",
+    doc_info_created: "创建",
+    doc_info_updated: "更新",
+    outgoing_links: "外链",
+    storage_local: "本机",
+    storage_cloud: "云端",
+    clear_label: "清除",
+    prev_week_label: "上一周",
+    next_week_label: "下一周",
 };
 
 const AR_STRINGS: MobileStrings = MobileStrings {
@@ -546,4 +606,16 @@ const AR_STRINGS: MobileStrings = MobileStrings {
     no_locations_label: "غير مصنف في مجلد",
     today_btn_label: "اليوم",
     sign_in_label: "تسجيل الدخول",
+    experimental_features: "الميزات التجريبية",
+    edgeless_editing_name: "تفعيل التحرير بدون حدود",
+    edgeless_editing_description: "بمجرد التفعيل، يمكن للمستخدمين تحرير اللوحة بدون حدود.",
+    view_info: "عرض المعلومات",
+    doc_info_created: "تم الإنشاء",
+    doc_info_updated: "تم التحديث",
+    outgoing_links: "الروابط الصادرة",
+    storage_local: "على هذا الجهاز",
+    storage_cloud: "السحابة",
+    clear_label: "مسح",
+    prev_week_label: "الأسبوع السابق",
+    next_week_label: "الأسبوع التالي",
 };

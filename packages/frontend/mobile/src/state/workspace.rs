@@ -93,6 +93,8 @@ pub struct WorkspaceData {
     pub collapsed_folders: BTreeSet<String>,
     /// Authoritative Yjs V1 CRDT state bytes per document id (single persistence/reload source of truth).
     pub(crate) doc_crdt_updates: BTreeMap<String, Vec<u8>>,
+    /// Creation time in Unix milliseconds per document id, where the workspace records one.
+    pub doc_created_ms: BTreeMap<String, i64>,
     pub(crate) revisions: DocRevisions,
     pub(crate) derived: DerivedCache,
 }

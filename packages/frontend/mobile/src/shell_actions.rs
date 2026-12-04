@@ -369,6 +369,38 @@ impl MobileShellView {
         self.state.set_doc_primary_mode_scoped(ws_id, doc_id, mode)
     }
 
+    /// Single authoritative UI entry point for adding a workspace tag to a document, or removing
+    /// it when the document has it.
+    pub fn toggle_doc_tag_action(
+        &mut self,
+        ws_id: &str,
+        doc_id: &str,
+        tag_id: &str,
+        now_ms: f64,
+    ) -> bool {
+        let Some(tags) = self.state.toggled_doc_tags(doc_id, tag_id) else {
+            return false;
+        };
+        if let Some(shared) = &self.workspace_bridge {
+            let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
+            return match bridge.set_doc_tags(
+                &mut self.state,
+                ws_id,
+                doc_id,
+                tags,
+                now_ms.max(1.0) as i64,
+            ) {
+                Ok(changed) => changed,
+                Err(_) => {
+                    self.state
+                        .set_sync_status(affine_client::WorkspaceSyncStatus::Offline);
+                    false
+                }
+            };
+        }
+        self.state.set_doc_tags_scoped(ws_id, doc_id, tags)
+    }
+
     /// Single authoritative UI entry point for removing a document's journal date.
     pub fn remove_journal_date_action(&mut self, ws_id: &str, doc_id: &str, now_ms: f64) -> bool {
         if let Some(shared) = &self.workspace_bridge {
@@ -457,6 +489,23 @@ impl MobileShellView {
                 let doc_id = self.state.journal_conflict_target()?.to_string();
                 self.state.close_sheet(now_ms);
                 Some(self.remove_journal_date_action(&ws_id, &doc_id, now_ms))
+            }
+            _ if node_id.starts_with("mobile.sheet.doc_info.tag.")
+                && self.state.active_sheet == crate::state::MobileSheet::DocInfo =>
+            {
+                let tag_id = node_id.strip_prefix("mobile.sheet.doc_info.tag.")?;
+                if !self
+                    .state
+                    .active_workspace()
+                    .tags
+                    .iter()
+                    .any(|(id, _)| id == tag_id)
+                {
+                    return Some(false);
+                }
+                let ws_id = self.state.active_workspace_id().to_string();
+                let doc_id = self.state.page_doc_id()?.to_string();
+                Some(self.toggle_doc_tag_action(&ws_id, &doc_id, tag_id, now_ms))
             }
             _ if node_id.starts_with("app.sheet.trash_confirm.")
                 && self.state.active_sheet == crate::state::MobileSheet::ConfirmTrashDoc =>

@@ -98,6 +98,7 @@ pub(super) fn render_doc_actions_content(
             DocAction::DefaultMode(DocMode::Page) => icons::PAGE,
             DocAction::Favorite { favorited: true } => icons::FAVORITED,
             DocAction::Favorite { favorited: false } => icons::FAVORITE,
+            DocAction::ViewInfo => icons::INFORMATION,
             DocAction::LocationTrail => icons::FOLDER,
             DocAction::Toc => icons::TOC,
             DocAction::JournalConflicts => icons::TODAY,
@@ -128,6 +129,11 @@ pub(super) fn render_doc_actions_content(
                         this.toggle_favorite_action(&ws_id, &doc_id, t);
                         this.state.close_sheet(t);
                     }
+                    DocAction::ViewInfo => this.state.open_sheet_from(
+                        MobileSheet::DocInfo,
+                        Some("mobile.page.more_btn"),
+                        t,
+                    ),
                     DocAction::LocationTrail => this.state.open_sheet_from(
                         MobileSheet::LocationAndTrail,
                         Some("mobile.page.more_btn"),

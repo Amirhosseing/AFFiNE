@@ -31,9 +31,9 @@ pub use a11y::{
 };
 pub use showcase::seed_showcase_state;
 pub use state::{
-    BackOutcome, MobileAppState, MobileBackCoordinator, MobileCollection, MobileDocBlock,
-    MobileDocRecord, MobileRoute, MobileSheet, MobileTab, SettingRowInteraction, SettingsGroupId,
-    SettingsState, ThemePreference, WorkStats, WorkspaceData, WorkspaceSummary,
+    BackOutcome, ExperimentalFlag, MobileAppState, MobileBackCoordinator, MobileCollection,
+    MobileDocBlock, MobileDocRecord, MobileRoute, MobileSheet, MobileTab, SettingRowInteraction,
+    SettingsGroupId, SettingsState, ThemePreference, WorkStats, WorkspaceData, WorkspaceSummary,
 };
 pub use state_ops::{decode_scoped_doc_target, encode_scoped_doc_target};
 pub use strings::{MobileLocale, MobileStrings};

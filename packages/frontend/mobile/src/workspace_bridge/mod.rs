@@ -373,10 +373,20 @@ impl MobileWorkspaceBridge {
         {
             return;
         }
-        let (persisted_pages, journals, favorites, edgeless) = {
+        let (persisted_pages, journals, favorites, edgeless, tags) = {
             let dir = self.session.directory().lock_directory();
             let db = dir.db();
             let pages = db.root().list_pages().unwrap_or_default();
+            // The tag options of `meta.properties.tags` are the only tags a document can carry.
+            let tags: Vec<(String, String)> = db
+                .root()
+                .navigation_tags()
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tag| (tag.id, tag.name))
+                .collect();
             let prop_rows = db
                 .db_table(WorkspaceDbTableName::DocProperties)
                 .and_then(|table| table.list_rows::<DocPropertiesRow>().ok())
@@ -400,7 +410,7 @@ impl MobileWorkspaceBridge {
                     favorites.insert(row.id);
                 }
             }
-            (pages, journals, favorites, edgeless)
+            (pages, journals, favorites, edgeless, tags)
         };
         let persisted_ids: HashSet<String> = persisted_pages.iter().map(|p| p.id.clone()).collect();
         let ws_id = state.active_workspace_id().to_string();
@@ -436,9 +446,14 @@ impl MobileWorkspaceBridge {
             }
         }
         let ws = state.active_workspace_mut();
+        if ws.tags != tags {
+            ws.tags = tags;
+        }
         let mut added = Vec::new();
         for page in persisted_pages {
             let updated_at_ms = page.updated_date_ms.unwrap_or(page.create_date_ms);
+            ws.doc_created_ms
+                .insert(page.id.clone(), page.create_date_ms);
             let journal_date = journals.get(&page.id).cloned();
             let is_favorite = favorites.contains(&page.id);
             let primary_mode = if edgeless.contains(&page.id) {

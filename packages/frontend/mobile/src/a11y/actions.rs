@@ -383,14 +383,6 @@ pub(crate) fn perform_a11y_action_with_layout(
             state.open_settings();
             true
         }
-        "mobile.settings.group.1" => {
-            state.open_sheet_from(
-                MobileSheet::WorkspaceSelector,
-                Some("mobile.settings.group.1"),
-                now_ms,
-            );
-            true
-        }
         "mobile.search.clear_btn" => {
             state.search_query.clear();
             state.search_preedit = None;
@@ -468,7 +460,17 @@ pub(crate) fn perform_a11y_action_with_layout(
             else {
                 return false;
             };
-            state.activate_setting(group)
+            state.activate_setting(group, now_ms)
+        }
+        "mobile.page.journal_strip.prev_btn" => state.shift_journal_strip(-1),
+        "mobile.page.journal_strip.next_btn" => state.shift_journal_strip(1),
+        "mobile.page.journal_strip.today_btn" => {
+            let today = state.today_date.clone();
+            state.open_journal_date(&today, now_ms)
+        }
+        _ if node_id.starts_with("mobile.page.journal_strip.day.") => {
+            let date = node_id["mobile.page.journal_strip.day.".len()..].to_string();
+            state.open_journal_date(&date, now_ms)
         }
         _ if node_id.starts_with("mobile.journals.day.") => {
             let date = &node_id["mobile.journals.day.".len()..];

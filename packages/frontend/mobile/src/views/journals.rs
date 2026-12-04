@@ -471,6 +471,18 @@ pub(crate) fn week_days_for_date(iso_date: &str) -> Vec<(&'static str, String, S
         .collect()
 }
 
+/// Format Unix milliseconds as a UTC `YYYY-MM-DD HH:MM` date and time.
+pub(crate) fn format_utc_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let day_secs = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        day_secs / 3600,
+        day_secs % 3600 / 60
+    )
+}
+
 fn parse_iso_date(s: &str) -> Option<(i32, u32, u32)> {
     let mut parts = s.split('-');
     let y: i32 = parts.next()?.parse().ok()?;
@@ -524,5 +536,17 @@ mod tests {
         assert_eq!(leap[4], ("F", "1".to_string(), "2024-03-01".to_string()));
         assert_eq!(shift_iso_date("2024-02-29", 7), "2024-03-07");
         assert_eq!(shift_iso_date("2024-03-01", -7), "2024-02-23");
+    }
+
+    #[test]
+    fn utc_milliseconds_format_as_date_and_minute() {
+        for (ms, text) in [
+            (0, "1970-01-01 00:00"),
+            (1_764_072_000_000, "2025-11-25 12:00"),
+            (1_709_208_059_999, "2024-02-29 12:00"),
+            (-1, "1969-12-31 23:59"),
+        ] {
+            assert_eq!(format_utc_ms(ms), text, "{ms}");
+        }
     }
 }

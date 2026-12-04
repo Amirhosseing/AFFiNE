@@ -2,7 +2,9 @@
 
 use affine_client::{BreadcrumbAction, ContextState, LocationChoice, Origin};
 
-use crate::state::{DocAction, MobileAppState, MobileRoute, MobileSheet, VIEW_MODE_SWITCH};
+use crate::state::{
+    DocAction, ExperimentalFlag, MobileAppState, MobileRoute, MobileSheet, VIEW_MODE_SWITCH,
+};
 
 pub(super) fn perform_sheet_a11y_action(
     state: &mut MobileAppState,
@@ -171,8 +173,12 @@ pub(super) fn perform_sheet_a11y_action(
                     state.close_sheet(now_ms);
                     ok
                 }
-                DocAction::LocationTrail | DocAction::Toc | DocAction::JournalConflicts => {
+                DocAction::ViewInfo
+                | DocAction::LocationTrail
+                | DocAction::Toc
+                | DocAction::JournalConflicts => {
                     let sheet = match action {
+                        DocAction::ViewInfo => MobileSheet::DocInfo,
                         DocAction::LocationTrail => MobileSheet::LocationAndTrail,
                         DocAction::Toc => MobileSheet::Toc,
                         _ => MobileSheet::JournalConflicts,
@@ -182,6 +188,36 @@ pub(super) fn perform_sheet_a11y_action(
                 }
                 DocAction::Trash => state.move_doc_to_trash_scoped(&ws_id, &doc_id, now_ms),
             }
+        }
+        MobileSheet::Experimental => {
+            let Some(flag) = ExperimentalFlag::ALL
+                .into_iter()
+                .find(|f| f.a11y_id() == node_id)
+            else {
+                return false;
+            };
+            state.toggle_experimental_flag(flag);
+            true
+        }
+        MobileSheet::DocInfo => {
+            let ws_id = state.active_workspace_id().to_string();
+            let Some(doc_id) = state.page_doc_id().map(str::to_string) else {
+                return false;
+            };
+            let Some(tags) = node_id
+                .strip_prefix("mobile.sheet.doc_info.tag.")
+                .filter(|tag| {
+                    state
+                        .active_workspace()
+                        .tags
+                        .iter()
+                        .any(|(id, _)| id == tag)
+                })
+                .and_then(|tag| state.toggled_doc_tags(&doc_id, tag))
+            else {
+                return false;
+            };
+            state.set_doc_tags_scoped(&ws_id, &doc_id, tags)
         }
         MobileSheet::Toc => {
             let Some(entry) = node_id
@@ -284,6 +320,12 @@ pub(super) fn perform_sheet_a11y_action(
                 state.close_sheet(now_ms);
                 state.create_doc(None, now_ms);
                 true
+            }
+            "mobile.drawer.filter_bar" => true,
+            "mobile.drawer.filter_clear_btn" => {
+                let had_filter = !state.drawer_filter.is_empty();
+                state.set_drawer_filter("");
+                had_filter
             }
             _ => {
                 let doc_id = node_id

@@ -1,11 +1,11 @@
 //! iOS 27 multi-document workspace drawer (`pane_corner = 38pt`, fixed short title,
 //! `44×44pt` concentric circular liquid-glass close control, workspace identity + sync card,
-//! live document filter, Favorites, Recent Documents, All Docs list, and New Document action).
+//! live typed document filter, Favorites, Recent Documents, All Docs list, and New Document action).
 
 use affine_client::WorkspaceSyncStatus;
 use ui::{
-    Context, Direction, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    Context, Direction, ElementInputHandler, FocusHandle, Hsla, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, canvas, div, px, svg,
 };
 use ui_kit::LogicalStyled;
 use ui_tokens::icons;
@@ -16,57 +16,29 @@ use crate::{
 };
 
 use super::{
-    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
+    field_text::{FieldText, field_text},
+    row_dir,
 };
 
-/// Format the localized sync status badge label and indicator color.
-pub(super) fn sync_status_badge(
+/// Localized sync status badge label and its foreground and background colors.
+fn sync_status_badge(
     status: WorkspaceSyncStatus,
     strings: &'static MobileStrings,
     palette: MobilePalette,
 ) -> (String, Hsla, Hsla) {
-    match status {
-        WorkspaceSyncStatus::Synced => (
-            strings.sync_synced.to_string(),
-            palette.accent,
-            palette.accent_soft,
-        ),
-        WorkspaceSyncStatus::Syncing { pending_updates } => (
-            if pending_updates > 0 {
-                format!("{} ({pending_updates})", strings.sync_syncing)
-            } else {
-                strings.sync_syncing.to_string()
-            },
-            palette.accent,
-            palette.accent_soft,
-        ),
-        WorkspaceSyncStatus::Connecting => (
-            strings.sync_connecting.to_string(),
-            palette.text_secondary,
-            palette.bg_pill,
-        ),
-        WorkspaceSyncStatus::ReconnectScheduled {
-            pending_updates, ..
-        } => (
-            if pending_updates > 0 {
-                format!("{} ({pending_updates})", strings.sync_offline)
-            } else {
-                strings.sync_offline.to_string()
-            },
-            palette.text_secondary,
-            palette.bg_pill,
-        ),
-        WorkspaceSyncStatus::Offline => (
-            strings.sync_offline.to_string(),
-            palette.text_secondary,
-            palette.bg_pill,
-        ),
-        WorkspaceSyncStatus::AuthRequired | WorkspaceSyncStatus::PermissionRevoked => (
-            strings.sync_auth_required.to_string(),
-            palette.danger,
-            palette.danger_soft,
-        ),
-    }
+    let (fg, bg) = match status {
+        WorkspaceSyncStatus::Synced | WorkspaceSyncStatus::Syncing { .. } => {
+            (palette.accent, palette.accent_soft)
+        }
+        WorkspaceSyncStatus::Connecting
+        | WorkspaceSyncStatus::ReconnectScheduled { .. }
+        | WorkspaceSyncStatus::Offline => (palette.text_secondary, palette.bg_pill),
+        WorkspaceSyncStatus::AuthRequired | WorkspaceSyncStatus::PermissionRevoked => {
+            (palette.danger, palette.danger_soft)
+        }
+    };
+    (strings.sync_status_label(status), fg, bg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,6 +48,7 @@ pub(super) fn render_workspace_drawer(
     viewport_h: f32,
     progress: f32,
     accepts_input: bool,
+    (text_focus, focused): (&FocusHandle, bool),
     palette: MobilePalette,
     dir: Direction,
     strings: &'static MobileStrings,
@@ -227,47 +200,18 @@ pub(super) fn render_workspace_drawer(
         )
         .child(switch_ws_btn);
 
-    // Search filter display bar + New Document action row.
-    let filter_text = if state.drawer_filter.is_empty() {
-        strings.drawer_filter_placeholder.to_string()
-    } else {
-        state.drawer_filter.clone()
-    };
-    let filter_color = if state.drawer_filter.is_empty() {
-        palette.text_subtle
-    } else {
-        palette.text_primary
-    };
-    let filter_bar = row_dir(dir)
-        .id("mobile.drawer.filter_bar")
-        .snapshot("mobile.drawer.filter_bar", Some("mobile.sheet.panel"))
-        .flex_1()
-        .min_w(px(0.0))
-        .h(px(44.0))
-        .px(px(12.0))
-        .rounded(px(14.0))
-        .bg(palette.bg_canvas)
-        .border_1()
-        .border_color(palette.border)
-        .gap(px(8.0))
-        .overflow_hidden()
-        .child(
-            svg()
-                .data(icons::SEARCH.svg.as_bytes())
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(palette.text_muted),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(13.0))
-                .text_color(filter_color)
-                .align_start_for(dir)
-                .overflow_hidden()
-                .child(filter_text),
-        );
+    // Live filter field + New Document action row.
+    let filter_bar = render_filter_field(
+        state,
+        accepts_input,
+        text_focus,
+        focused,
+        palette,
+        dir,
+        strings,
+        a11y_bounds,
+        cx,
+    );
 
     let mut new_doc_btn = row_dir(dir)
         .id("mobile.drawer.new_doc_btn")
@@ -466,6 +410,9 @@ pub(super) fn render_workspace_drawer(
 
     if is_tablet {
         panel = panel.w(px(360.0)).h(px((viewport_h - 32.0).max(260.0)));
+    } else if compact {
+        // A short landscape drawer spends no height on the grabber.
+        panel = panel.w_full().max_h(px((viewport_h - 24.0).max(180.0)));
     } else {
         panel = panel
             .w_full()
@@ -506,4 +453,122 @@ pub(super) fn render_workspace_drawer(
         }));
     }
     backdrop
+}
+
+/// The drawer filter: a text field that filters the document groups as the user types, with a
+/// clear button while it holds text.
+#[allow(clippy::too_many_arguments)]
+fn render_filter_field(
+    state: &MobileAppState,
+    accepts_input: bool,
+    text_focus: &FocusHandle,
+    focused: bool,
+    palette: MobilePalette,
+    dir: Direction,
+    strings: &'static MobileStrings,
+    a11y_bounds: &A11yBoundsMap,
+    cx: &mut Context<MobileShellView>,
+) -> ui::Stateful<ui::Div> {
+    let filter = &state.drawer_filter;
+    let text = field_text(
+        FieldText {
+            id: "mobile.drawer.filter_bar",
+            text: filter,
+            selection: state.drawer_filter_selection.clone(),
+            reversed: state.drawer_filter_reversed,
+            preedit: state.drawer_filter_preedit.clone(),
+            placeholder: strings.drawer_filter_placeholder,
+            focused,
+            text_size: 13.0,
+        },
+        palette,
+        dir,
+    );
+
+    let mut field = row_dir(dir)
+        .id("mobile.drawer.filter_bar")
+        .snapshot("mobile.drawer.filter_bar", Some("mobile.sheet.panel"))
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(44.0))
+        .ps(px(12.0), dir)
+        .pe(px(if filter.is_empty() { 12.0 } else { 0.0 }), dir)
+        .rounded(px(14.0))
+        .bg(if focused {
+            palette.accent_soft
+        } else {
+            palette.bg_pill
+        })
+        .gap(px(8.0))
+        .overflow_hidden()
+        .child(a11y_bounds_probe(
+            "mobile.drawer.filter_bar",
+            a11y_bounds.clone(),
+        ))
+        .child(
+            svg()
+                .data(icons::SEARCH.svg.as_bytes())
+                .mirror_in_rtl(true)
+                .w(px(15.0))
+                .h(px(15.0))
+                .flex_shrink(0.0)
+                .text_color(palette.text_muted),
+        )
+        .child(text);
+    if accepts_input {
+        let entity = cx.entity();
+        let handle = text_focus.clone();
+        field = field
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.search_focus, cx);
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &handle,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+    }
+    if !filter.is_empty() {
+        let mut clear = div()
+            .id("mobile.drawer.filter_clear_btn")
+            .snapshot("mobile.drawer.filter_clear_btn", Some("mobile.sheet.panel"))
+            .relative()
+            .w(px(44.0))
+            .h(px(44.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(a11y_bounds_probe(
+                "mobile.drawer.filter_clear_btn",
+                a11y_bounds.clone(),
+            ))
+            .child(
+                svg()
+                    .data(icons::CLOSE.svg.as_bytes())
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .text_color(palette.text_secondary),
+            );
+        if accepts_input {
+            clear = clear.on_click(cx.listener(|this, _, _, cx| {
+                this.state.set_drawer_filter("");
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        }
+        field = field.child(clear);
+    }
+    field
 }

@@ -1,5 +1,5 @@
-//! Mobile `Search` tab screen with UTF-16 highlight span rendering, focus caret,
-//! IME preedit underline, matched tag badges, vertical scroll, and clear button.
+//! Mobile `Search` tab screen with UTF-16 highlight span rendering, the shared field line (caret,
+//! selection, IME preedit underline), matched tag badges, vertical scroll, and clear button.
 
 use affine_client::{DirectKind, Origin};
 use ui::{
@@ -12,8 +12,9 @@ use ui_tokens::icons;
 use crate::{state::MobileAppState, strings::MobileStrings};
 
 use super::{
-    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe, row_dir,
-    utf16_to_byte,
+    A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
+    field_text::{FieldText, field_text},
+    row_dir, utf16_to_byte,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -31,86 +32,20 @@ pub(super) fn render_search(
     let hits = state.search_hits();
     let search_entity = cx.entity();
 
-    let mut input_text = row_dir(dir)
-        .flex_1()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .gap(px(1.0));
-    if state.search_query.is_empty() {
-        if is_focused {
-            input_text = input_text.child(
-                div()
-                    .w(px(2.0))
-                    .h(px(18.0))
-                    .flex_shrink(0.0)
-                    .rounded(px(1.0))
-                    .bg(palette.accent),
-            );
-        }
-        input_text = input_text.child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .text_size(px(14.0))
-                .text_color(palette.text_muted)
-                .align_start_for(dir)
-                .child(strings.search_placeholder),
-        );
-    } else if let Some(pre) = state.search_preedit.clone() {
-        let total = state.search_query.encode_utf16().count();
-        let s = utf16_to_byte(&state.search_query, pre.start.min(total));
-        let e = utf16_to_byte(
-            &state.search_query,
-            pre.end.min(total).max(pre.start.min(total)),
-        );
-        if s > 0 {
-            input_text = input_text.child(
-                div()
-                    .text_size(px(14.0))
-                    .text_color(palette.text_primary)
-                    .child(state.search_query[..s].to_string()),
-            );
-        }
-        if e > s {
-            input_text = input_text.child(
-                div()
-                    .border_b_1()
-                    .border_color(palette.accent)
-                    .text_size(px(14.0))
-                    .text_color(palette.text_primary)
-                    .child(state.search_query[s..e].to_string()),
-            );
-        }
-        if e < state.search_query.len() {
-            input_text = input_text.child(
-                div()
-                    .text_size(px(14.0))
-                    .text_color(palette.text_primary)
-                    .child(state.search_query[e..].to_string()),
-            );
-        }
-    } else {
-        input_text = input_text.child(
-            div()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .text_size(px(14.0))
-                .text_color(palette.text_primary)
-                .align_start_for(dir)
-                .child(state.search_query.clone()),
-        );
-        if is_focused {
-            input_text = input_text.child(
-                div()
-                    .w(px(2.0))
-                    .h(px(18.0))
-                    .flex_shrink(0.0)
-                    .rounded(px(1.0))
-                    .bg(palette.accent),
-            );
-        }
-    }
+    let input_text = field_text(
+        FieldText {
+            id: "mobile.search.input",
+            text: &state.search_query,
+            selection: state.search_selection.clone(),
+            reversed: state.search_reversed,
+            preedit: state.search_preedit.clone(),
+            placeholder: strings.search_placeholder,
+            focused: is_focused,
+            text_size: 14.0,
+        },
+        palette,
+        dir,
+    );
 
     let mut search_bar = row_dir(dir)
         .id("mobile.search.input")

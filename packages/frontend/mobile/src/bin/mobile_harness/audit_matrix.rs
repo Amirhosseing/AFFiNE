@@ -5,8 +5,8 @@ use std::path::Path;
 
 use affine_client::{AccessibilityRole, DirectKind, Origin};
 use affine_mobile::{
-    MobileAppState, MobileLocale, MobileSheet, MobileTab, build_accessibility_tree,
-    seed_showcase_state, validate_accessibility_tree,
+    ExperimentalFlag, MobileAppState, MobileLocale, MobileSheet, MobileTab, SettingsGroupId,
+    build_accessibility_tree, seed_showcase_state, validate_accessibility_tree,
 };
 use anyhow::{Result, bail};
 use serde_json::json;
@@ -113,7 +113,7 @@ fn check_doclink_switcher(
 enum MatrixCase {
     /// RTL mirror symmetry of the breadcrumb bar at one viewport width.
     Mirror { vp: (u32, u32) },
-    /// The nine routes of one viewport, theme and locale.
+    /// The thirteen routes and sheets of one viewport, theme and locale.
     Routes {
         vp: (u32, u32),
         theme: ThemeMode,
@@ -218,7 +218,7 @@ fn audit_case(case: &MatrixCase, snapshots: Option<&Path>) -> Result<(Vec<String
             let state = seed_showcase_state(locale, theme, "2026-11-25");
             let session = start_session(vp_w, vp_h, 1.0, state)?;
 
-            let routes: [(&str, Box<dyn Fn(&mut MobileAppState)>); 9] = [
+            let routes: [(&str, Box<dyn Fn(&mut MobileAppState)>); 13] = [
                 ("home", Box::new(|s| s.switch_tab(MobileTab::Home, 0.0))),
                 (
                     "explorer",
@@ -258,6 +258,40 @@ fn audit_case(case: &MatrixCase, snapshots: Option<&Path>) -> Result<(Vec<String
                     }),
                 ),
                 ("settings", Box::new(|s| s.open_settings())),
+                (
+                    "experimental_sheet",
+                    Box::new(|s| {
+                        s.activate_setting(SettingsGroupId::Experimental, 1100.0);
+                        s.toggle_experimental_flag(ExperimentalFlag::MobileEdgelessEditing);
+                        s.settle_animations(1600.0);
+                    }),
+                ),
+                (
+                    "doc_info_sheet",
+                    Box::new(|s| {
+                        s.close_sheet(1700.0);
+                        s.settle_animations(2200.0);
+                        s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
+                        s.open_sheet(MobileSheet::DocInfo, 2200.0);
+                        s.settle_animations(2700.0);
+                    }),
+                ),
+                (
+                    "journal_page",
+                    Box::new(|s| {
+                        s.close_sheet(2800.0);
+                        s.settle_animations(3300.0);
+                        s.open_doc("doc-journal", Origin::Journal);
+                    }),
+                ),
+                (
+                    "drawer_filter",
+                    Box::new(|s| {
+                        s.open_workspace_drawer(Some("mobile.page.drawer_btn"), 3300.0);
+                        s.set_drawer_filter("Sync");
+                        s.settle_animations(3800.0);
+                    }),
+                ),
             ];
 
             for (route_name, setup) in &routes {

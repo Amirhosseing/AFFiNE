@@ -249,6 +249,7 @@ fn build_primary_workspace(locale: MobileLocale, today_date: &str) -> WorkspaceD
         sync_status: WorkspaceSyncStatus::Synced,
         collapsed_folders: BTreeSet::new(),
         doc_crdt_updates: std::collections::BTreeMap::new(),
+        doc_created_ms: std::collections::BTreeMap::new(),
         revisions: Default::default(),
         derived: Default::default(),
     }
@@ -363,6 +364,7 @@ fn build_personal_workspace(locale: MobileLocale) -> WorkspaceData {
         sync_status: WorkspaceSyncStatus::Offline,
         collapsed_folders: BTreeSet::new(),
         doc_crdt_updates: std::collections::BTreeMap::new(),
+        doc_created_ms: std::collections::BTreeMap::new(),
         revisions: Default::default(),
         derived: Default::default(),
     }
@@ -381,14 +383,13 @@ pub fn seed_showcase_state(
     let mut settings = SettingsState::default();
     settings.account_email = "lin@example.com".to_string();
     settings.account_plan = "Pro Cloud".to_string();
-    settings.cache_size_mb = 42;
     settings.locale = locale;
     settings.theme_preference = match theme {
         ThemeMode::Light => ThemePreference::Light,
         ThemeMode::Dark => ThemePreference::Dark,
     };
 
-    MobileAppState {
+    let mut state = MobileAppState {
         workspace_store: vec![primary, personal],
         active_workspace_idx: 0,
         active_tab: MobileTab::Home,
@@ -416,13 +417,21 @@ pub fn seed_showcase_state(
             MobileLocale::Ar => "المزامنة".into(),
         },
         search_selection: 0..0,
+        search_reversed: false,
         search_preedit: None,
         search_engine: WeightedSearchEngine::default(),
         settings,
         system_dark: matches!(theme, ThemeMode::Dark),
         font_scale: 1.0,
         drawer_filter: String::new(),
+        drawer_filter_selection: 0..0,
+        drawer_filter_reversed: false,
+        drawer_filter_preedit: None,
         page_session: Default::default(),
         sheet_extent: Default::default(),
-    }
+    };
+    // The seeded query reads as typed: the caret sits after it.
+    let end = state.search_query.encode_utf16().count();
+    state.search_selection = end..end;
+    state
 }

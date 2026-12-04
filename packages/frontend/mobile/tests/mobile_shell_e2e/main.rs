@@ -5,6 +5,7 @@ mod crdt_media;
 mod editor_interaction;
 mod remote_delete;
 mod sqlite_bridge;
+mod sqlite_doc_tags;
 mod sqlite_lifecycle;
 mod sqlite_sync_tick;
 

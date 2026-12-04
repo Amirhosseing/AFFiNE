@@ -1,5 +1,5 @@
 //! Scoped document creation, journal management, trash restore/delete with confirmation,
-//! settings toggles, and Explorer vertical scroll helpers on [`MobileAppState`].
+//! Settings rows, and Explorer vertical scroll helpers on [`MobileAppState`].
 
 use std::collections::BTreeSet;
 
@@ -8,7 +8,10 @@ use affine_store::workspace_db::FolderRow;
 use blocksuite_playground_doc::fractional_index::generate_key_between;
 
 use crate::{
-    state::{MobileAppState, MobileDocRecord, MobileSheet, SettingsGroupId, ThemePreference},
+    state::{
+        ExperimentalFlag, MobileAppState, MobileDocRecord, MobileSheet, SettingRowInteraction,
+        SettingsGroupId, ThemePreference,
+    },
     strings::MobileLocale,
 };
 
@@ -266,6 +269,7 @@ impl MobileAppState {
         ws.docs_mut().retain(|d| !doc_ids.contains(&d.id));
         for doc_id in doc_ids {
             ws.remove_doc_crdt_update(doc_id);
+            ws.doc_created_ms.remove(doc_id);
             ws.link_graph.replace_edges(doc_id, Vec::new(), u64::MAX);
         }
         let rows_before = ws.folder_rows.len();
@@ -441,8 +445,9 @@ impl MobileAppState {
         }
     }
 
-    /// Apply an in-place toggle or cycle action for an interactive Settings row.
-    pub fn activate_setting(&mut self, group: SettingsGroupId) -> bool {
+    /// Activate a Settings row: cycle its preference in place, or open its sheet with the row
+    /// as the trigger. Read-only rows do nothing.
+    pub fn activate_setting(&mut self, group: SettingsGroupId, now_ms: f64) -> bool {
         match group {
             SettingsGroupId::Appearance => {
                 self.settings.theme_preference = match self.settings.theme_preference {
@@ -473,21 +478,57 @@ impl MobileAppState {
                 self.font_scale = f32::from(next_pct) / 100.0;
                 true
             }
-            SettingsGroupId::SyncOffline => {
-                self.settings.offline_sync_enabled = !self.settings.offline_sync_enabled;
-                let next_status = if self.settings.offline_sync_enabled {
-                    affine_client::WorkspaceSyncStatus::Synced
-                } else {
-                    affine_client::WorkspaceSyncStatus::Offline
-                };
-                self.set_sync_status(next_status);
-                true
-            }
-            SettingsGroupId::Notifications => {
-                self.settings.push_notifications = !self.settings.push_notifications;
-                true
-            }
-            _ => false,
+            _ => match group.interaction() {
+                SettingRowInteraction::Sheet(sheet) => {
+                    self.open_sheet_from(sheet, Some(&group.a11y_id()), now_ms);
+                    true
+                }
+                _ => false,
+            },
         }
+    }
+
+    /// Value that the Settings row of `group` shows. Rows without a backing service state what
+    /// the device does instead of a switch that changes nothing.
+    pub fn setting_value(&self, group: SettingsGroupId) -> String {
+        let locale = self.locale();
+        let strings = locale.strings();
+        let ws = self.active_workspace();
+        match group {
+            SettingsGroupId::Account if self.settings.account_email.trim().is_empty() => {
+                strings.sign_in_label.to_string()
+            }
+            SettingsGroupId::Account => self.settings.account_email.clone(),
+            SettingsGroupId::Workspace => ws.summary.name.clone(),
+            SettingsGroupId::Appearance => match self.settings.theme_preference {
+                ThemePreference::Light => strings.theme_light,
+                ThemePreference::Dark => strings.theme_dark,
+                ThemePreference::System => strings.theme_system,
+            }
+            .to_string(),
+            SettingsGroupId::Language => self.settings.locale.display_name().to_string(),
+            SettingsGroupId::Editor => format!("{}%", self.settings.editor_font_scale_pct),
+            SettingsGroupId::SyncOffline => strings.sync_status_label(ws.sync_status),
+            SettingsGroupId::Storage if ws.summary.is_cloud => strings.storage_cloud.to_string(),
+            SettingsGroupId::Storage => strings.storage_local.to_string(),
+            SettingsGroupId::Notifications => strings.toggle_off.to_string(),
+            SettingsGroupId::Experimental => {
+                let enabled = ExperimentalFlag::ALL
+                    .iter()
+                    .filter(|flag| self.settings.flag(**flag))
+                    .count();
+                strings.flags_enabled(locale, enabled, ExperimentalFlag::ALL.len())
+            }
+            SettingsGroupId::About => format!(
+                "{} v{}",
+                strings.about_version_label, self.settings.app_version
+            ),
+        }
+    }
+
+    /// Flip an experimental feature of the `Settings -> Experimental` sheet.
+    pub fn toggle_experimental_flag(&mut self, flag: ExperimentalFlag) {
+        let enabled = !self.settings.flag(flag);
+        self.settings.set_flag(flag, enabled);
     }
 }

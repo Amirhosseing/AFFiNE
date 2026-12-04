@@ -1,5 +1,5 @@
-//! Mobile `Settings` view covering all 10 required sections (without `enable_editor_rtl`)
-//! with a `>= 44×44pt` back button and interactive preference toggles.
+//! Mobile `Settings` view covering all 10 required sections with a `>= 44×44pt` back button,
+//! preferences that cycle in place, and rows that open the workspace and `Experimental` sheets.
 
 use ui::{
     Context, Direction, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -9,10 +9,7 @@ use ui_kit::{LogicalStyled, bidi_isolate};
 use ui_tokens::icons;
 
 use crate::{
-    state::{
-        MobileAppState, MobileBackCoordinator, MobileSheet, SettingRowInteraction, SettingsGroupId,
-        ThemePreference,
-    },
+    state::{MobileAppState, MobileBackCoordinator, SettingRowInteraction, SettingsGroupId},
     strings::MobileStrings,
 };
 
@@ -29,7 +26,6 @@ pub(super) fn render_settings(
     a11y_bounds: &A11yBoundsMap,
     cx: &mut Context<MobileShellView>,
 ) -> impl IntoElement {
-    let locale = state.locale();
     let landscape = viewport_h < 520.0;
 
     let back_btn = row_dir(dir)
@@ -86,12 +82,6 @@ pub(super) fn render_settings(
             ),
         );
 
-    let theme_label = match state.settings.theme_preference {
-        ThemePreference::Light => strings.theme_light,
-        ThemePreference::Dark => strings.theme_dark,
-        ThemePreference::System => strings.theme_system,
-    };
-
     let mut rows: Vec<ui::AnyElement> = Vec::with_capacity(SettingsGroupId::ALL.len());
     for (idx, group) in SettingsGroupId::ALL.iter().copied().enumerate() {
         let top_border = if landscape {
@@ -99,44 +89,7 @@ pub(super) fn render_settings(
         } else {
             idx > 0
         };
-        let title = strings.settings_groups[idx];
-        let value = match group {
-            SettingsGroupId::Account => {
-                if state.settings.account_email.trim().is_empty() {
-                    strings.sign_in_label.to_string()
-                } else {
-                    state.settings.account_email.clone()
-                }
-            }
-            SettingsGroupId::Workspace => state.active_workspace().summary.name.clone(),
-            SettingsGroupId::Appearance => theme_label.to_string(),
-            SettingsGroupId::Language => state.settings.locale.display_name().to_string(),
-            SettingsGroupId::Editor => format!("{}%", state.settings.editor_font_scale_pct),
-            SettingsGroupId::SyncOffline => {
-                if state.settings.offline_sync_enabled {
-                    strings.toggle_on.to_string()
-                } else {
-                    strings.toggle_off.to_string()
-                }
-            }
-            SettingsGroupId::Storage => format!("{} MB", state.settings.cache_size_mb),
-            SettingsGroupId::Notifications => {
-                if state.settings.push_notifications {
-                    strings.toggle_on.to_string()
-                } else {
-                    strings.toggle_off.to_string()
-                }
-            }
-            SettingsGroupId::Experimental => {
-                strings.flags_count(locale, state.settings.experimental_flags.len())
-            }
-            SettingsGroupId::About => {
-                format!(
-                    "{} v{}",
-                    strings.about_version_label, state.settings.app_version
-                )
-            }
-        };
+        let value = state.setting_value(group);
         let display_value = if dir.is_rtl() {
             bidi_isolate(&value)
         } else {
@@ -144,29 +97,7 @@ pub(super) fn render_settings(
         };
 
         let interaction = group.interaction();
-        let toggle_enabled = match group {
-            SettingsGroupId::SyncOffline => state.settings.offline_sync_enabled,
-            SettingsGroupId::Notifications => state.settings.push_notifications,
-            _ => false,
-        };
         let trailing: ui::AnyElement = match interaction {
-            SettingRowInteraction::Toggle => div()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(999.0))
-                .bg(if toggle_enabled {
-                    palette.accent
-                } else {
-                    palette.bg_pill
-                })
-                .text_size(px(12.0))
-                .text_color(if toggle_enabled {
-                    ui::white()
-                } else {
-                    palette.text_secondary
-                })
-                .child(display_value)
-                .into_any_element(),
             SettingRowInteraction::Cycle => div()
                 .px(px(10.0))
                 .py(px(4.0))
@@ -178,6 +109,23 @@ pub(super) fn render_settings(
                 .text_color(palette.text_primary)
                 .child(display_value)
                 .into_any_element(),
+            SettingRowInteraction::Sheet(_) => row_dir(dir)
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(palette.text_secondary)
+                        .child(display_value),
+                )
+                .child(
+                    svg()
+                        .data(icons::ARROW_RIGHT_SMALL.svg.as_bytes())
+                        .mirror_in_rtl(true)
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .text_color(palette.text_muted),
+                )
+                .into_any_element(),
             SettingRowInteraction::Info => div()
                 .text_size(px(12.0))
                 .text_color(palette.text_secondary)
@@ -185,11 +133,7 @@ pub(super) fn render_settings(
                 .into_any_element(),
         };
 
-        let row_id = if interaction == SettingRowInteraction::Info {
-            format!("mobile.settings.group.{idx}")
-        } else {
-            format!("mobile.settings.row.{}", group.a11y_key())
-        };
+        let row_id = group.a11y_id();
         let mut row = row_dir(dir)
             .id(row_id.clone())
             .snapshot(row_id.clone(), Some("mobile.shell.root"))
@@ -205,21 +149,14 @@ pub(super) fn render_settings(
                 div()
                     .text_size(px(13.0))
                     .text_color(palette.text_primary)
-                    .child(title),
+                    .child(strings.settings_groups[idx]),
             )
-            .child(trailing);
-        row = row.child(a11y_bounds_probe(row_id.clone(), a11y_bounds.clone()));
+            .child(trailing)
+            .child(a11y_bounds_probe(row_id, a11y_bounds.clone()));
         if interaction != SettingRowInteraction::Info {
             row = row.on_click(cx.listener(move |this, _, _, cx| {
-                this.state.activate_setting(group);
-                cx.notify();
-            }));
-        } else if group == SettingsGroupId::Workspace {
-            let trigger_id = row_id;
-            row = row.on_click(cx.listener(move |this, _, _, cx| {
                 let t = this.now_ms(cx);
-                this.state
-                    .open_sheet_from(MobileSheet::WorkspaceSelector, Some(&trigger_id), t);
+                this.state.activate_setting(group, t);
                 cx.notify();
             }));
         }

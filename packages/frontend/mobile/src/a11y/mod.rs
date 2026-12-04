@@ -25,7 +25,6 @@ use ui_kit::BreadcrumbBarLayout;
 
 use crate::state::{
     MobileAppState, MobileRoute, MobileSheet, MobileTab, SettingRowInteraction, SettingsGroupId,
-    ThemePreference,
 };
 
 use self::{
@@ -315,55 +314,14 @@ pub fn build_accessibility_tree_with_layout(
         let row_x = content_left + 14.0;
         let row_w = (content_w - 28.0).max(44.0);
         for (idx, group) in SettingsGroupId::ALL.iter().copied().enumerate() {
-            let is_info = group.interaction() == SettingRowInteraction::Info;
-            let row_id = if is_info {
-                format!("mobile.settings.group.{idx}")
-            } else {
-                format!("mobile.settings.row.{}", group.a11y_key())
-            };
-            let val = match group {
-                SettingsGroupId::Account => {
-                    if state.settings.account_email.trim().is_empty() {
-                        strings.sign_in_label.to_string()
-                    } else {
-                        state.settings.account_email.clone()
-                    }
+            let row_id = group.a11y_id();
+            let val = state.setting_value(group);
+            let (role, expanded) = match group.interaction() {
+                SettingRowInteraction::Info => (AccessibilityRole::Region, None),
+                SettingRowInteraction::Cycle => (AccessibilityRole::Button, None),
+                SettingRowInteraction::Sheet(sheet) => {
+                    (AccessibilityRole::Button, Some(state.active_sheet == sheet))
                 }
-                SettingsGroupId::Workspace => state.active_workspace().summary.name.clone(),
-                SettingsGroupId::Appearance => match state.settings.theme_preference {
-                    ThemePreference::Light => strings.theme_light.to_string(),
-                    ThemePreference::Dark => strings.theme_dark.to_string(),
-                    ThemePreference::System => strings.theme_system.to_string(),
-                },
-                SettingsGroupId::Language => state.settings.locale.display_name().to_string(),
-                SettingsGroupId::Editor => format!("{}%", state.settings.editor_font_scale_pct),
-                SettingsGroupId::SyncOffline => if state.settings.offline_sync_enabled {
-                    strings.toggle_on
-                } else {
-                    strings.toggle_off
-                }
-                .to_string(),
-                SettingsGroupId::Storage => format!("{} MB", state.settings.cache_size_mb),
-                SettingsGroupId::Notifications => if state.settings.push_notifications {
-                    strings.toggle_on
-                } else {
-                    strings.toggle_off
-                }
-                .to_string(),
-                SettingsGroupId::Experimental => {
-                    strings.flags_count(locale, state.settings.experimental_flags.len())
-                }
-                SettingsGroupId::About => {
-                    format!(
-                        "{} v{}",
-                        strings.about_version_label, state.settings.app_version
-                    )
-                }
-            };
-            let role = if !is_info || group == SettingsGroupId::Workspace {
-                AccessibilityRole::Button
-            } else {
-                AccessibilityRole::Region
             };
             nodes.insert(
                 row_id.clone(),
@@ -372,7 +330,10 @@ pub fn build_accessibility_tree_with_layout(
                     role,
                     name: strings.settings_groups[idx].to_string(),
                     value: Some(val),
-                    state: AccessibilityState::default(),
+                    state: AccessibilityState {
+                        expanded,
+                        ..AccessibilityState::default()
+                    },
                     focused: false,
                     bounds: AccessibilityBounds {
                         x: row_x,

@@ -1,12 +1,12 @@
 //! Closed-form animated mobile bottom sheets (`Location & Trail`, `Backlinks`,
-//! `WorkspaceSelector`, `DocActions` and its `Table of contents` and journal conflict sheets)
-//! with closing-transition content retention and input release.
+//! `WorkspaceSelector`, `Experimental`, `DocActions` and its `View Info`, `Table of contents`,
+//! and journal conflict sheets) with closing-transition content retention and input release.
 
 use std::{cell::Cell, rc::Rc};
 
 use affine_client::{BreadcrumbAction, ContextState, LocationChoice, Origin};
 use ui::{
-    Context, Direction, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Context, Direction, FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, canvas, div, px,
 };
 use ui_kit::LogicalStyled;
@@ -28,6 +28,7 @@ pub(super) fn render_active_sheet(
     viewport_h: f32,
     progress: f32,
     accepts_input: bool,
+    text_focus: (&FocusHandle, bool),
     palette: MobilePalette,
     dir: Direction,
     strings: &'static MobileStrings,
@@ -41,6 +42,7 @@ pub(super) fn render_active_sheet(
             viewport_h,
             progress,
             accepts_input,
+            text_focus,
             palette,
             dir,
             strings,
@@ -49,7 +51,10 @@ pub(super) fn render_active_sheet(
         )
         .into_any_element();
     }
-    let palette = if matches!(sheet_kind, MobileSheet::DocActions | MobileSheet::Toc) {
+    let palette = if matches!(
+        sheet_kind,
+        MobileSheet::DocActions | MobileSheet::Toc | MobileSheet::DocInfo
+    ) {
         let theme = state.resolved_theme();
         MobilePalette {
             accent: ui::rgba(ui_tokens::tokens::theme(theme).link.to_u32()).into(),
@@ -66,20 +71,7 @@ pub(super) fn render_active_sheet(
     };
     let p = progress.clamp(0.0, 1.0);
     let compact = viewport_h < 460.0;
-    let title = match sheet_kind {
-        MobileSheet::WorkspaceSelector => strings.switch_workspace,
-        MobileSheet::WorkspaceDrawer => strings.drawer_title,
-        MobileSheet::DocActions => strings.doc_actions_title,
-        MobileSheet::LocationAndTrail => strings.location_trail_title,
-        MobileSheet::Backlinks => strings.backlinks_label,
-        MobileSheet::ConfirmDeleteDoc => strings.confirm_delete_title,
-        MobileSheet::ConfirmTrashDoc => strings.confirm_trash_title,
-        MobileSheet::Toc => strings.toc_title,
-        MobileSheet::JournalConflicts | MobileSheet::JournalConflictOps => {
-            strings.journal_conflicts
-        }
-        MobileSheet::None => "",
-    };
+    let title = sheet_kind.title(strings);
 
     let mut content = div().w_full().flex().flex_col().gap(px(10.0));
 
@@ -582,6 +574,29 @@ pub(super) fn render_active_sheet(
                     cx,
                 ),
             );
+        }
+        MobileSheet::Experimental => {
+            content = content.child(super::experimental_sheet::render_experimental_content(
+                state,
+                accepts_input,
+                palette,
+                dir,
+                strings,
+                a11y_bounds,
+                cx,
+            ));
+        }
+        MobileSheet::DocInfo => {
+            content = content.child(super::doc_info_sheet::render_doc_info_content(
+                state,
+                compact,
+                accepts_input,
+                palette,
+                dir,
+                strings,
+                a11y_bounds,
+                cx,
+            ));
         }
         MobileSheet::WorkspaceDrawer | MobileSheet::None => {}
     }

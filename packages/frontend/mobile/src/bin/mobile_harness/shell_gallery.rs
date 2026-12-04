@@ -4,7 +4,8 @@
 //! - Multi-doc workspace drawer open (iOS 27 `pane_corner = 38pt`, fixed short title, liquid-glass close)
 //! - Document switch before (`doc-arch`) and after (`doc-sync`) via `open_document`
 //! - Inserted `affine:image` + `affine:attachment` blocks with blob metadata & upload badges
-//! - Live `SpaceSync` status indicator (`Synced`, `Syncing (2)`)
+//! - Live `SpaceSync` status indicator (`Synced`, `Syncing (2)`) in the drawer
+//! - `Settings -> Experimental`, `View Info`, the journal week strip, and the typed drawer filter
 //!
 //! `--only <pattern>` renders the shots whose file name contains the pattern, `--jobs <n>`
 //! sets the thread count (default: the available cores, at most 4; the phone and the tablet
@@ -15,7 +16,8 @@ use std::path::PathBuf;
 
 use affine_client::{BlobUploadState, DirectKind, Origin, WorkspaceSyncStatus};
 use affine_mobile::{
-    MobileAppState, MobileDocBlock, MobileLocale, MobileSheet, MobileTab, seed_showcase_state,
+    ExperimentalFlag, MobileAppState, MobileDocBlock, MobileLocale, MobileSheet, MobileTab,
+    SettingsGroupId, seed_showcase_state,
 };
 use anyhow::{Context as _, Result};
 use ui_tokens::ThemeMode;
@@ -95,7 +97,7 @@ struct ShellShot {
 const PHONE: (u32, u32) = (390, 844);
 const TABLET: (u32, u32) = (1024, 768);
 
-static SHELL_SHOTS: [ShellShot; 10] = [
+static SHELL_SHOTS: [ShellShot; 19] = [
     ShellShot {
         filename: "mobile-phone-drawer-light.png",
         size: PHONE,
@@ -136,6 +138,64 @@ static SHELL_SHOTS: [ShellShot; 10] = [
         setup: attach_sample_media_blocks,
     },
     ShellShot {
+        filename: "mobile-phone-experimental-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: open_experimental_sheet,
+    },
+    ShellShot {
+        filename: "mobile-phone-experimental-dark.png",
+        size: PHONE,
+        theme: ThemeMode::Dark,
+        setup: open_experimental_sheet,
+    },
+    ShellShot {
+        filename: "mobile-phone-doc-info-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: open_doc_info_sheet,
+    },
+    ShellShot {
+        filename: "mobile-phone-doc-info-dark.png",
+        size: PHONE,
+        theme: ThemeMode::Dark,
+        setup: open_doc_info_sheet,
+    },
+    ShellShot {
+        filename: "mobile-phone-journal-strip-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: open_journal_strip,
+    },
+    ShellShot {
+        filename: "mobile-phone-journal-strip-dark.png",
+        size: PHONE,
+        theme: ThemeMode::Dark,
+        setup: open_journal_strip,
+    },
+    ShellShot {
+        filename: "mobile-phone-drawer-filter-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: open_filtered_drawer,
+    },
+    ShellShot {
+        filename: "mobile-phone-drawer-filter-dark.png",
+        size: PHONE,
+        theme: ThemeMode::Dark,
+        setup: open_filtered_drawer,
+    },
+    ShellShot {
+        filename: "mobile-phone-doc-actions-light.png",
+        size: PHONE,
+        theme: ThemeMode::Light,
+        setup: |s| {
+            s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
+            s.open_sheet(MobileSheet::DocActions, 0.0);
+            s.settle_animations(500.0);
+        },
+    },
+    ShellShot {
         filename: "mobile-tablet-drawer-light.png",
         size: TABLET,
         theme: ThemeMode::Light,
@@ -165,6 +225,34 @@ fn open_phone_drawer(s: &mut MobileAppState) {
     s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
     s.open_workspace_drawer(Some("mobile.page.drawer_btn"), 0.0);
     s.settle_animations(500.0);
+}
+
+fn open_experimental_sheet(s: &mut MobileAppState) {
+    s.open_settings();
+    s.activate_setting(SettingsGroupId::Experimental, 0.0);
+    s.toggle_experimental_flag(ExperimentalFlag::MobileEdgelessEditing);
+    s.settle_animations(500.0);
+}
+
+fn open_doc_info_sheet(s: &mut MobileAppState) {
+    s.open_doc("doc-arch", Origin::Direct(DirectKind::Home));
+    let ws = s.active_workspace_mut();
+    ws.doc_created_ms
+        .insert("doc-arch".into(), 1_763_712_000_000);
+    if let Some(doc) = ws.doc_mut("doc-arch") {
+        doc.updated_at_ms = 1_764_317_400_000;
+    }
+    s.open_sheet(MobileSheet::DocInfo, 0.0);
+    s.settle_animations(500.0);
+}
+
+fn open_journal_strip(s: &mut MobileAppState) {
+    s.open_doc("doc-journal", Origin::Journal);
+}
+
+fn open_filtered_drawer(s: &mut MobileAppState) {
+    open_phone_drawer(s);
+    s.set_drawer_filter("Sync");
 }
 
 fn open_tablet_drawer(s: &mut MobileAppState) {

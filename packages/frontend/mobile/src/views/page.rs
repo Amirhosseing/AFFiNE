@@ -1,5 +1,5 @@
-//! Mobile `Page` route (interactive header, real-measured single-line interactive `Breadcrumb`,
-//! independent `Backlinks` pill, and RTL-aligned title/body).
+//! Mobile `Page` route (interactive header, journal week strip, real-measured single-line
+//! interactive `Breadcrumb`, independent `Backlinks` pill, and RTL-aligned title/body).
 
 use affine_client::{BacklinkCompleteness, BreadcrumbAction, ContextState};
 use ui::{
@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
-    a11y_bounds_probe_border, drawer::sync_status_badge, row_dir,
+    a11y_bounds_probe_border, journal_date_strip::render_journal_date_strip, row_dir,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -91,28 +91,7 @@ pub(super) fn render_page(
                 ),
         )
         .child({
-            let (sync_label, sync_fg, sync_bg) =
-                sync_status_badge(state.active_workspace().sync_status, strings, palette);
             let mut trailing = row_dir(dir).flex_shrink(0.0).gap(px(4.0));
-            if viewport_w >= 360.0 {
-                trailing = trailing.child(
-                    div()
-                        .id("mobile.page.sync_status")
-                        .snapshot("mobile.page.sync_status", Some("mobile.shell.root"))
-                        .relative()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(10.0))
-                        .bg(sync_bg)
-                        .text_size(px(11.0))
-                        .text_color(sync_fg)
-                        .child(a11y_bounds_probe(
-                            "mobile.page.sync_status",
-                            a11y_bounds.clone(),
-                        ))
-                        .child(sync_label),
-                );
-            }
             trailing = trailing.child(
                 div()
                     .id("mobile.page.drawer_btn")
@@ -218,6 +197,12 @@ pub(super) fn render_page(
         .flex_col()
         .overflow_hidden()
         .child(header);
+    if !derivation.in_trash
+        && let Some(strip) =
+            render_journal_date_strip(state, doc_id, palette, dir, strings, a11y_bounds, cx)
+    {
+        page_col = page_col.child(strip);
+    }
 
     let mut measured_layout = None;
     if !derivation.should_hide_bar_on_mobile && !derivation.crumbs.is_empty() {

@@ -3,6 +3,7 @@
 
 mod derived;
 mod page_session;
+mod text_field;
 mod workspace;
 
 use std::ops::Range;
@@ -20,11 +21,12 @@ pub use affine_store::directory::DocMode;
 pub use derived::WorkStats;
 pub(crate) use derived::cached;
 pub use page_session::{DocAction, PageSession, TocEntry, VIEW_MODE_SWITCH};
+pub(crate) use text_field::{CaretMove, utf16_to_byte};
 pub use workspace::{
     MobileCollection, MobileDocBlock, MobileDocRecord, WorkspaceData, WorkspaceSummary,
 };
 
-use crate::strings::MobileLocale;
+use crate::strings::{MobileLocale, MobileStrings};
 
 /// Top-level bottom tab bar slots (4-TabBar).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -85,6 +87,28 @@ pub enum MobileSheet {
     Toc,
     JournalConflicts,
     JournalConflictOps,
+    Experimental,
+    DocInfo,
+}
+
+impl MobileSheet {
+    /// Title of the sheet header and its accessibility dialog.
+    pub const fn title(self, strings: &MobileStrings) -> &'static str {
+        match self {
+            Self::WorkspaceSelector => strings.switch_workspace,
+            Self::WorkspaceDrawer => strings.drawer_title,
+            Self::DocActions => strings.doc_actions_title,
+            Self::LocationAndTrail => strings.location_trail_title,
+            Self::Backlinks => strings.backlinks_label,
+            Self::ConfirmDeleteDoc => strings.confirm_delete_title,
+            Self::ConfirmTrashDoc => strings.confirm_trash_title,
+            Self::Toc => strings.toc_title,
+            Self::JournalConflicts | Self::JournalConflictOps => strings.journal_conflicts,
+            Self::Experimental => strings.experimental_features,
+            Self::DocInfo => strings.view_info,
+            Self::None => "",
+        }
+    }
 }
 
 /// Heights of the open sheet's scroll viewport and content, measured at paint time.
@@ -135,12 +159,13 @@ pub enum SettingsGroupId {
     About,
 }
 
-/// Honest interaction kind for each mobile Settings row.
+/// Honest interaction kind for each mobile Settings row: a read-only value, a preference that
+/// cycles in place, or a sheet that the row opens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SettingRowInteraction {
     Info,
-    Toggle,
     Cycle,
+    Sheet(MobileSheet),
 }
 
 impl SettingsGroupId {
@@ -160,10 +185,22 @@ impl SettingsGroupId {
     pub const fn interaction(self) -> SettingRowInteraction {
         match self {
             Self::Appearance | Self::Language | Self::Editor => SettingRowInteraction::Cycle,
-            Self::SyncOffline | Self::Notifications => SettingRowInteraction::Toggle,
-            Self::Account | Self::Workspace | Self::Storage | Self::Experimental | Self::About => {
-                SettingRowInteraction::Info
-            }
+            Self::Workspace => SettingRowInteraction::Sheet(MobileSheet::WorkspaceSelector),
+            Self::Experimental => SettingRowInteraction::Sheet(MobileSheet::Experimental),
+            Self::Account
+            | Self::SyncOffline
+            | Self::Storage
+            | Self::Notifications
+            | Self::About => SettingRowInteraction::Info,
+        }
+    }
+
+    /// Accessibility and snapshot ID of the row: by position for a read-only row, by key for a
+    /// row that reacts to a tap.
+    pub fn a11y_id(self) -> String {
+        match self.interaction() {
+            SettingRowInteraction::Info => format!("mobile.settings.group.{}", self as usize),
+            _ => format!("mobile.settings.row.{}", self.a11y_key()),
         }
     }
 
@@ -183,6 +220,40 @@ impl SettingsGroupId {
     }
 }
 
+/// Experimental features of the `Settings -> Experimental` sheet: the `0.27.5` feature flags
+/// that mobile can configure and this shell implements. `enable_editor_rtl` is never one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ExperimentalFlag {
+    /// `enable_mobile_edgeless_editing`: Edgeless mode accepts edits on writable documents.
+    MobileEdgelessEditing,
+}
+
+impl ExperimentalFlag {
+    pub const ALL: [Self; 1] = [Self::MobileEdgelessEditing];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::MobileEdgelessEditing => "enable_mobile_edgeless_editing",
+        }
+    }
+
+    pub fn a11y_id(self) -> String {
+        format!("mobile.sheet.experimental.{}", self.key())
+    }
+
+    pub const fn name(self, strings: &MobileStrings) -> &'static str {
+        match self {
+            Self::MobileEdgelessEditing => strings.edgeless_editing_name,
+        }
+    }
+
+    pub const fn description(self, strings: &MobileStrings) -> &'static str {
+        match self {
+            Self::MobileEdgelessEditing => strings.edgeless_editing_description,
+        }
+    }
+}
+
 /// Full 10-group mobile settings model.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SettingsState {
@@ -191,12 +262,24 @@ pub struct SettingsState {
     pub theme_preference: ThemePreference,
     pub locale: MobileLocale,
     pub editor_font_scale_pct: u16,
-    pub spell_check: bool,
-    pub offline_sync_enabled: bool,
-    pub cache_size_mb: u32,
-    pub push_notifications: bool,
-    pub experimental_flags: Vec<(&'static str, bool)>,
+    pub enable_mobile_edgeless_editing: bool,
     pub app_version: &'static str,
+}
+
+impl SettingsState {
+    pub const fn flag(&self, flag: ExperimentalFlag) -> bool {
+        match flag {
+            ExperimentalFlag::MobileEdgelessEditing => self.enable_mobile_edgeless_editing,
+        }
+    }
+
+    pub fn set_flag(&mut self, flag: ExperimentalFlag, enabled: bool) {
+        match flag {
+            ExperimentalFlag::MobileEdgelessEditing => {
+                self.enable_mobile_edgeless_editing = enabled
+            }
+        }
+    }
 }
 
 impl Default for SettingsState {
@@ -207,15 +290,7 @@ impl Default for SettingsState {
             theme_preference: ThemePreference::Light,
             locale: MobileLocale::En,
             editor_font_scale_pct: 100,
-            spell_check: true,
-            offline_sync_enabled: true,
-            cache_size_mb: 0,
-            push_notifications: true,
-            // Controlled difference #5: `enable_editor_rtl` is NEVER exposed here.
-            experimental_flags: vec![
-                ("enable_mobile_keyboard_toolbar", true),
-                ("enable_pdf_embed_preview", true),
-            ],
+            enable_mobile_edgeless_editing: false,
             app_version: "0.27.5",
         }
     }
@@ -289,12 +364,16 @@ pub struct MobileAppState {
     pub selected_journal_date: String,
     pub search_query: String,
     pub search_selection: Range<usize>,
+    pub search_reversed: bool,
     pub search_preedit: Option<Range<usize>>,
     pub search_engine: WeightedSearchEngine,
     pub settings: SettingsState,
     pub system_dark: bool,
     pub font_scale: f32,
     pub drawer_filter: String,
+    pub drawer_filter_selection: Range<usize>,
+    pub drawer_filter_reversed: bool,
+    pub drawer_filter_preedit: Option<Range<usize>>,
     pub page_session: PageSession,
 }
 
@@ -461,6 +540,10 @@ impl MobileAppState {
     /// Update the live document filter query inside the workspace drawer.
     pub fn set_drawer_filter(&mut self, query: impl Into<String>) {
         self.drawer_filter = query.into();
+        let end = self.drawer_filter.encode_utf16().count();
+        self.drawer_filter_selection = end..end;
+        self.drawer_filter_reversed = false;
+        self.drawer_filter_preedit = None;
     }
 
     /// Update the active workspace's live sync status indicator.
@@ -681,11 +764,78 @@ mod tests {
         assert_eq!(settings.app_version, "0.27.5");
         assert!(settings.account_email.is_empty());
         assert_eq!(settings.account_plan, "Free");
+        assert!(!settings.enable_mobile_edgeless_editing);
         assert!(
-            !settings
-                .experimental_flags
+            ExperimentalFlag::ALL
                 .iter()
-                .any(|(k, _)| *k == "enable_editor_rtl")
+                .all(|flag| flag.key() != "enable_editor_rtl" && !settings.flag(*flag))
+        );
+    }
+
+    #[test]
+    fn settings_rows_show_honest_values_and_open_their_sheets() {
+        use affine_client::WorkspaceSyncStatus;
+
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+        state.open_settings();
+        let rows: [(SettingsGroupId, &str, &str, Option<MobileSheet>); 5] = [
+            (
+                SettingsGroupId::Workspace,
+                "mobile.settings.row.workspace",
+                "AFFiNE Core",
+                Some(MobileSheet::WorkspaceSelector),
+            ),
+            (
+                SettingsGroupId::SyncOffline,
+                "mobile.settings.group.5",
+                "Synced",
+                None,
+            ),
+            (
+                SettingsGroupId::Storage,
+                "mobile.settings.group.6",
+                "Cloud",
+                None,
+            ),
+            (
+                SettingsGroupId::Notifications,
+                "mobile.settings.group.7",
+                "Off",
+                None,
+            ),
+            (
+                SettingsGroupId::Experimental,
+                "mobile.settings.row.experimental",
+                "0 of 1 on",
+                Some(MobileSheet::Experimental),
+            ),
+        ];
+        for (group, id, value, sheet) in rows {
+            assert_eq!(
+                (
+                    group.a11y_id().as_str(),
+                    state.setting_value(group).as_str()
+                ),
+                (id, value)
+            );
+            assert_eq!(state.activate_setting(group, 10.0), sheet.is_some(), "{id}");
+            assert_eq!(
+                state.active_sheet,
+                sheet.unwrap_or(MobileSheet::None),
+                "{id}"
+            );
+            assert_eq!(state.sheet_trigger_a11y_id.as_deref(), sheet.map(|_| id));
+            state.close_sheet(20.0);
+        }
+        state.set_sync_status(WorkspaceSyncStatus::Syncing { pending_updates: 3 });
+        assert_eq!(
+            state.setting_value(SettingsGroupId::SyncOffline),
+            "Syncing (3)"
+        );
+        state.toggle_experimental_flag(ExperimentalFlag::MobileEdgelessEditing);
+        assert_eq!(
+            state.setting_value(SettingsGroupId::Experimental),
+            "1 of 1 on"
         );
     }
 
