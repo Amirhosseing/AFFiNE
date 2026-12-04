@@ -213,6 +213,40 @@ const EXPLORER_SNAPSHOT_PREFIXES = [
   'desktop.explorer.quick_trash.',
 ];
 
+const SHELL_CONTAINER_AND_DIALOG_PREFIXES = [
+  'chrome.edgeless_element_toolbar',
+  'chrome.edgeless_toolbar',
+  'chrome.edgeless_zoom',
+  'chrome.mode_switcher',
+  'desktop.explorer.display.body',
+  'desktop.explorer.display.icon',
+  'desktop.inspector.journal.conflict',
+  'desktop.trash.confirm.close.icon',
+  'desktop.trash.confirm.title',
+  'desktop.trash_prompt.close.icon',
+  'desktop.trash_prompt.title',
+  'overlay.attachment_toolbar',
+  'overlay.code_lang_picker',
+  'overlay.code_more_menu',
+  'overlay.equation_editor',
+  'overlay.format_toolbar',
+  'overlay.image_toolbar',
+  'overlay.keyboard_toolbar',
+  'overlay.linked_doc_menu',
+  'overlay.pdf_viewer',
+  'overlay.slash_menu',
+  'overlay.table_toolbar',
+];
+
+const NON_OVERLAPPING_DIALOG_PREFIXES = [
+  'desktop.explorer.display.body',
+  'desktop.explorer.display.icon',
+  'desktop.trash.confirm.close.icon',
+  'desktop.trash.confirm.title',
+  'desktop.trash_prompt.close.icon',
+  'desktop.trash_prompt.title',
+];
+
 /**
  * Encodes an unsigned integer as LEB128.
  *
@@ -311,8 +345,8 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 226 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 226);
+test('verifies all 248 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 248);
   const firstBatchAdditions = ZERO_IN_PRODUCTION.slice(83, 177);
   assert.deepEqual(
     firstBatchAdditions,
@@ -336,9 +370,20 @@ test('verifies all 226 live prefixes including desktop production sources', () =
     'Extended snapshot prefixes must stay sorted lexicographically'
   );
   assert.deepEqual(
-    ZERO_IN_PRODUCTION.slice(215),
+    ZERO_IN_PRODUCTION.slice(215, 226),
     EXPLORER_SNAPSHOT_PREFIXES,
     'Explorer snapshot prefixes must match appended order'
+  );
+  const shellAdditions = ZERO_IN_PRODUCTION.slice(226);
+  assert.deepEqual(
+    shellAdditions,
+    SHELL_CONTAINER_AND_DIALOG_PREFIXES,
+    'Shell container and dialog prefixes must match appended order'
+  );
+  assert.deepEqual(
+    shellAdditions,
+    [...shellAdditions].sort(),
+    'Shell container and dialog prefixes must stay sorted lexicographically'
   );
   assert.equal(
     new Set(ZERO_IN_PRODUCTION).size,
@@ -377,7 +422,7 @@ test('verifies all 226 live prefixes including desktop production sources', () =
     ...EXTENDED_SNAPSHOT_PREFIXES,
     ...EXPLORER_SNAPSHOT_PREFIXES,
   ]) {
-    for (const existing of ZERO_IN_PRODUCTION) {
+    for (const existing of ZERO_IN_PRODUCTION.slice(0, 226)) {
       if (existing === prefix) continue;
       assert.equal(
         prefix.startsWith(existing),
@@ -391,13 +436,30 @@ test('verifies all 226 live prefixes including desktop production sources', () =
       );
     }
   }
+  for (const prefix of SHELL_CONTAINER_AND_DIALOG_PREFIXES) {
+    for (const existing of ZERO_IN_PRODUCTION) {
+      if (existing === prefix) continue;
+      assert.equal(
+        prefix.startsWith(existing),
+        false,
+        `Redundant addition ${prefix} is already covered by ${existing}`
+      );
+      if (NON_OVERLAPPING_DIALOG_PREFIXES.includes(prefix)) {
+        assert.equal(
+          existing.startsWith(prefix),
+          false,
+          `Addition ${prefix} shadows existing prefix ${existing}`
+        );
+      }
+    }
+  }
   const result = verifySourcePrefixes();
   assert.equal(
     result.ok,
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 226);
+  assert.equal(Object.keys(result.counts).length, 248);
   for (const prefix of [
     ...DESKTOP_PREFIXES,
     ...NEW_DESKTOP_PREFIXES,
@@ -405,6 +467,7 @@ test('verifies all 226 live prefixes including desktop production sources', () =
     ...SNAPSHOT_RATCHET_ADDITIONS,
     ...EXTENDED_SNAPSHOT_PREFIXES,
     ...EXPLORER_SNAPSHOT_PREFIXES,
+    ...SHELL_CONTAINER_AND_DIALOG_PREFIXES,
   ]) {
     assert.ok(
       result.counts[prefix] >= 1,
@@ -481,6 +544,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
     ...SNAPSHOT_RATCHET_ADDITIONS,
     ...EXTENDED_SNAPSHOT_PREFIXES,
     ...EXPLORER_SNAPSHOT_PREFIXES,
+    ...SHELL_CONTAINER_AND_DIALOG_PREFIXES,
   ]) {
     const payload = `${prefix}item-1`;
     const wasm = buildWasm([buildPassiveDataSection([payload])]);
@@ -596,7 +660,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /226\/226 prefixes at 0/);
+    assert.match(passRun.stdout, /248\/248 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

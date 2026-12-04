@@ -257,8 +257,7 @@ impl DesktopShellView {
             }
             QuickSearchItem::Command(command) => self.submit_search_command(command, window, cx),
             group => {
-                let split = wide && (modifiers.shift || modifiers.platform || modifiers.control);
-                self.state.open_search_group(group, split);
+                self.state.open_search_group(group, false);
                 if self.docked_sidebar_open.is_some() {
                     self.state.sidebar.open = false;
                 }
@@ -852,34 +851,36 @@ mod tests {
     fn quick_search_group_rows_navigate_by_id_and_focus_the_destination_pane() {
         use crate::DesktopRoute;
 
-        for (query, row, key, route, pane) in [
+        for (query, row, key, route) in [
             (
                 "#diagrams",
                 "desktop.qs.tag.architecture",
                 Some("enter"),
                 DesktopRoute::Tag("architecture".into()),
-                0,
             ),
             (
                 "#diagrams",
                 "desktop.qs.tag.architecture",
                 Some("shift-enter"),
                 DesktopRoute::Tag("architecture".into()),
-                1,
             ),
             (
                 "Rust Native Core",
                 "desktop.qs.collection.col-rust-core",
                 Some("ctrl-enter"),
                 DesktopRoute::Collection("col-rust-core".into()),
-                1,
+            ),
+            (
+                "Rust Native Core",
+                "desktop.qs.collection.col-rust-core",
+                Some("alt-enter"),
+                DesktopRoute::Collection("col-rust-core".into()),
             ),
             (
                 "Rust Native Core",
                 "desktop.qs.collection.col-rust-core",
                 None,
                 DesktopRoute::Collection("col-rust-core".into()),
-                0,
             ),
         ] {
             let app = TestShell::new(1280, 800);
@@ -897,7 +898,8 @@ mod tests {
             app.shell(|shell, window, _| {
                 assert!(!shell.state.quick_search.open);
                 assert_eq!(shell.state.split.active().active_route(), &route);
-                assert_eq!(shell.state.split.active_pane, pane);
+                assert_eq!(shell.state.split.panes.len(), 1);
+                assert_eq!(shell.state.split.active_pane, 0);
                 assert!(shell.peek_focus.active_pane_focus.is_focused(window));
                 let docs = match &route {
                     DesktopRoute::Tag(id) => shell.state.store.docs_for_tag(id),
@@ -909,7 +911,7 @@ mod tests {
                     window
                         .frame_snapshot()
                         .elements
-                        .contains_key(format!("desktop.pane.{pane}").as_str())
+                        .contains_key("desktop.pane.0")
                 );
                 assert!(!shell.quick_search_focus.is_focused(window));
             });

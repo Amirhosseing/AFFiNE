@@ -154,25 +154,22 @@ impl RenderOnce for QuickSearchModal {
                 QuickSearchItem::Collection {
                     collection_id,
                     name,
-                    doc_count,
+                    ..
                 } => (
                     ElementId::from(("quick-search-collection", index)),
                     ui::snap_id!("desktop.qs.collection.{collection_id}"),
                     COLLECTION_ICON_SVG,
                     name.clone(),
                     String::new(),
-                    doc_count_label(*doc_count),
+                    String::new(),
                 ),
-                QuickSearchItem::Tag {
-                    tag_name,
-                    doc_count,
-                } => (
+                QuickSearchItem::Tag { tag_name, .. } => (
                     ElementId::from(("quick-search-tag", index)),
                     ui::snap_id!("desktop.qs.tag.{tag_name}"),
                     TAG_ICON_SVG,
                     store.tag_label(tag_name),
                     String::new(),
-                    doc_count_label(*doc_count),
+                    String::new(),
                 ),
                 QuickSearchItem::Command(cmd) => {
                     let mode = match cmd {
@@ -451,14 +448,6 @@ fn command_icon(command: QuickCommandId) -> &'static [u8] {
         QuickCommandId::ToggleSidebar => SIDEBAR_TOGGLE_SVG,
         QuickCommandId::SetPageWidth(_) => DOC_ICON_SVG,
         QuickCommandId::ColorMode(_) => SETTINGS_ICON_SVG,
-    }
-}
-
-fn doc_count_label(count: usize) -> String {
-    if count == 1 {
-        "1 doc".into()
-    } else {
-        format!("{count} docs")
     }
 }
 

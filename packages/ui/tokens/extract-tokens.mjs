@@ -134,6 +134,13 @@ const CORE_ICONS = [
   ['FILE', 'FileIcon'],
   ['HISTORY', 'HistoryIcon'],
   ['VIEW', 'ViewIcon'],
+  // Import and export
+  ['EXPORT', 'ExportIcon'],
+  ['EXPORT_TO_HTML', 'ExportToHtmlIcon'],
+  ['EXPORT_TO_MARKDOWN', 'ExportToMarkdownIcon'],
+  ['EXPORT_TO_PNG', 'ExportToPngIcon'],
+  ['IMPORT', 'ImportIcon'],
+  ['PRINTER', 'PrinterIcon'],
 ];
 
 /**
@@ -1141,6 +1148,12 @@ mod tests {
         assert_eq!(icon_by_name("FileIcon"), Some(&FILE));
         assert_eq!(icon_by_name("HistoryIcon"), Some(&HISTORY));
         assert_eq!(icon_by_name("ViewIcon"), Some(&VIEW));
+        assert_eq!(icon_by_name("ExportIcon"), Some(&EXPORT));
+        assert_eq!(icon_by_name("ExportToHtmlIcon"), Some(&EXPORT_TO_HTML));
+        assert_eq!(icon_by_name("ExportToMarkdownIcon"), Some(&EXPORT_TO_MARKDOWN));
+        assert_eq!(icon_by_name("ExportToPngIcon"), Some(&EXPORT_TO_PNG));
+        assert_eq!(icon_by_name("ImportIcon"), Some(&IMPORT));
+        assert_eq!(icon_by_name("PrinterIcon"), Some(&PRINTER));
     }
 
     #[test]

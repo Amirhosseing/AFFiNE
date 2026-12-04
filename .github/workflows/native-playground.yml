@@ -525,7 +525,7 @@ jobs:
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           t0=$(date +%s)
-          CARGO_ENCODED_RUSTFLAGS="" cargo build --locked --workspace --features harness --bin bs-harness --tests
+          cargo build --locked --workspace --features harness --bin bs-harness --test touch_dispatch
           mkdir -p artifacts
           ./target/debug/bs-harness render \
             --out artifacts/linux-run1.png \

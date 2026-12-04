@@ -185,6 +185,12 @@ await test('fails on passive data segment hit', () => {
       firstSegment: 0,
       firstOffset: 7,
     },
+    {
+      prefix: 'overlay.slash_menu',
+      count: 1,
+      firstSegment: 0,
+      firstOffset: 7,
+    },
   ]);
 });
 
@@ -208,6 +214,7 @@ await test('catches bare container IDs and Slice 9A ratchet prefixes', () => {
       'overlay.table_hover.',
       'chrome.edgeless_element_toolbar.',
       'edgeless.handle.rotate_',
+      'chrome.edgeless_element_toolbar',
     ]
   );
 });

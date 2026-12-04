@@ -16,46 +16,54 @@ pub(super) struct ExportSubmenu {
     scroll: OverlayScroll,
 }
 
+const ENABLE_PDFMAKE_EXPORT: bool = false;
+
 const ACTIONS: &[(ExportFormat, &str, &str, icons::IconDef)] = &[
     (
         ExportFormat::Html,
         "html",
         "Export to HTML",
-        icons::CODE_BLOCK,
+        icons::EXPORT_TO_HTML,
     ),
-    (ExportFormat::Png, "png", "Export to PNG", icons::IMAGE),
+    (
+        ExportFormat::Png,
+        "png",
+        "Export to PNG",
+        icons::EXPORT_TO_PNG,
+    ),
     (
         ExportFormat::Markdown,
         "markdown",
         "Export to Markdown",
-        icons::PAGE,
+        icons::EXPORT_TO_MARKDOWN,
     ),
     (
         ExportFormat::CopyMarkdown,
         "copy_markdown",
         "Copy as Markdown",
-        icons::COPY,
+        icons::EXPORT_TO_MARKDOWN,
     ),
-    (ExportFormat::Pdf, "pdf", "Export to PDF", icons::PAGE),
+    (ExportFormat::Pdf, "pdf", "Export to PDF", icons::PRINTER),
     (
         ExportFormat::Snapshot,
         "snapshot",
         "Export to Snapshot",
         icons::PAGE,
     ),
-    (ExportFormat::Print, "print", "Print", icons::PAGE),
+    (ExportFormat::Print, "print", "Print", icons::PRINTER),
 ];
 
 fn available(
     is_page: bool,
 ) -> impl Iterator<Item = (ExportFormat, &'static str, &'static str, icons::IconDef)> {
-    ACTIONS.iter().copied().filter(move |(format, ..)| {
-        is_page
-            || !matches!(
-                format,
-                ExportFormat::Png | ExportFormat::Pdf | ExportFormat::Print
-            )
-    })
+    ACTIONS
+        .iter()
+        .copied()
+        .filter(move |(format, ..)| match format {
+            ExportFormat::Png | ExportFormat::Print => is_page,
+            ExportFormat::Pdf => is_page && ENABLE_PDFMAKE_EXPORT,
+            _ => true,
+        })
 }
 
 pub(super) fn trigger(palette: DesktopPalette, cx: &Context<DesktopShellView>) -> impl IntoElement {
@@ -82,10 +90,7 @@ pub(super) fn trigger(palette: DesktopPalette, cx: &Context<DesktopShellView>) -
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(glyph(
-                        icons::ARROW_UP_BIG_TOP.svg.as_bytes(),
-                        palette.text_primary,
-                    ))
+                    .child(glyph(icons::EXPORT.svg.as_bytes(), palette.text_primary))
                     .child("Export"),
             )
             .child(glyph(
@@ -379,5 +384,41 @@ fn run(
         },
         Ok(file) => deliver(format, file, window, cx),
         Err(error) => show_error("Export failed", error, window, cx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_menu_matches_web_items_icons_and_pdf_flag() {
+        let page: Vec<_> = available(true)
+            .map(|(_, id, label, icon)| (id, label, icon.name))
+            .collect();
+        assert_eq!(
+            page,
+            [
+                ("html", "Export to HTML", "ExportToHtmlIcon"),
+                ("png", "Export to PNG", "ExportToPngIcon"),
+                ("markdown", "Export to Markdown", "ExportToMarkdownIcon"),
+                ("copy_markdown", "Copy as Markdown", "ExportToMarkdownIcon"),
+                ("snapshot", "Export to Snapshot", "PageIcon"),
+                ("print", "Print", "PrinterIcon"),
+            ]
+        );
+
+        let edgeless: Vec<_> = available(false)
+            .map(|(_, id, label, icon)| (id, label, icon.name))
+            .collect();
+        assert_eq!(
+            edgeless,
+            [
+                ("html", "Export to HTML", "ExportToHtmlIcon"),
+                ("markdown", "Export to Markdown", "ExportToMarkdownIcon"),
+                ("copy_markdown", "Copy as Markdown", "ExportToMarkdownIcon"),
+                ("snapshot", "Export to Snapshot", "PageIcon"),
+            ]
+        );
     }
 }
