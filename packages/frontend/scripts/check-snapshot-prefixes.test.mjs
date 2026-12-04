@@ -61,6 +61,103 @@ const SIDEBAR_AND_PANEL_PREFIXES = [
   'desktop.inspector.journal.next',
 ];
 
+const SNAPSHOT_RATCHET_ADDITIONS = [
+  'chrome.doc_panel_toggle',
+  'chrome.mode_switcher.edgeless',
+  'chrome.mode_switcher.indicator',
+  'chrome.mode_switcher.page',
+  'chrome.nav_back',
+  'chrome.theme_toggle',
+  'chrome.topbar',
+  'desktop.explorer.favorite.',
+  'desktop.explorer.heading',
+  'desktop.explorer.menu.',
+  'desktop.explorer.selected',
+  'desktop.explorer.tag_switch.',
+  'desktop.header.trash.body',
+  'desktop.inspector.frame.item.',
+  'desktop.inspector.journal.activity.empty',
+  'desktop.inspector.journal.conflict.more',
+  'desktop.inspector.journal.conflict.trash.',
+  'desktop.inspector.journal.dot.',
+  'desktop.inspector.journal.tab.',
+  'desktop.pane.0.tab.',
+  'desktop.peek.control.tooltip',
+  'desktop.settings.font.size.thumb',
+  'desktop.sidebar.node.add',
+  'desktop.sidebar.node.more',
+  'desktop.trash.confirm.body',
+  'desktop.trash.confirm.description',
+  'desktop.trash_prompt.body',
+  'desktop.trash_prompt.description',
+  'edgeless.auto_complete.ghost_preview',
+  'edgeless.caption_caret',
+  'edgeless.caption_focus',
+  'edgeless.frame_drop_highlight',
+  'edgeless.inline_edit',
+  'edgeless.marquee',
+  'edgeless.note_slicer',
+  'edgeless.snap_guideline',
+  'edgeless.transform_hud',
+  'overlay.add_block_button',
+  'overlay.block_drag_ghost',
+  'overlay.calendar_day_hover',
+  'overlay.calendar_day_new_row',
+  'overlay.calendar_drag_ghost',
+  'overlay.calendar_drop_settle',
+  'overlay.calendar_event_hover',
+  'overlay.calendar_event_resize_',
+  'overlay.code_lang_picker.empty',
+  'overlay.code_lang_picker.scrollbar',
+  'overlay.code_lang_picker.search',
+  'overlay.database_popover',
+  'overlay.drag_handle',
+  'overlay.drop_indicator',
+  'overlay.equation_editor.done',
+  'overlay.equation_editor.input',
+  'overlay.kanban_card_hover',
+  'overlay.kanban_drag_ghost',
+  'overlay.kanban_drag_placeholder',
+  'overlay.kanban_drop_settle',
+  'overlay.kanban_lane_footer_add',
+  'overlay.keyboard_toolbar.group.',
+  'overlay.keyboard_toolbar.panel.',
+  'overlay.linked_doc_menu.create',
+  'overlay.linked_doc_menu.input_mask',
+  'overlay.linked_doc_menu.more',
+  'overlay.page_marquee',
+  'overlay.pdf_viewer.close',
+  'overlay.pdf_viewer.filename',
+  'overlay.pdf_viewer.header_title',
+  'overlay.pdf_viewer.indicator',
+  'overlay.pdf_viewer.status',
+  'overlay.pdf_viewer.thumbnails_toggle',
+  'overlay.pdf_viewer.zoom_in',
+  'overlay.pdf_viewer.zoom_out',
+  'overlay.pdf_viewer.zoom_reset',
+  'overlay.slash_menu.preview',
+  'overlay.slash_menu.query',
+  'overlay.table_column_drag_ghost',
+  'overlay.table_header_hover',
+  'overlay.table_resize_guide',
+  'overlay.table_row_drag_ghost',
+  'overlay.table_row_drag_handle',
+  'overlay.table_toolbar.axis_selection',
+  'overlay.table_toolbar.more',
+  'overlay.toolbar_tooltip',
+  'overlay.touch_selection_menu',
+  'page.block_placeholder',
+  'page.block_selection',
+  'page.caption_caret',
+  'page.caption_focus',
+  'page.database_cell_focus',
+  'page.local_caret',
+  'page.selection',
+  'page.status',
+  'page.table_area_selection',
+  'page.table_cell_caret',
+];
+
 /**
  * Encodes an unsigned integer as LEB128.
  *
@@ -159,8 +256,14 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 83 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 83);
+test('verifies all 177 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 177);
+  const addedPrefixes = ZERO_IN_PRODUCTION.slice(83);
+  assert.deepEqual(
+    addedPrefixes,
+    [...addedPrefixes].sort(),
+    'New snapshot prefixes must stay sorted lexicographically'
+  );
   assert.equal(
     new Set(ZERO_IN_PRODUCTION).size,
     ZERO_IN_PRODUCTION.length,
@@ -176,17 +279,36 @@ test('verifies all 83 live prefixes including desktop production sources', () =>
       );
     }
   }
+  const additionSet = new Set(SNAPSHOT_RATCHET_ADDITIONS);
+  for (const prefix of SNAPSHOT_RATCHET_ADDITIONS) {
+    for (const existing of ZERO_IN_PRODUCTION) {
+      if (existing === prefix) continue;
+      assert.equal(
+        prefix.startsWith(existing),
+        false,
+        `Redundant addition ${prefix} is already covered by ${existing}`
+      );
+      if (!additionSet.has(existing)) {
+        assert.equal(
+          existing.startsWith(prefix),
+          false,
+          `Addition ${prefix} shadows existing prefix ${existing}`
+        );
+      }
+    }
+  }
   const result = verifySourcePrefixes();
   assert.equal(
     result.ok,
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 83);
+  assert.equal(Object.keys(result.counts).length, 177);
   for (const prefix of [
     ...DESKTOP_PREFIXES,
     ...NEW_DESKTOP_PREFIXES,
     ...SIDEBAR_AND_PANEL_PREFIXES,
+    ...SNAPSHOT_RATCHET_ADDITIONS,
   ]) {
     assert.ok(
       result.counts[prefix] >= 1,
@@ -260,6 +382,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
     ...DESKTOP_PREFIXES,
     ...NEW_DESKTOP_PREFIXES,
     ...SIDEBAR_AND_PANEL_PREFIXES,
+    ...SNAPSHOT_RATCHET_ADDITIONS,
   ]) {
     const payload = `${prefix}item-1`;
     const wasm = buildWasm([buildPassiveDataSection([payload])]);
@@ -278,16 +401,19 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
 
   const dir = mkdtempSync(join(tmpdir(), 'snapshot-prefix-desktop-wasm-'));
   try {
-    const badWasm = join(dir, 'bad.wasm');
-    writeFileSync(
-      badWasm,
-      buildWasm([buildPassiveDataSection(['desktop.qs.doc.doc-1'])])
-    );
-    const failRun = spawnSync(process.execPath, [SCRIPT_PATH, badWasm], {
-      encoding: 'utf8',
-    });
-    assert.equal(failRun.status, 1);
-    assert.match(failRun.stderr, /desktop\.qs\.doc\./);
+    for (const [sample, pattern] of [
+      ['desktop.qs.doc.doc-1', /desktop\.qs\.doc\./],
+      ['desktop.inspector.frame.item.frame-1', /desktop\.inspector\.frame\.item\./],
+      ['overlay.equation_editor.input', /overlay\.equation_editor\.input/],
+    ]) {
+      const badWasm = join(dir, 'bad.wasm');
+      writeFileSync(badWasm, buildWasm([buildPassiveDataSection([sample])]));
+      const failRun = spawnSync(process.execPath, [SCRIPT_PATH, badWasm], {
+        encoding: 'utf8',
+      });
+      assert.equal(failRun.status, 1);
+      assert.match(failRun.stderr, pattern);
+    }
 
     const nonDataPayload = Buffer.from(
       'desktop.qs.doc.doc-1 desktop.qs.cmd.0 desktop.list.doc.a',
@@ -308,6 +434,12 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
         ]),
         buildPassiveDataSection([
           'desktop.inspector.outline.empty',
+          'desktop.inspector.frame.present',
+          'desktop.inspector.frame.empty',
+          'desktop.inspector.frame.list',
+          'desktop.explorer.menu',
+          'desktop.sidebar',
+          'desktop.sidebar.settings',
           'desktop.trash.restore_selected',
           'desktop.trash.delete_selected',
           'desktop.pane.1.topbar.day.2026-12-01',
@@ -321,7 +453,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /83\/83 prefixes at 0/);
+    assert.match(passRun.stdout, /177\/177 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
