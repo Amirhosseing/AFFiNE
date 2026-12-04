@@ -68,6 +68,240 @@ pub(crate) use view_link_popup::LinkHoverPending;
 pub use view_share_ingest::{SharedNoteBlockItem, SharedNoteBlockKind};
 pub(crate) use view_table_cell::{InlineTargetEnd, TablePaintFrame};
 
+/// Opening destination for `@reference` chips and `EmbedLinkedDoc` / `EmbedSyncedDoc` toolbars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceOpenMode {
+    ActiveView,
+    NewTab,
+    SplitView,
+    CenterPeek,
+}
+
+/// Request emitted to the host shell when opening a document reference or linked-doc block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenDocRequest {
+    pub doc_id: String,
+    pub mode: Option<crate::directory::EditorDocMode>,
+    pub block_ids: Vec<String>,
+    pub element_ids: Vec<String>,
+    pub open_mode: ReferenceOpenMode,
+}
+
+type OpenDocHandlerFn = std::rc::Rc<dyn Fn(OpenDocRequest, &mut ui::Window, &mut ui::App)>;
+
+struct RegisteredOpenDocHandler {
+    alive: std::rc::Weak<std::cell::Cell<Option<(f32, f32, f32, f32)>>>,
+    handler: OpenDocHandlerFn,
+}
+
+thread_local! {
+    static OPEN_DOC_HANDLERS: std::cell::RefCell<
+        std::collections::HashMap<usize, RegisteredOpenDocHandler>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn parse_editor_doc_mode(raw: Option<&str>) -> Option<crate::directory::EditorDocMode> {
+    let raw = raw?;
+    if raw.eq_ignore_ascii_case("edgeless") {
+        Some(crate::directory::EditorDocMode::Edgeless)
+    } else if raw.eq_ignore_ascii_case("page") {
+        Some(crate::directory::EditorDocMode::Page)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn open_doc_request_from_reference(
+    doc_id: String,
+    open_mode: ReferenceOpenMode,
+    ref_obj: Option<&y_octo::AHashMap<String, y_octo::Any>>,
+) -> OpenDocRequest {
+    let mut mode = None;
+    let mut block_ids = Vec::new();
+    let mut element_ids = Vec::new();
+    if let Some(y_octo::Any::Object(params)) = ref_obj.and_then(|o| o.get("params")) {
+        if let Some(y_octo::Any::String(raw)) = params.get("mode") {
+            mode = parse_editor_doc_mode(Some(raw.as_str()));
+        }
+        let collect_ids = |key: &str| -> Vec<String> {
+            match params.get(key) {
+                Some(y_octo::Any::Array(items)) => items
+                    .iter()
+                    .filter_map(|v| match v {
+                        y_octo::Any::String(s) if !s.is_empty() => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        block_ids = collect_ids("blockIds");
+        element_ids = collect_ids("elementIds");
+    }
+    OpenDocRequest {
+        doc_id,
+        mode,
+        block_ids,
+        element_ids,
+        open_mode,
+    }
+}
+
+pub(crate) fn open_doc_request_from_json_params(
+    doc_id: String,
+    open_mode: ReferenceOpenMode,
+    params: Option<&serde_json::Value>,
+) -> OpenDocRequest {
+    let collect_ids = |key: &str| -> Vec<String> {
+        params
+            .and_then(|p| p.get(key))
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mode = parse_editor_doc_mode(params.and_then(|p| p.get("mode")).and_then(|v| v.as_str()));
+    OpenDocRequest {
+        doc_id,
+        mode,
+        block_ids: collect_ids("blockIds"),
+        element_ids: collect_ids("elementIds"),
+        open_mode,
+    }
+}
+
+impl crate::PlaygroundView {
+    /// Register a host callback to open linked docs / `@reference` targets in desktop containers.
+    pub fn set_open_doc_handler(
+        &mut self,
+        handler: impl Fn(OpenDocRequest, &mut ui::Window, &mut ui::App) + 'static,
+    ) {
+        let key = std::rc::Rc::as_ptr(&self.embedded_probe) as usize;
+        OPEN_DOC_HANDLERS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            map.retain(|_, entry| entry.alive.strong_count() > 0);
+            map.insert(
+                key,
+                RegisteredOpenDocHandler {
+                    alive: std::rc::Rc::downgrade(&self.embedded_probe),
+                    handler: std::rc::Rc::new(handler),
+                },
+            );
+        });
+        self.overlays
+            .set_open_doc_capabilities(true, true, true, true, false);
+    }
+
+    /// Remove the registered open-doc host callback.
+    pub fn clear_open_doc_handler(&mut self) {
+        let key = std::rc::Rc::as_ptr(&self.embedded_probe) as usize;
+        OPEN_DOC_HANDLERS.with(|cell| {
+            cell.borrow_mut().remove(&key);
+        });
+        self.overlays
+            .set_open_doc_capabilities(false, false, false, false, false);
+    }
+
+    /// Update host capabilities (`new_tab`, `split_view`, `center_peek`, `in_peek`).
+    pub fn set_open_doc_host_caps(
+        &mut self,
+        desktop: bool,
+        new_tab: bool,
+        split_view: bool,
+        center_peek: bool,
+        in_peek: bool,
+    ) {
+        self.overlays
+            .set_open_doc_capabilities(desktop, new_tab, split_view, center_peek, in_peek);
+    }
+
+    pub(crate) fn dispatch_open_doc_request(
+        &mut self,
+        request: OpenDocRequest,
+        window: &mut ui::Window,
+        cx: &mut ui::Context<Self>,
+    ) {
+        let key = std::rc::Rc::as_ptr(&self.embedded_probe) as usize;
+        let registered = OPEN_DOC_HANDLERS.with(|cell| {
+            let map = cell.borrow();
+            map.get(&key)
+                .filter(|entry| entry.alive.strong_count() > 0)
+                .map(|entry| entry.handler.clone())
+        });
+        if let Some(handler) = registered {
+            handler(request, window, cx);
+        } else {
+            self.open_linked_doc(&request.doc_id, Some(window), cx);
+        }
+    }
+
+    /// Hit-test an inline `@reference` chip in Page or Active Note at `position`, returning its params.
+    pub fn inline_reference_hit_info_at(
+        &self,
+        position: ui::Point<ui::Pixels>,
+        window: &ui::Window,
+    ) -> Option<OpenDocRequest> {
+        let (vx, vy) = self.point_in_view(position);
+        if self.overlays.shields_point(vx, vy) {
+            return None;
+        }
+        let (target, _) =
+            self.hit_link_popup_target_at(f32::from(position.x), f32::from(position.y), window)?;
+        let LinkPopupTarget::Reference {
+            block_id,
+            utf16_offset,
+            page_id,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        let ref_obj = self
+            .page()
+            .and_then(|page| page.read_editable_text(&block_id).ok())
+            .and_then(|(rich, _)| {
+                view_link_popup::reference_object_at(&rich, utf16_offset, &page_id)
+            });
+        Some(open_doc_request_from_reference(
+            page_id,
+            ReferenceOpenMode::ActiveView,
+            ref_obj.as_ref(),
+        ))
+    }
+
+    /// Hit-test an `EmbedLinkedDoc` card block in Page or Active Note at `position`, returning its params.
+    pub fn embed_linked_doc_hit_info_at(
+        &self,
+        position: ui::Point<ui::Pixels>,
+        window: &ui::Window,
+    ) -> Option<OpenDocRequest> {
+        let (vx, vy) = self.point_in_view(position);
+        if self.overlays.shields_point(vx, vy) {
+            return None;
+        }
+        let block_id = self.embed_linked_doc_block_id_at(
+            f32::from(position.x),
+            f32::from(position.y),
+            window,
+        )?;
+        let node = self.snapshot.as_ref()?.block(&block_id)?;
+        let blocksuite_playground_doc::read::BlockContent::EmbedLinkedDoc { page_id, .. } =
+            &node.content
+        else {
+            return None;
+        };
+        Some(open_doc_request_from_json_params(
+            page_id.clone(),
+            ReferenceOpenMode::ActiveView,
+            node.props.get("prop:params"),
+        ))
+    }
+}
+
 impl OverlayHost for crate::PlaygroundView {
     fn block_url(&self, doc_id: &str, block_id: &str) -> String {
         self.page_block_url(doc_id, &[block_id])

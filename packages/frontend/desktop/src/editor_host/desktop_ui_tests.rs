@@ -788,3 +788,848 @@ fn center_peek_presentation_does_not_take_over_the_workbench() {
         );
     });
 }
+
+#[cfg(test)]
+mod reference_open_menu_tests {
+    use super::*;
+
+    fn save_27d_evidence(desktop: &Desktop, file: &str) {
+        desktop
+            .platform
+            .advance_clock(std::time::Duration::from_millis(250));
+        desktop.frame();
+        desktop
+            .platform
+            .advance_clock(std::time::Duration::from_millis(250));
+        desktop.frame();
+        let Some(dir) = std::env::var_os("EVIDENCE_27D_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (image, expected) = desktop.inspect(|_, window, _| {
+            let vp = window.viewport_size();
+            (
+                window.render_to_image().unwrap(),
+                (f32::from(vp.width) as u32, f32::from(vp.height) as u32),
+            )
+        });
+        assert_eq!(image.dimensions(), expected);
+        image.save(dir.join(file)).unwrap();
+    }
+
+    fn first_note_id(view: &playground::PlaygroundView) -> String {
+        view.page_snapshot()
+            .unwrap()
+            .root
+            .as_ref()
+            .unwrap()
+            .children
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.content,
+                    blocksuite_playground_doc::read::BlockContent::Note { hidden: false, .. }
+                )
+            })
+            .unwrap()
+            .id
+            .clone()
+    }
+
+    fn active_doc_reference_chip_center(
+        desktop: &Desktop,
+        target_page_id: &str,
+    ) -> ui::Point<ui::Pixels> {
+        use blocksuite_editor::{
+            block_flow::{FlowTextLayout, page_geometry_with_full_width},
+            rich_text::DecorationKind,
+        };
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            let editor = editor.read(cx);
+            let layout = editor.flow_layout().unwrap();
+            let (block, deco) = layout
+                .blocks
+                .iter()
+                .find_map(|block| {
+                    let text = block.body.text.as_ref()?;
+                    let FlowTextLayout::Rich(rich) = &text.layout else {
+                        return None;
+                    };
+                    let deco = rich.inline_decorations().iter().find(|d| {
+                        matches!(
+                            &d.kind,
+                            DecorationKind::ReferenceChip(r) if r.page_id == target_page_id
+                        )
+                    })?;
+                    Some((block, deco))
+                })
+                .expect("reference chip in layout");
+            let text = block.body.text.as_ref().unwrap();
+            let (origin, size) = editor.canvas_rect(window);
+            let column = page_geometry_with_full_width(
+                size.width.into(),
+                editor.is_current_page_full_width(),
+            )
+            .column_x;
+            point(
+                origin.x + px(column + block.x + text.x) + deco.bounds.center().x,
+                origin.y + px(block.y + text.y - editor.scroll_offset()) + deco.bounds.center().y,
+            )
+        })
+    }
+
+    fn find_reference_caret_in_editor(
+        view: &playground::PlaygroundView,
+        target_page_id: &str,
+    ) -> playground::overlays::ActiveSelection {
+        let layout = view.flow_layout().unwrap();
+        let (block_id, offset) = layout
+            .blocks
+            .iter()
+            .find_map(|block| {
+                let text = block.body.text.as_ref()?;
+                let blocksuite_editor::block_flow::FlowTextLayout::Rich(rich) = &text.layout else {
+                    return None;
+                };
+                let deco = rich.inline_decorations().iter().find(|d| {
+                    matches!(
+                        &d.kind,
+                        blocksuite_editor::rich_text::DecorationKind::ReferenceChip(r)
+                            if r.page_id == target_page_id
+                    )
+                })?;
+                Some((block.block_id.clone(), deco.source_utf16.start as usize))
+            })
+            .expect("reference chip block and offset");
+        playground::overlays::ActiveSelection::caret(block_id, offset)
+    }
+
+    fn append_reference_block_in_editor(
+        shell: &mut DesktopShellView,
+        editor: ui::Entity<playground::PlaygroundView>,
+        block_id: &str,
+        target_page_id: &str,
+        cx: &mut Context<DesktopShellView>,
+    ) {
+        use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
+        use y_octo::{Any, TextAttributes};
+        editor.update(cx, |view, cx| {
+            let doc_id = view.active_doc_id().unwrap().to_string();
+            let note_id = first_note_id(view);
+            view.edit_document(cx, |doc| {
+                let page = doc.workspace.page_mut(&doc_id).unwrap();
+                page.add_block(
+                    block_id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: " ".into(),
+                    },
+                    Some(&note_id),
+                    Some(0),
+                    9_001,
+                )
+                .unwrap();
+                let ref_obj = [
+                    ("type".to_string(), Any::String("LinkedPage".into())),
+                    ("pageId".to_string(), Any::String(target_page_id.into())),
+                ]
+                .into_iter()
+                .collect();
+                page.format_text(
+                    block_id,
+                    "prop:text",
+                    0,
+                    1,
+                    TextAttributes::from([(
+                        "reference".to_string(),
+                        Any::Object(Box::new(ref_obj)),
+                    )]),
+                    9_002,
+                )
+                .unwrap();
+            });
+        });
+        shell.sync_editors(cx);
+    }
+
+    #[test]
+    fn desktop_reference_open_menu_routes_split_peek_new_tab_and_peek_promotion() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+        state.sidebar.open = false;
+        let desktop = Desktop::new(state);
+        let home_doc = desktop.inspect(|shell, _, _| {
+            shell
+                .state
+                .split
+                .active()
+                .active_route()
+                .doc_id()
+                .unwrap()
+                .to_string()
+        });
+
+        // Open @reference `Open | ▾` in active pane (q-1 -> doc-sync) and capture Light/Dark evidence.
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-sync");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop
+            .platform
+            .advance_clock(std::time::Duration::from_millis(250));
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+        save_27d_evidence(&desktop, "after-ref-open-menu-light.png");
+        desktop.change(|state| state.set_theme_preference(ThemePreference::Dark));
+        save_27d_evidence(&desktop, "after-ref-open-menu-dark.png");
+        desktop.change(|state| state.set_theme_preference(ThemePreference::Light));
+
+        // 0. Native desktop (`web_chrome = false`) ActiveView keeps tabs.len() == 1 & same tab_id.
+        let initial_tab_id = desktop.inspect(|shell, _, _| {
+            assert!(!shell.state.web_chrome);
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 1);
+            shell.state.split.panes[0].active_tab().id
+        });
+        desktop.click("overlay.link_popup.open_doc");
+        desktop.inspect(|shell, _, _| {
+            let pane = &shell.state.split.panes[0];
+            assert_eq!(
+                pane.tabs.len(),
+                1,
+                "ActiveView must navigate in-place without adding a tab"
+            );
+            assert_eq!(pane.active_tab().id, initial_tab_id);
+            assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+        });
+        desktop.change(|state| {
+            let scope = state.current_scope();
+            state
+                .split
+                .active_mut()
+                .navigate(scope, DesktopRoute::Doc(home_doc.clone()), None);
+            state.split.sync_app_tab();
+        });
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-sync");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+
+        // 1. Open in split view -> creates 2 panes, pane 1 shows `doc-sync`.
+        desktop.click("overlay.link_popup.open_menu.split_view");
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[1].active_route().doc_id(),
+                Some("doc-sync")
+            );
+        });
+        desktop.change(|state| {
+            assert!(state.split.close_pane(1));
+        });
+
+        // 2. Open in new tab -> pushes a fresh tab for `doc-sync` each time (`open_header_doc_in_new_tab`).
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-sync");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+        desktop.click("overlay.link_popup.open_menu.new_tab");
+        let sync_tab_id_1 = desktop.inspect(|shell, _, _| {
+            let pane = &shell.state.split.panes[0];
+            assert_eq!(pane.tabs.len(), 2);
+            assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+            pane.active_tab().id
+        });
+        desktop.change(|state| {
+            state.split.panes[0].select_tab(0);
+            state.split.sync_app_tab();
+        });
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-sync");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+        desktop.click("overlay.link_popup.open_menu.new_tab");
+        let sync_tab_id_2 = desktop.inspect(|shell, _, _| {
+            let pane = &shell.state.split.panes[0];
+            assert_eq!(pane.tabs.len(), 3);
+            assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+            let id = pane.active_tab().id;
+            assert_ne!(id, sync_tab_id_1);
+            id
+        });
+        desktop.change(|state| {
+            state.split.close_app_tab(sync_tab_id_2);
+            state.split.close_app_tab(sync_tab_id_1);
+            state.split.panes[0].select_tab(0);
+            state.split.sync_app_tab();
+        });
+
+        // 3. Open in center peek -> opens PeekView on `doc-sync`; from inside Peek,
+        //    `Open in center peek` switches Peek target, and `Open this doc` closes Peek & opens main pane.
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-sync");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+        desktop.click("overlay.link_popup.open_menu.center_peek");
+        desktop.inspect(|shell, _, _| {
+            assert!(shell.state.peek_view.is_open());
+            assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-sync"));
+        });
+
+        desktop.inspect(|shell, _, cx| {
+            let peek = shell.editor_host().peek_entity().unwrap();
+            append_reference_block_in_editor(shell, peek.clone(), "peek-ref-arch", "doc-arch", cx);
+        });
+        desktop.frame();
+        desktop.inspect(|shell, window, cx| {
+            let peek = shell.editor_host().peek_entity().unwrap();
+            peek.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-arch");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+        desktop.click("overlay.link_popup.open_menu.center_peek");
+        desktop.inspect(|shell, _, _| {
+            assert!(shell.state.peek_view.is_open());
+            assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-arch"));
+        });
+
+        // Ensure ActiveView inside Peek closes Peek and reuses the active tab ID (no new tab).
+        desktop.inspect(|shell, window, cx| {
+            let peek = shell.editor_host().peek_entity().unwrap();
+            peek.update(cx, |view, cx| {
+                let sel = find_reference_caret_in_editor(view, "doc-board");
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SetSelection(Some(sel)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.link_popup.open_menu");
+        desktop.click("overlay.link_popup.open_menu.active_view");
+        desktop.inspect(|shell, _, _| {
+            assert!(!shell.state.peek_view.is_open());
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 1);
+            assert_eq!(shell.state.split.panes[0].active_tab().id, initial_tab_id);
+            assert_eq!(
+                shell.state.split.active().active_route().doc_id(),
+                Some("doc-board")
+            );
+        });
+    }
+
+    #[test]
+    fn desktop_embed_linked_doc_open_menu_routes_and_evidence() {
+        use blocksuite_playground_doc::schema::BlockSpec;
+
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+        state.sidebar.open = false;
+        let desktop = Desktop::new(state);
+        desktop.inspect(|shell, _, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let doc_id = view.active_doc_id().unwrap().to_string();
+                let note_id = first_note_id(view);
+                view.edit_document(cx, |doc| {
+                    doc.workspace
+                        .page_mut(&doc_id)
+                        .unwrap()
+                        .add_block(
+                            "e-top-arch",
+                            BlockSpec::EmbedLinkedDoc {
+                                page_id: "doc-arch".into(),
+                                style: "horizontal".into(),
+                                caption: String::new(),
+                            },
+                            Some(&note_id),
+                            None,
+                            9_010,
+                        )
+                        .unwrap();
+                });
+            });
+            shell.sync_editors(cx);
+        });
+        desktop.frame();
+
+        desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                view.dispatch_overlay(
+                    playground::overlays::OverlayEvent::SelectBlock("e-top-arch".into()),
+                    window,
+                    cx,
+                );
+            });
+        });
+        desktop.frame();
+        desktop.click("overlay.embed_toolbar.open_menu_trigger");
+        save_27d_evidence(&desktop, "after-embed-open-menu-light.png");
+        desktop.change(|state| state.set_theme_preference(ThemePreference::Dark));
+        save_27d_evidence(&desktop, "after-embed-open-menu-dark.png");
+        desktop.change(|state| state.set_theme_preference(ThemePreference::Light));
+
+        // Split view
+        desktop.click("overlay.embed_toolbar.open_menu.split_view");
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[1].active_route().doc_id(),
+                Some("doc-arch")
+            );
+        });
+        desktop.change(|state| {
+            assert!(state.split.close_pane(1));
+        });
+
+        // Center peek
+        desktop.click("overlay.embed_toolbar.open_menu_trigger");
+        desktop.click("overlay.embed_toolbar.open_menu.center_peek");
+        desktop.inspect(|shell, _, _| {
+            assert!(shell.state.peek_view.is_open());
+            assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-arch"));
+        });
+        desktop.change(|state| state.peek_view.close());
+
+        // New tab
+        desktop.click("overlay.embed_toolbar.open_menu_trigger");
+        desktop.click("overlay.embed_toolbar.open_menu.new_tab");
+        desktop.inspect(|shell, _, _| {
+            let pane = &shell.state.split.panes[0];
+            assert!(pane.tabs.len() >= 2);
+            assert_eq!(pane.active_route().doc_id(), Some("doc-arch"));
+        });
+    }
+
+    #[test]
+    fn desktop_new_tab_url_includes_mode_block_and_element_ids() {
+        let full = crate::editor_host::references::desktop_new_tab_url(
+            "ws/1",
+            "doc:sync",
+            Some(DocViewMode::Edgeless),
+            &["b-1".into(), String::new(), "b 2".into()],
+            &["el:1".into()],
+        );
+        assert_eq!(
+            full,
+            "/desktop/?workspace=ws%2F1&doc=doc%3Async&mode=edgeless&blockIds=b-1,b%202&elementIds=el%3A1"
+        );
+        let minimal =
+            crate::editor_host::references::desktop_new_tab_url("ws1", "doc1", None, &[], &[]);
+        assert_eq!(minimal, "/desktop/?workspace=ws1&doc=doc1");
+    }
+
+    #[test]
+    fn desktop_embed_linked_doc_modifiers_and_middle_click_route_correctly() {
+        use blocksuite_playground_doc::schema::BlockSpec;
+        use ui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        };
+
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+        state.sidebar.open = false;
+        let desktop = Desktop::new(state);
+        let home_doc = desktop.inspect(|shell, _, _| {
+            shell
+                .state
+                .split
+                .active()
+                .active_route()
+                .doc_id()
+                .unwrap()
+                .to_string()
+        });
+        desktop.inspect(|shell, _, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            editor.update(cx, |view, cx| {
+                let doc_id = view.active_doc_id().unwrap().to_string();
+                let note_id = first_note_id(view);
+                view.edit_document(cx, |doc| {
+                    let page = doc.workspace.page_mut(&doc_id).unwrap();
+                    page.add_block(
+                        "e-mod-arch",
+                        BlockSpec::EmbedLinkedDoc {
+                            page_id: "doc-arch".into(),
+                            style: "horizontal".into(),
+                            caption: String::new(),
+                        },
+                        Some(&note_id),
+                        None,
+                        9_020,
+                    )
+                    .unwrap();
+                    let params = [("mode".to_string(), y_octo::Any::String("edgeless".into()))]
+                        .into_iter()
+                        .collect();
+                    page.set_block_prop(
+                        "e-mod-arch",
+                        "prop:params",
+                        y_octo::SessionValue::Any(y_octo::Any::Object(Box::new(params))),
+                        9_021,
+                    )
+                    .unwrap();
+                });
+            });
+            shell.sync_editors(cx);
+        });
+        desktop.frame();
+
+        let card_center = desktop.inspect(|shell, window, cx| {
+            let editor = shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap();
+            let editor = editor.read(cx);
+            let layout = editor.flow_layout().unwrap();
+            let block = layout.block("e-mod-arch").unwrap();
+            let rect = block.rect();
+            let (origin, size) = editor.canvas_rect(window);
+            let column = playground::block_flow::page_geometry_with_full_width(
+                size.width.into(),
+                editor.is_current_page_full_width(),
+            )
+            .column_x;
+            ui::point(
+                origin.x + ui::px(column + rect.x + rect.w * 0.5),
+                origin.y + ui::px(rect.y + rect.h * 0.5 - editor.scroll_offset()),
+            )
+        });
+
+        let click_card = |desktop: &Desktop, button: MouseButton, modifiers: Modifiers| {
+            desktop
+                .window
+                .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: card_center,
+                    modifiers,
+                    ..Default::default()
+                }));
+            desktop
+                .window
+                .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position: card_center,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            desktop
+                .window
+                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position: card_center,
+                    modifiers,
+                    click_count: 1,
+                }));
+            desktop.frame();
+        };
+
+        // 1. Plain left click selects card & shows toolbar without navigating.
+        click_card(&desktop, MouseButton::Left, Modifiers::default());
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(
+                shell.state.split.active().active_route().doc_id(),
+                Some(home_doc.as_str())
+            );
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 1);
+        });
+        assert!(desktop.inspect(|_, window, _| {
+            window
+                .frame_snapshot()
+                .elements
+                .contains_key("overlay.embed_toolbar.open")
+        }));
+
+        // 2. Cmd/Ctrl + Left opens card doc in new tab.
+        click_card(
+            &desktop,
+            MouseButton::Left,
+            Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            },
+        );
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[0].active_route().doc_id(),
+                Some("doc-arch")
+            );
+            assert_eq!(
+                shell.state.split.panes[0].active_tab().mode,
+                DocViewMode::Edgeless
+            );
+        });
+        desktop.change(|state| {
+            let id = state.split.panes[0].tabs[1].id;
+            state.split.close_app_tab(id);
+            let scope = state.current_scope();
+            state.split.active_mut().navigate(
+                scope,
+                crate::split_view::DesktopRoute::Doc(home_doc.clone()),
+                None,
+            );
+        });
+        desktop.frame();
+
+        // 3. Middle click opens card doc in new tab.
+        click_card(&desktop, MouseButton::Middle, Modifiers::default());
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[0].active_route().doc_id(),
+                Some("doc-arch")
+            );
+        });
+        desktop.change(|state| {
+            let id = state.split.panes[0].tabs[1].id;
+            state.split.close_app_tab(id);
+            let scope = state.current_scope();
+            state.split.active_mut().navigate(
+                scope,
+                crate::split_view::DesktopRoute::Doc(home_doc.clone()),
+                None,
+            );
+        });
+        desktop.frame();
+
+        // 4. Cmd/Ctrl + Alt + Left opens card doc in split view.
+        click_card(
+            &desktop,
+            MouseButton::Left,
+            Modifiers {
+                platform: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[1].active_route().doc_id(),
+                Some("doc-arch")
+            );
+        });
+    }
+
+    #[test]
+    fn desktop_inline_reference_modifiers_and_middle_click_route_correctly() {
+        use ui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        };
+
+        let click_chip = |desktop: &Desktop, button: MouseButton, modifiers: Modifiers| {
+            let at = active_doc_reference_chip_center(desktop, "doc-sync");
+            desktop
+                .window
+                .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                    position: at,
+                    modifiers,
+                    ..Default::default()
+                }));
+            desktop
+                .window
+                .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            desktop
+                .window
+                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count: 1,
+                }));
+            desktop.frame();
+        };
+
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+        state.sidebar.open = false;
+        let desktop = Desktop::new(state);
+        let home_doc = desktop.inspect(|shell, _, _| {
+            shell
+                .state
+                .split
+                .active()
+                .active_route()
+                .doc_id()
+                .unwrap()
+                .to_string()
+        });
+
+        // 1. Middle-click opens in new tab.
+        click_chip(&desktop, MouseButton::Middle, Modifiers::default());
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[0].active_route().doc_id(),
+                Some("doc-sync")
+            );
+        });
+        desktop.change(|state| {
+            let id = state.split.panes[0].tabs[1].id;
+            state.split.close_app_tab(id);
+            state.open_doc_in_active_pane(&home_doc);
+        });
+
+        // 2. Cmd/Ctrl + Left click opens in new tab.
+        click_chip(
+            &desktop,
+            MouseButton::Left,
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        );
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[0].active_route().doc_id(),
+                Some("doc-sync")
+            );
+        });
+        desktop.change(|state| {
+            let id = state.split.panes[0].tabs[1].id;
+            state.split.close_app_tab(id);
+            state.open_doc_in_active_pane(&home_doc);
+        });
+
+        // 3. Alt + Left click at >= 640px opens in split view; Cmd/Ctrl + Alt + Left also opens split view.
+        click_chip(
+            &desktop,
+            MouseButton::Left,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[1].active_route().doc_id(),
+                Some("doc-sync")
+            );
+        });
+        desktop.change(|state| {
+            assert!(state.split.close_pane(1));
+        });
+
+        click_chip(
+            &desktop,
+            MouseButton::Left,
+            Modifiers {
+                platform: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        desktop.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes.len(), 2);
+            assert_eq!(
+                shell.state.split.panes[1].active_route().doc_id(),
+                Some("doc-sync")
+            );
+        });
+        desktop.change(|state| {
+            assert!(state.split.close_pane(1));
+        });
+
+        // 4. Narrow (< 640px) Alt + Left does NOT open split view.
+        let mut narrow_state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+        narrow_state.sidebar.open = false;
+        let narrow = Desktop::new_sized(narrow_state, 500, 800);
+        click_chip(
+            &narrow,
+            MouseButton::Left,
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        );
+        narrow.inspect(|shell, _, _| {
+            assert_eq!(shell.state.split.panes.len(), 1);
+        });
+    }
+}

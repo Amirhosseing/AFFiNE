@@ -134,16 +134,24 @@ impl PlaygroundView {
             return;
         };
         match action {
+            EmbedToolbarAction::ToggleOpenMenu => {
+                self.overlays.toggle_embed_open_menu(block_id);
+                cx.notify();
+            }
+            EmbedToolbarAction::OpenViewMenu => {
+                self.overlays.open_embed_view_menu(block_id);
+                cx.notify();
+            }
             EmbedToolbarAction::Open => match &node.content {
                 BlockContent::EmbedLinkedDoc { page_id, .. }
                 | BlockContent::EmbedSyncedDoc { page_id, .. } => {
-                    self.dispatch_overlay_event(
-                        OverlayEvent::OpenEmbedDoc {
-                            page_id: page_id.clone(),
-                        },
-                        window,
-                        cx,
+                    self.overlays.close_block_submenu();
+                    let req = super::open_doc_request_from_json_params(
+                        page_id.clone(),
+                        super::ReferenceOpenMode::ActiveView,
+                        node.props.get("prop:params"),
                     );
+                    self.dispatch_open_doc_request(req, window, cx);
                 }
                 BlockContent::ExternalEmbed { url, .. } => {
                     if let Some(clean) = sanitize_url(url).filter(|u| !u.starts_with('#')) {
@@ -154,6 +162,42 @@ impl PlaygroundView {
                 }
                 _ => {}
             },
+            EmbedToolbarAction::OpenInNewTab
+            | EmbedToolbarAction::OpenInSplitView
+            | EmbedToolbarAction::OpenInCenterPeek => {
+                let open_mode = match action {
+                    EmbedToolbarAction::OpenInNewTab => {
+                        if self.is_touch_host() {
+                            return;
+                        }
+                        super::ReferenceOpenMode::NewTab
+                    }
+                    EmbedToolbarAction::OpenInSplitView => {
+                        if self.is_touch_host() || f32::from(window.viewport_size().width) < 640.0 {
+                            return;
+                        }
+                        super::ReferenceOpenMode::SplitView
+                    }
+                    EmbedToolbarAction::OpenInCenterPeek => {
+                        if self.is_touch_host() {
+                            return;
+                        }
+                        super::ReferenceOpenMode::CenterPeek
+                    }
+                    _ => return,
+                };
+                if let BlockContent::EmbedLinkedDoc { page_id, .. }
+                | BlockContent::EmbedSyncedDoc { page_id, .. } = &node.content
+                {
+                    self.overlays.close_block_submenu();
+                    let req = super::open_doc_request_from_json_params(
+                        page_id.clone(),
+                        open_mode,
+                        node.props.get("prop:params"),
+                    );
+                    self.dispatch_open_doc_request(req, window, cx);
+                }
+            }
             EmbedToolbarAction::Caption => {
                 if !self.page_readonly {
                     self.dispatch_overlay_event(

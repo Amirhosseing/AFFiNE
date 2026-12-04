@@ -10,7 +10,7 @@ mod directory;
 mod presentation;
 mod references;
 
-pub(crate) use references::{open_inline_reference, reference_modifiers};
+pub(crate) use references::{configure_open_doc_host, open_inline_reference, reference_modifiers};
 
 use std::{
     cell::{Cell, RefCell},
@@ -369,6 +369,7 @@ impl DesktopEditorHost {
                 view.set_on_presentation_fullscreen_change(move |_| fullscreen_callback.set(true));
             }
             view.set_doc_directory(Box::new(directory.clone()));
+            configure_open_doc_host(view, pane_id, shell.clone());
             view.set_on_active_doc_changed(Box::new(move |target_doc| {
                 *pending_open_cb.borrow_mut() =
                     Some((target_doc.to_string(), reference_shift.get()));
@@ -3123,15 +3124,13 @@ pub(crate) mod tests {
         }
     }
 
-    fn assert_reference_reuses_edgeless_tab(promote_peek: bool) {
+    fn assert_peek_promotion_reuses_edgeless_tab() {
         use crate::DocViewMode;
 
         let ui = ReferenceTestShell::new();
         let open = || {
-            ui.click_reference("doc-sync", Some("edgeless"), promote_peek);
-            if promote_peek {
-                ui.click_element("desktop.peek.open_current");
-            }
+            ui.click_reference("doc-sync", Some("edgeless"), true);
+            ui.click_element("desktop.peek.open_current");
             ui.update(|shell, _, _| {
                 let pane = shell.state.split.active();
                 assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
@@ -3155,19 +3154,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn repeated_inline_reference_click_reuses_the_edgeless_tab() {
-        assert_reference_reuses_edgeless_tab(false);
+    fn repeated_inline_reference_click_navigates_active_tab_and_returns_via_back() {
+        use crate::DocViewMode;
+
+        let ui = ReferenceTestShell::new();
+        let source_tab = ui.update(|shell, _, _| {
+            assert_eq!(shell.state.split.panes[0].tabs.len(), 1);
+            shell.state.split.active().active_tab().id
+        });
+        for _ in 0..2 {
+            ui.click_reference("doc-sync", Some("edgeless"), false);
+            ui.update(|shell, _, cx| {
+                let pane = shell.state.split.active_mut();
+                assert_eq!(pane.tabs.len(), 1);
+                assert_eq!(pane.active_tab().id, source_tab);
+                assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+                assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
+                assert!(pane.go_back());
+                pane.set_mode(DocViewMode::Page);
+                shell.state.split.sync_app_tab();
+                cx.notify();
+            });
+            ui.frame();
+            ui.update(|shell, _, _| {
+                let pane = shell.state.split.active();
+                assert_eq!(pane.tabs.len(), 1);
+                assert_eq!(pane.active_tab().id, source_tab);
+                assert_eq!(pane.active_route().doc_id(), Some("doc-arch"));
+            });
+        }
     }
 
     #[test]
     fn repeated_peek_promotion_reuses_the_edgeless_tab() {
-        assert_reference_reuses_edgeless_tab(true);
+        assert_peek_promotion_reuses_edgeless_tab();
     }
 
-    fn assert_reference_focuses_target_with_parked_split(target: &str, mode: Option<&str>) {
+    #[test]
+    fn reference_with_different_mode_leaves_the_parked_split_intact() {
         use crate::DocViewMode;
 
         let journal = "doc-journal-today";
+        let target = "doc-sync";
         let ui = ReferenceTestShell::new();
         let parked_tab = ui.update(|shell, _, cx| {
             let state = &mut shell.state;
@@ -3182,22 +3210,19 @@ pub(crate) mod tests {
         });
         ui.frame();
         ui.return_to_reference_source();
-        ui.click_reference(target, mode, false);
+        let source_tab = ui.update(|shell, _, _| shell.state.split.active().active_tab().id);
+        ui.click_reference(target, Some("edgeless"), false);
 
         ui.update(|shell, _, _| {
             let split = &shell.state.split;
             assert_eq!(split.active_pane, 0);
+            assert_eq!(split.active().active_tab().id, source_tab);
+            assert_ne!(split.active().active_tab().id, parked_tab);
             assert_eq!(split.active().active_route().doc_id(), Some(target));
             assert_eq!(split.active().active_mode(), DocViewMode::Edgeless);
-            if mode.is_some() {
-                assert_ne!(split.active().active_tab().id, parked_tab);
-                assert!(!split.is_split());
-            } else {
-                assert_eq!(split.active().active_tab().id, parked_tab);
-                assert!(split.is_split());
-            }
+            assert!(!split.is_split());
             let [right] = split.app_tab_split_panes(parked_tab) else {
-                panic!("expected one split pane for the original tab");
+                panic!("expected one split pane for the parked tab");
             };
             assert_eq!(right.active_route().doc_id(), Some(journal));
             assert_eq!(right.active_mode(), DocViewMode::Page);
@@ -3205,13 +3230,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reference_with_different_mode_leaves_the_parked_split_intact() {
-        assert_reference_focuses_target_with_parked_split("doc-sync", Some("edgeless"));
-    }
+    fn inline_reference_in_split_left_pane_navigates_in_place_without_breaking_split() {
+        use crate::DocViewMode;
 
-    #[test]
-    fn reference_with_same_mode_reuses_the_split_tab_and_focuses_the_target() {
-        assert_reference_focuses_target_with_parked_split("doc-board", None);
+        let journal = "doc-journal-today";
+        let ui = ReferenceTestShell::new();
+        let split_tab = ui.update(|shell, _, cx| {
+            let state = &mut shell.state;
+            let tab = state.split.active().active_tab().id;
+            state.open_doc_in_split(journal);
+            assert!(state.split.is_split());
+            state.split.focus_pane(0);
+            assert_eq!(
+                state.split.active().active_route().doc_id(),
+                Some("doc-arch")
+            );
+            cx.notify();
+            tab
+        });
+        ui.frame();
+        ui.click_reference("doc-board", None, false);
+
+        ui.update(|shell, _, _| {
+            let split = &shell.state.split;
+            assert_eq!(split.panes.len(), 2);
+            assert_eq!(split.active_pane, 0);
+            assert_eq!(split.active().active_tab().id, split_tab);
+            assert_eq!(split.active().active_route().doc_id(), Some("doc-board"));
+            assert_eq!(split.active().active_mode(), DocViewMode::Edgeless);
+            assert_eq!(split.panes[1].active_route().doc_id(), Some(journal));
+            assert_eq!(split.panes[1].active_mode(), DocViewMode::Page);
+        });
     }
 
     #[test]

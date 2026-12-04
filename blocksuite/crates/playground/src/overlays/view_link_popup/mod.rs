@@ -22,8 +22,8 @@ use crate::{
 
 use super::{
     CONTEXT_TOAST_MS, LINK_HOVER_DELAY_MS, LinkPopupAction, LinkPopupTarget, MarkState,
-    OverlayEvent, SelectionFormat, bounding_rect, card_embed_kind_for_url, embed_view_kind_for_url,
-    find_parent,
+    OverlayEvent, ReferenceOpenMode, SelectionFormat, bounding_rect, card_embed_kind_for_url,
+    embed_view_kind_for_url, find_parent, open_doc_request_from_reference,
 };
 
 pub(crate) use memo::LinkHoverPending;
@@ -398,21 +398,21 @@ impl PlaygroundView {
         Some((self.map_target_for_preedit_commit(target)?, anchor))
     }
 
-    fn link_popup_target_at(
+    /// Hit-test active Page or Active Note target layout and world `(wx, wy)` at window `(x, y)`.
+    fn with_overlay_world_at<R>(
         &self,
         x: f32,
         y: f32,
         window: &Window,
-        known: Option<&LinkPopupTarget>,
-    ) -> Option<(LinkPopupTarget, FlowRect, bool)> {
+        f: impl FnOnce(&FlowLayout, f32, f32) -> Option<R>,
+    ) -> Option<R> {
         let (origin, canvas_size) = self.canvas_rect(window);
         let position = point(px(x), px(y));
         if !Bounds::new(origin, canvas_size).contains(&position) {
             return None;
         }
         let target = self.active_overlay_target_with_bounds()?;
-        let transform = target.transform;
-        let (wx, wy) = if let Some(transform) = transform {
+        let (wx, wy) = if let Some(transform) = target.transform {
             self.active_link_note_id()?;
             let (wx, wy) = transform.screen_to_local(x, y);
             if !target.content_bounds?.contains(wx, wy) {
@@ -423,15 +423,45 @@ impl PlaygroundView {
             let geom = self.current_page_geometry(f32::from(canvas_size.width));
             self.window_to_page_world(position, geom.column_x)
         };
-        for block in &target.layout.blocks {
-            if !block.rect().contains(wx, wy) {
-                continue;
+        f(&target.layout, wx, wy)
+    }
+
+    pub(super) fn embed_linked_doc_block_id_at(
+        &self,
+        x: f32,
+        y: f32,
+        window: &Window,
+    ) -> Option<String> {
+        self.with_overlay_world_at(x, y, window, |layout, wx, wy| {
+            layout
+                .blocks
+                .iter()
+                .find(|b| {
+                    b.body.kind == crate::block_flow::FlowKind::EmbedLinkedDoc
+                        && b.rect().contains(wx, wy)
+                })
+                .map(|b| b.block_id.clone())
+        })
+    }
+
+    fn link_popup_target_at(
+        &self,
+        x: f32,
+        y: f32,
+        window: &Window,
+        known: Option<&LinkPopupTarget>,
+    ) -> Option<(LinkPopupTarget, FlowRect, bool)> {
+        self.with_overlay_world_at(x, y, window, |layout, wx, wy| {
+            for block in &layout.blocks {
+                if !block.rect().contains(wx, wy) {
+                    continue;
+                }
+                if let Some(hit) = self.link_or_ref_in_block(block, wx, wy, known) {
+                    return Some(hit);
+                }
             }
-            if let Some(hit) = self.link_or_ref_in_block(block, wx, wy, known) {
-                return Some(hit);
-            }
-        }
-        None
+            None
+        })
     }
 
     fn active_link_note_id(&self) -> Option<&str> {

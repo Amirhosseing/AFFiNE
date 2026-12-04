@@ -1,23 +1,42 @@
 //! Document references in desktop editors.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
-use blocksuite_editor::{
-    block_flow::{FlowTextLayout, page_geometry_with_full_width},
-    rich_text::{DecorationKind, InlineReference},
+use playground::{
+    PlaygroundView,
+    overlays::{OpenDocRequest, ReferenceOpenMode},
 };
-use playground::{PlaygroundMode, PlaygroundView};
-use ui::{
-    App, Bounds, Context, Entity, MouseButton, MouseDownEvent, WeakEntity, Window, point, px,
-};
+use ui::{App, Context, Entity, MouseButton, MouseDownEvent, WeakEntity, Window};
 
 use crate::{
-    split_view::{DocViewMode, PaneId},
+    split_view::{DesktopRoute, DocViewMode, PaneId},
     state::DesktopAppState,
-    workbench::DesktopShellView,
+    workbench::{BlockReveal, DesktopShellView},
 };
 
 use super::DesktopEditorHost;
+
+const SPLIT_MIN_VIEWPORT_WIDTH: f32 = 640.0;
+
+pub(crate) fn configure_open_doc_host(
+    view: &mut PlaygroundView,
+    pane_id: Option<PaneId>,
+    shell: WeakEntity<DesktopShellView>,
+) {
+    let in_peek = pane_id.is_none();
+    view.set_open_doc_handler(
+        move |request: OpenDocRequest, window: &mut Window, app: &mut App| {
+            let split_allowed = f32::from(window.viewport_size().width) >= SPLIT_MIN_VIEWPORT_WIDTH;
+            let shell = shell.clone();
+            app.defer(move |app| {
+                let _ = shell.update(app, |shell, cx| {
+                    shell.open_editor_reference_request(pane_id, request, split_allowed, cx);
+                });
+            });
+        },
+    );
+    view.set_open_doc_host_caps(true, true, true, true, in_peek);
+}
 
 pub(crate) fn reference_modifiers<E>(
     shift: Rc<Cell<bool>>,
@@ -31,75 +50,247 @@ pub(crate) fn reference_modifiers<E>(
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn desktop_new_tab_url(
+    workspace_id: &str,
+    doc_id: &str,
+    mode: Option<DocViewMode>,
+    block_ids: &[String],
+    element_ids: &[String],
+) -> String {
+    let ws = percent_encode_component(workspace_id);
+    let doc = percent_encode_component(doc_id);
+    let mut url = format!("/desktop/?workspace={ws}&doc={doc}");
+    if let Some(mode) = mode {
+        let mode_str = match mode {
+            DocViewMode::Page => "page",
+            DocViewMode::Edgeless => "edgeless",
+        };
+        url.push_str("&mode=");
+        url.push_str(mode_str);
+    }
+    let encode_list = |ids: &[String]| -> Option<String> {
+        let encoded: Vec<String> = ids
+            .iter()
+            .filter(|id| !id.is_empty())
+            .map(|id| percent_encode_component(id))
+            .collect();
+        (!encoded.is_empty()).then(|| encoded.join(","))
+    };
+    if let Some(encoded_blocks) = encode_list(block_ids) {
+        url.push_str("&blockIds=");
+        url.push_str(&encoded_blocks);
+    }
+    if let Some(encoded_elements) = encode_list(element_ids) {
+        url.push_str("&elementIds=");
+        url.push_str(&encoded_elements);
+    }
+    url
+}
+
+fn pointer_open_mode(
+    event: &MouseDownEvent,
+    split_wide: bool,
+    is_reference: bool,
+) -> Option<ReferenceOpenMode> {
+    if event.button == MouseButton::Middle {
+        return Some(ReferenceOpenMode::NewTab);
+    }
+    if event.button != MouseButton::Left {
+        return None;
+    }
+    if event.modifiers.alt && !event.modifiers.shift {
+        return split_wide.then_some(ReferenceOpenMode::SplitView);
+    }
+    if (event.modifiers.platform || event.modifiers.control) && !event.modifiers.shift {
+        return Some(ReferenceOpenMode::NewTab);
+    }
+    if !is_reference {
+        return None;
+    }
+    if event.modifiers.shift
+        && !event.modifiers.alt
+        && !event.modifiers.platform
+        && !event.modifiers.control
+    {
+        Some(ReferenceOpenMode::CenterPeek)
+    } else if !event.modifiers.shift
+        && !event.modifiers.alt
+        && !event.modifiers.platform
+        && !event.modifiers.control
+    {
+        Some(ReferenceOpenMode::ActiveView)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn open_inline_reference(
     editor: Entity<PlaygroundView>,
     pane_id: Option<PaneId>,
     shell: WeakEntity<DesktopShellView>,
 ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) {
     move |event, window, app| {
-        if event.button != MouseButton::Left || event.click_count != 1 || event.modifiers.alt {
+        if event.click_count != 1 {
             return;
         }
-        if let Some((doc_id, mode)) = inline_reference_at(editor.read(app), event, window) {
-            let _ = shell.update(app, |shell, cx| {
-                shell.open_editor_reference(pane_id, &doc_id, mode, event.modifiers.shift, cx);
-            });
-            window.prevent_default();
-            app.stop_propagation();
-        }
-    }
-}
-
-fn inline_reference_mode(reference: &InlineReference) -> Option<DocViewMode> {
-    let mode = reference.params.as_ref()?.mode.as_deref()?;
-    match mode {
-        mode if mode.eq_ignore_ascii_case("page") => Some(DocViewMode::Page),
-        mode if mode.eq_ignore_ascii_case("edgeless") => Some(DocViewMode::Edgeless),
-        _ => None,
-    }
-}
-
-fn inline_reference_at(
-    editor: &PlaygroundView,
-    event: &MouseDownEvent,
-    window: &Window,
-) -> Option<(String, Option<DocViewMode>)> {
-    if editor.mode() != PlaygroundMode::Page {
-        return None;
-    }
-    let (origin, size) = editor.canvas_rect(window);
-    if !Bounds::new(origin, size).contains(&event.position) {
-        return None;
-    }
-    let layout = editor.flow_layout()?;
-    let geom =
-        page_geometry_with_full_width(size.width.into(), editor.is_current_page_full_width());
-    let x = f32::from(event.position.x - origin.x) - geom.column_x;
-    let y = f32::from(event.position.y - origin.y) + editor.scroll_offset();
-    for block in &layout.blocks {
-        if !block.rect().contains(x, y) {
-            continue;
-        }
-        let Some(text) = &block.body.text else {
-            continue;
+        let split_allowed = f32::from(window.viewport_size().width) >= SPLIT_MIN_VIEWPORT_WIDTH;
+        let view = editor.read(app);
+        let (hit, open_mode) =
+            if let Some(req) = view.inline_reference_hit_info_at(event.position, window) {
+                (req, pointer_open_mode(event, split_allowed, true))
+            } else if let Some(req) = view.embed_linked_doc_hit_info_at(event.position, window) {
+                (req, pointer_open_mode(event, split_allowed, false))
+            } else {
+                return;
+            };
+        let Some(open_mode) = open_mode else {
+            return;
         };
-        let FlowTextLayout::Rich(rich) = &text.layout else {
-            continue;
-        };
-        let position = point(px(x - block.x - text.x), px(y - block.y - text.y));
-        for decoration in rich.inline_decorations() {
-            if let DecorationKind::ReferenceChip(reference) = &decoration.kind
-                && !reference.page_id.is_empty()
-                && decoration.bounds.contains(&position)
-            {
-                return Some((reference.page_id.clone(), inline_reference_mode(reference)));
-            }
-        }
+        let mut req = hit;
+        req.open_mode = open_mode;
+        let _ = shell.update(app, |shell, cx| {
+            shell.open_editor_reference_request(pane_id, req, split_allowed, cx);
+        });
+        window.prevent_default();
+        app.stop_propagation();
     }
-    None
 }
 
 impl DesktopShellView {
+    pub(super) fn open_editor_reference_request(
+        &mut self,
+        pane_id: Option<PaneId>,
+        request: OpenDocRequest,
+        split_allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.is_openable_doc(&request.doc_id)
+            || self.state.store.ensure_doc_hydrated(&request.doc_id) != Ok(true)
+        {
+            return;
+        }
+        let from_peek = pane_id.is_none();
+        if let Some(id) = pane_id {
+            let Some(index) = self.state.split.panes.iter().position(|pane| pane.id == id) else {
+                return;
+            };
+            self.state.split.focus_pane(index);
+        }
+        let workspace_id = self.state.store.active_workspace().id.clone();
+        let explicit_mode = request.mode.map(|mode| match mode {
+            playground::directory::EditorDocMode::Page => DocViewMode::Page,
+            playground::directory::EditorDocMode::Edgeless => DocViewMode::Edgeless,
+        });
+        let reveal =
+            (!request.block_ids.is_empty() || !request.element_ids.is_empty()).then(|| {
+                if !request.element_ids.is_empty() || explicit_mode == Some(DocViewMode::Edgeless) {
+                    BlockReveal::Edgeless {
+                        block_ids: request.block_ids.clone(),
+                        element_ids: request.element_ids.clone(),
+                    }
+                } else {
+                    BlockReveal::Page(request.block_ids.clone())
+                }
+            });
+        let target_mode = explicit_mode.or_else(|| match &reveal {
+            Some(BlockReveal::Edgeless { .. }) => Some(DocViewMode::Edgeless),
+            Some(BlockReveal::Page(_) | BlockReveal::Outline(_)) => Some(DocViewMode::Page),
+            None => None,
+        });
+
+        self.sync_editors(cx);
+        match request.open_mode {
+            ReferenceOpenMode::ActiveView => {
+                self.state.peek_view.close();
+                if from_peek {
+                    self.state.peek_view.focus_pane = Some(self.state.split.active().id);
+                }
+                let resolved_mode =
+                    target_mode.or_else(|| self.state.openable_doc_mode(&request.doc_id));
+                let scope = self.state.current_scope();
+                self.state.split.active_mut().navigate(
+                    scope,
+                    DesktopRoute::Doc(request.doc_id.clone()),
+                    resolved_mode,
+                );
+                if !self.state.web_chrome {
+                    self.state.split.sync_app_tab();
+                }
+                if let Some(rev) = reveal {
+                    self.queue_block_reveal(workspace_id, request.doc_id, rev);
+                }
+            }
+            ReferenceOpenMode::NewTab => {
+                #[cfg(target_arch = "wasm32")]
+                if self.state.web_chrome {
+                    let url = desktop_new_tab_url(
+                        &workspace_id,
+                        &request.doc_id,
+                        target_mode,
+                        &request.block_ids,
+                        &request.element_ids,
+                    );
+                    self.save_local_workspaces();
+                    crate::wasm_entry::open_document_tab(&url, "_blank", "noopener");
+                    return;
+                }
+                if self.state.peek_view.is_open() {
+                    self.state.peek_view.close();
+                    if from_peek {
+                        self.state.peek_view.focus_pane = Some(self.state.split.active().id);
+                    }
+                }
+                self.state.open_header_doc_in_new_tab(&request.doc_id);
+                if let Some(mode) = target_mode {
+                    self.state.split.active_mut().set_mode(mode);
+                }
+                if let Some(rev) = reveal {
+                    self.queue_block_reveal(workspace_id, request.doc_id, rev);
+                }
+            }
+            ReferenceOpenMode::SplitView => {
+                if !split_allowed {
+                    return;
+                }
+                if self.state.peek_view.is_open() {
+                    self.state.peek_view.close();
+                    if from_peek {
+                        self.state.peek_view.focus_pane = Some(self.state.split.active().id);
+                    }
+                }
+                let Some(split_mode) =
+                    target_mode.or_else(|| self.state.openable_doc_mode(&request.doc_id))
+                else {
+                    return;
+                };
+                self.state
+                    .open_doc_in_split_with_mode(request.doc_id.clone(), split_mode);
+                if let Some(rev) = reveal {
+                    self.queue_block_reveal(workspace_id, request.doc_id, rev);
+                }
+            }
+            ReferenceOpenMode::CenterPeek => {
+                self.state
+                    .open_peek_view_with_mode(&request.doc_id, target_mode);
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_editor_reference(
         &mut self,
         pane_id: Option<PaneId>,
@@ -108,24 +299,25 @@ impl DesktopShellView {
         peek: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.state.is_openable_doc(doc_id)
-            || self.state.store.ensure_doc_hydrated(doc_id) != Ok(true)
-        {
-            return;
-        }
-        if let Some(id) = pane_id {
-            let Some(index) = self.state.split.panes.iter().position(|pane| pane.id == id) else {
-                return;
-            };
-            self.state.split.focus_pane(index);
-        }
-        if peek {
-            self.state.open_peek_view_with_mode(doc_id, mode);
-        } else {
-            self.state.peek_view.close();
-            self.state.open_doc_in_active_pane_with_mode(doc_id, mode);
-        }
-        cx.notify();
+        self.open_editor_reference_request(
+            pane_id,
+            OpenDocRequest {
+                doc_id: doc_id.to_owned(),
+                mode: mode.map(|m| match m {
+                    DocViewMode::Page => playground::directory::EditorDocMode::Page,
+                    DocViewMode::Edgeless => playground::directory::EditorDocMode::Edgeless,
+                }),
+                block_ids: Vec::new(),
+                element_ids: Vec::new(),
+                open_mode: if peek {
+                    ReferenceOpenMode::CenterPeek
+                } else {
+                    ReferenceOpenMode::ActiveView
+                },
+            },
+            false,
+            cx,
+        );
     }
 }
 

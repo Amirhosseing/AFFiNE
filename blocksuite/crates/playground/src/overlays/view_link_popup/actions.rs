@@ -12,9 +12,9 @@ use crate::{
 };
 
 use super::{
-    LinkPopupAction, LinkPopupTarget, OverlayEvent, bounding_rect, card_embed_kind_for_url,
-    embed_view_kind_for_url, find_parent, matching_link_subranges, reference_at,
-    reference_object_at, sanitize_external_url,
+    LinkPopupAction, LinkPopupTarget, OverlayEvent, ReferenceOpenMode, bounding_rect,
+    card_embed_kind_for_url, embed_view_kind_for_url, find_parent, matching_link_subranges,
+    open_doc_request_from_reference, reference_at, reference_object_at, sanitize_external_url,
 };
 
 fn slice_utf16_range(text: &str, start: usize, end: usize) -> String {
@@ -47,7 +47,16 @@ impl PlaygroundView {
             return true;
         };
         let now_ms = self.now_ms(cx);
-        let read_only_action = matches!(action, LinkPopupAction::Open | LinkPopupAction::Copy);
+        let read_only_action = matches!(
+            action,
+            LinkPopupAction::Open
+                | LinkPopupAction::ToggleOpenMenu
+                | LinkPopupAction::SwitchToViewMenu
+                | LinkPopupAction::OpenInNewTab
+                | LinkPopupAction::OpenInSplitView
+                | LinkPopupAction::OpenInCenterPeek
+                | LinkPopupAction::Copy
+        );
         let live_text = self
             .page()
             .and_then(|page| page.read_editable_text(target.block_id()).ok());
@@ -117,10 +126,71 @@ impl PlaygroundView {
                 }
                 cx.notify();
             }
-            (LinkPopupAction::Open, LinkPopupTarget::Reference { page_id, .. }) => {
-                self.overlays.close_link_popup(now_ms);
-                self.open_linked_doc(&page_id, Some(window), cx);
+            (LinkPopupAction::ToggleOpenMenu, LinkPopupTarget::Reference { .. }) => {
+                self.overlays.toggle_link_open_menu();
+                cx.notify();
+                return true;
             }
+            (LinkPopupAction::SwitchToViewMenu, LinkPopupTarget::Reference { .. }) => {
+                self.overlays.switch_link_open_menu_to_view();
+                cx.notify();
+                return true;
+            }
+            (
+                LinkPopupAction::Open,
+                LinkPopupTarget::Reference {
+                    utf16_offset,
+                    page_id,
+                    ..
+                },
+            ) => {
+                let ref_obj = reference_object_at(&doc_text, utf16_offset, &page_id);
+                self.overlays.close_link_popup(now_ms);
+                let req = open_doc_request_from_reference(
+                    page_id,
+                    ReferenceOpenMode::ActiveView,
+                    ref_obj.as_ref(),
+                );
+                self.dispatch_open_doc_request(req, window, cx);
+            }
+            (
+                LinkPopupAction::OpenInNewTab
+                | LinkPopupAction::OpenInSplitView
+                | LinkPopupAction::OpenInCenterPeek,
+                LinkPopupTarget::Reference {
+                    utf16_offset,
+                    page_id,
+                    ..
+                },
+            ) => {
+                self.overlays.close_link_popup(now_ms);
+                let open_mode = match action {
+                    LinkPopupAction::OpenInNewTab if !self.is_touch_host() => {
+                        ReferenceOpenMode::NewTab
+                    }
+                    LinkPopupAction::OpenInSplitView
+                        if !self.is_touch_host()
+                            && f32::from(window.viewport_size().width) >= 640.0 =>
+                    {
+                        ReferenceOpenMode::SplitView
+                    }
+                    LinkPopupAction::OpenInCenterPeek if !self.is_touch_host() => {
+                        ReferenceOpenMode::CenterPeek
+                    }
+                    _ => return true,
+                };
+                let ref_obj = reference_object_at(&doc_text, utf16_offset, &page_id);
+                let req = open_doc_request_from_reference(page_id, open_mode, ref_obj.as_ref());
+                self.dispatch_open_doc_request(req, window, cx);
+            }
+            (
+                LinkPopupAction::ToggleOpenMenu
+                | LinkPopupAction::SwitchToViewMenu
+                | LinkPopupAction::OpenInNewTab
+                | LinkPopupAction::OpenInSplitView
+                | LinkPopupAction::OpenInCenterPeek,
+                LinkPopupTarget::Link { .. },
+            ) => {}
             (LinkPopupAction::Edit, LinkPopupTarget::Link { block_id, url, .. }) => {
                 self.overlays.close_link_popup(now_ms);
                 if self.page_readonly {

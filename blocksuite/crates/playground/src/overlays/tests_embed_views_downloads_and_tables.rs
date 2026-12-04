@@ -16,9 +16,10 @@ mod tests {
     use y_octo::{Any, SessionValue, TextDeltaOp};
 
     use crate::{
-        DownloadedBlob, HOME_PAGE_ID, PlaygroundOptions,
+        DownloadedBlob, FormFactor, HOME_PAGE_ID, PlaygroundOptions, PlaygroundTheme,
         overlays::{
-            ActiveSelection, EmbedToolbarAction, FormatAction, ImageToolbarAction, OverlayEvent,
+            ActiveSelection, EmbedToolbarAction, FormatAction, ImageToolbarAction, OpenDocRequest,
+            OverlayEvent, ReferenceOpenMode,
         },
         room_client::DocState,
     };
@@ -2436,5 +2437,572 @@ mod tests {
                 "kept"
             );
         }
+    }
+
+    fn insert_reference_paragraph(
+        page: &mut PageDocSession,
+        id: &str,
+        target_id: &str,
+        mode: Option<&str>,
+        block_ids: &[&str],
+        element_ids: &[&str],
+    ) {
+        add(page, id, paragraph(" "));
+        let mut params = y_octo::AHashMap::default();
+        if let Some(m) = mode {
+            params.insert("mode".to_string(), Any::String(m.to_string()));
+        }
+        if !block_ids.is_empty() {
+            params.insert(
+                "blockIds".to_string(),
+                Any::Array(
+                    block_ids
+                        .iter()
+                        .map(|b| Any::String((*b).to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        if !element_ids.is_empty() {
+            params.insert(
+                "elementIds".to_string(),
+                Any::Array(
+                    element_ids
+                        .iter()
+                        .map(|e| Any::String((*e).to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        let mut ref_obj = y_octo::AHashMap::default();
+        ref_obj.insert("type".to_string(), Any::String("LinkedPage".into()));
+        ref_obj.insert("pageId".to_string(), Any::String(target_id.to_string()));
+        if !params.is_empty() {
+            ref_obj.insert("params".to_string(), Any::Object(Box::new(params)));
+        }
+        page.format_text(
+            id,
+            "prop:text",
+            0,
+            1,
+            y_octo::TextAttributes::from([(
+                "reference".to_string(),
+                Any::Object(Box::new(ref_obj)),
+            )]),
+            10,
+        )
+        .unwrap();
+    }
+
+    fn seed_open_menu_state(state: &mut DocState) {
+        state
+            .workspace
+            .create_page("doc-target", "Target", 2)
+            .unwrap();
+        let target = state.workspace.page_mut("doc-target").unwrap();
+        target
+            .add_block(
+                "t-root",
+                BlockSpec::Page {
+                    title: "Target".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        let page = home(state);
+        insert_reference_paragraph(page, "p-self", HOME_PAGE_ID, None, &[], &[]);
+        insert_reference_paragraph(
+            page,
+            "p-ref",
+            "doc-target",
+            Some("edgeless"),
+            &["b-1"],
+            &["el-1"],
+        );
+        // Same paragraph containing two chips to HOME_PAGE_ID: first `edgeless` (utf16=0),
+        // second default `page` (utf16=2). Used to verify `utf16_offset` discrimination.
+        add(
+            page,
+            "p-multi-self",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "   ".into(),
+            },
+        );
+        for (offset, mode) in [(0u64, Some("edgeless")), (2u64, None)] {
+            let mut ref_obj = y_octo::AHashMap::default();
+            ref_obj.insert("type".to_string(), Any::String("LinkedPage".into()));
+            ref_obj.insert("pageId".to_string(), Any::String(HOME_PAGE_ID.into()));
+            if let Some(m) = mode {
+                let mut params = y_octo::AHashMap::default();
+                params.insert("mode".to_string(), Any::String(m.into()));
+                ref_obj.insert("params".to_string(), Any::Object(Box::new(params)));
+            }
+            page.format_text(
+                "p-multi-self",
+                "prop:text",
+                offset,
+                1,
+                y_octo::TextAttributes::from([(
+                    "reference".to_string(),
+                    Any::Object(Box::new(ref_obj)),
+                )]),
+                11,
+            )
+            .unwrap();
+        }
+        add(
+            page,
+            "e-self",
+            BlockSpec::EmbedLinkedDoc {
+                page_id: HOME_PAGE_ID.into(),
+                style: "horizontal".into(),
+                caption: String::new(),
+            },
+        );
+        add(
+            page,
+            "e-linked",
+            BlockSpec::EmbedLinkedDoc {
+                page_id: "doc-target".into(),
+                style: "horizontal".into(),
+                caption: String::new(),
+            },
+        );
+        page.set_block_prop(
+            "e-linked",
+            "prop:params",
+            SessionValue::Any(Any::Object(Box::new(
+                [
+                    ("mode".to_string(), Any::String("edgeless".into())),
+                    (
+                        "blockIds".to_string(),
+                        Any::Array(vec![Any::String("b-2".into())]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ))),
+            12,
+        )
+        .unwrap();
+        add(
+            page,
+            "e-synced",
+            BlockSpec::EmbedSyncedDoc {
+                page_id: "doc-target".into(),
+                caption: String::new(),
+            },
+        );
+    }
+
+    #[test]
+    fn reference_open_dropdown_dispatches_all_desktop_modes_and_respects_self_ref_and_escape() {
+        let recorded: Rc<RefCell<Vec<OpenDocRequest>>> = Rc::default();
+        let session = open_page(800, PlaygroundOptions::default(), seed_open_menu_state);
+        let sink = recorded.clone();
+        session.view(|v, cx| {
+            v.set_open_doc_handler(move |req, _, _| {
+                sink.borrow_mut().push(req);
+            });
+            cx.notify();
+        });
+        let _ = session.settle();
+
+        // 1. Self-reference disables both left `Open` and dropdown `Open this doc`,
+        //    and `Escape` closes only the dropdown first.
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p-self", 0,
+        ))));
+        let frame = session.settle();
+        assert!(frame.elements.contains_key("overlay.link_popup.open_doc"));
+        assert!(frame.elements.contains_key("overlay.link_popup.open_menu"));
+        session.click(&frame, "overlay.link_popup.open_doc");
+        let _ = session.settle();
+        assert!(
+            recorded.borrow().is_empty(),
+            "disabled self-ref split `Open` button must not fire callback"
+        );
+        session.click(&frame, "overlay.link_popup.open_menu");
+        let open_frame = session.settle();
+        assert!(
+            open_frame
+                .elements
+                .contains_key("overlay.link_popup.open_menu_panel")
+        );
+        assert!(
+            open_frame
+                .elements
+                .contains_key("overlay.link_popup.open_menu.active_view")
+        );
+        session.click(&open_frame, "overlay.link_popup.open_menu.active_view");
+        let _ = session.settle();
+        assert!(
+            recorded.borrow().is_empty(),
+            "disabled self-ref `Open this doc` must not fire callback"
+        );
+        session.key("escape");
+        let after_first_esc = session.settle();
+        assert!(
+            !after_first_esc
+                .elements
+                .contains_key("overlay.link_popup.open_menu_panel"),
+            "first Escape must close only the Open dropdown"
+        );
+        assert!(after_first_esc.elements.contains_key("overlay.link_popup"));
+
+        // 1b. Same paragraph with two HOME_PAGE_ID chips (`utf16=0` edgeless vs `utf16=2` page):
+        //     `utf16_offset` selects exact chip mode so cross-mode self-ref (`edgeless`) is enabled
+        //     while same-mode self-ref (`page`) is disabled.
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p-multi-self",
+            0,
+        ))));
+        let cross_mode_bar = session.settle();
+        session.click(&cross_mode_bar, "overlay.link_popup.open_doc");
+        let _ = session.settle();
+        let req = recorded
+            .borrow_mut()
+            .pop()
+            .expect("cross-mode self-ref Open should fire");
+        assert_eq!(req.doc_id, HOME_PAGE_ID);
+        assert_eq!(req.mode, Some(crate::directory::EditorDocMode::Edgeless));
+        assert_eq!(req.open_mode, ReferenceOpenMode::ActiveView);
+
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p-multi-self",
+            2,
+        ))));
+        let same_mode_bar = session.settle();
+        session.click(&same_mode_bar, "overlay.link_popup.open_doc");
+        let _ = session.settle();
+        assert!(
+            recorded.borrow().is_empty(),
+            "second chip at utf16=2 without mode must stay disabled as same-doc"
+        );
+
+        // 2. Left `Open` half of split button directly opens cross-doc target in ActiveView.
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p-ref", 0,
+        ))));
+        let direct_bar = session.settle();
+        session.click(&direct_bar, "overlay.link_popup.open_doc");
+        let _ = session.settle();
+        let req = recorded
+            .borrow_mut()
+            .pop()
+            .expect("split left Open fires ActiveView directly");
+        assert_eq!(req.doc_id, "doc-target");
+        assert_eq!(req.mode, Some(crate::directory::EditorDocMode::Edgeless));
+        assert_eq!(req.block_ids, vec!["b-1"]);
+        assert_eq!(req.element_ids, vec!["el-1"]);
+        assert_eq!(req.open_mode, ReferenceOpenMode::ActiveView);
+
+        // 3. Dropdown menu items dispatch all 4 modes with full params.
+        for (item_id, expected_mode) in [
+            (
+                "overlay.link_popup.open_menu.active_view",
+                ReferenceOpenMode::ActiveView,
+            ),
+            (
+                "overlay.link_popup.open_menu.new_tab",
+                ReferenceOpenMode::NewTab,
+            ),
+            (
+                "overlay.link_popup.open_menu.split_view",
+                ReferenceOpenMode::SplitView,
+            ),
+            (
+                "overlay.link_popup.open_menu.center_peek",
+                ReferenceOpenMode::CenterPeek,
+            ),
+        ] {
+            session.overlay(OverlayEvent::SetSelection(None));
+            let _ = session.settle();
+            session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                "p-ref", 0,
+            ))));
+            let bar = session.settle();
+            session.click(&bar, "overlay.link_popup.open_menu");
+            let menu = session.settle();
+            session.click(&menu, item_id);
+            let _ = session.settle();
+            let req = recorded.borrow_mut().pop().expect("open request fired");
+            assert_eq!(req.doc_id, "doc-target");
+            assert_eq!(req.mode, Some(crate::directory::EditorDocMode::Edgeless));
+            assert_eq!(req.block_ids, vec!["b-1"]);
+            assert_eq!(req.element_ids, vec!["el-1"]);
+            assert_eq!(req.open_mode, expected_mode);
+        }
+
+        // 3. Narrow (< 640px) desktop hides Split View and clamps dropdown inside short viewport.
+        let narrow = open_at(500, 240, PlaygroundOptions::default(), seed_open_menu_state);
+        narrow.view(|v, cx| {
+            v.set_open_doc_handler(move |_, _, _| {});
+            cx.notify();
+        });
+        narrow.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p-ref", 0,
+        ))));
+        let narrow_bar = narrow.settle();
+        narrow.click(&narrow_bar, "overlay.link_popup.open_menu");
+        let narrow_menu = narrow.settle();
+        assert!(
+            narrow_menu
+                .elements
+                .contains_key("overlay.link_popup.open_menu.active_view")
+        );
+        assert!(
+            narrow_menu
+                .elements
+                .contains_key("overlay.link_popup.open_menu.new_tab")
+        );
+        assert!(
+            !narrow_menu
+                .elements
+                .contains_key("overlay.link_popup.open_menu.split_view")
+        );
+        assert!(
+            narrow_menu
+                .elements
+                .contains_key("overlay.link_popup.open_menu.center_peek")
+        );
+        let panel_b = element(&narrow_menu, "overlay.link_popup.open_menu_panel").bounds;
+        assert!(panel_b.y >= 0.0 && panel_b.y + panel_b.height <= 240.0);
+        assert!(panel_b.x >= 0.0 && panel_b.x + panel_b.width <= 500.0);
+    }
+
+    #[test]
+    fn embed_toolbar_open_dropdown_dispatches_modes_and_mobile_hides_desktop_items() {
+        let recorded: Rc<RefCell<Vec<OpenDocRequest>>> = Rc::default();
+        let session = open_page(800, PlaygroundOptions::default(), seed_open_menu_state);
+        let sink = recorded.clone();
+        session.view(|v, cx| {
+            v.set_open_doc_handler(move |req, _, _| {
+                sink.borrow_mut().push(req);
+            });
+            cx.notify();
+        });
+        let _ = session.settle();
+
+        // Self-ref EmbedLinkedDoc disables both left `Open` and dropdown `Open this doc`.
+        session.overlay(OverlayEvent::SelectBlock("e-self".into()));
+        let self_bar = session.settle();
+        assert!(self_bar.elements.contains_key("overlay.embed_toolbar.open"));
+        assert!(
+            self_bar
+                .elements
+                .contains_key("overlay.embed_toolbar.open_menu_trigger")
+        );
+        session.click(&self_bar, "overlay.embed_toolbar.open");
+        let _ = session.settle();
+        assert!(recorded.borrow().is_empty());
+        session.click(&self_bar, "overlay.embed_toolbar.open_menu_trigger");
+        let self_menu = session.settle();
+        session.click(&self_menu, "overlay.embed_toolbar.open_menu.active_view");
+        let _ = session.settle();
+        assert!(recorded.borrow().is_empty());
+        session.key("escape");
+        let after_esc = session.settle();
+        assert!(
+            !after_esc
+                .elements
+                .contains_key("overlay.embed_toolbar.open_menu")
+        );
+
+        // Both EmbedLinkedDoc and Page EmbedSyncedDoc split left `Open` directly fires ActiveView,
+        // and right `▾` chevron menu dispatches all 4 modes.
+        for block_id in ["e-linked", "e-synced"] {
+            session.overlay(OverlayEvent::SelectBlock(block_id.into()));
+            let bar = session.settle();
+            session.click(&bar, "overlay.embed_toolbar.open");
+            let _ = session.settle();
+            let req = recorded
+                .borrow_mut()
+                .pop()
+                .expect("embed left Open fires ActiveView");
+            assert_eq!(req.doc_id, "doc-target");
+            assert_eq!(req.open_mode, ReferenceOpenMode::ActiveView);
+
+            for (item_id, expected_mode) in [
+                (
+                    "overlay.embed_toolbar.open_menu.active_view",
+                    ReferenceOpenMode::ActiveView,
+                ),
+                (
+                    "overlay.embed_toolbar.open_menu.new_tab",
+                    ReferenceOpenMode::NewTab,
+                ),
+                (
+                    "overlay.embed_toolbar.open_menu.split_view",
+                    ReferenceOpenMode::SplitView,
+                ),
+                (
+                    "overlay.embed_toolbar.open_menu.center_peek",
+                    ReferenceOpenMode::CenterPeek,
+                ),
+            ] {
+                session.overlay(OverlayEvent::SelectBlock(block_id.into()));
+                let bar = session.settle();
+                session.click(&bar, "overlay.embed_toolbar.open_menu_trigger");
+                let menu = session.settle();
+                session.click(&menu, item_id);
+                let _ = session.settle();
+                let req = recorded.borrow_mut().pop().expect("embed open request");
+                assert_eq!(req.doc_id, "doc-target");
+                assert_eq!(req.open_mode, expected_mode);
+                if block_id == "e-linked" {
+                    assert_eq!(req.mode, Some(crate::directory::EditorDocMode::Edgeless));
+                    assert_eq!(req.block_ids, vec!["b-2"]);
+                }
+            }
+        }
+
+        // Mobile compact mode shows single `Open` without chevron on embed_toolbar,
+        // and hides Open/chevron completely on `@reference`.
+        let mobile = open_at(
+            390,
+            844,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Light,
+                form_factor: FormFactor::Phone,
+                ..Default::default()
+            },
+            seed_open_menu_state,
+        );
+        mobile.view(|v, cx| {
+            v.set_open_doc_handler(move |_, _, _| {});
+            cx.notify();
+        });
+        mobile.overlay(OverlayEvent::SelectBlock("e-linked".into()));
+        let m_bar = mobile.settle();
+        assert!(m_bar.elements.contains_key("overlay.embed_toolbar.open"));
+        assert!(
+            !m_bar
+                .elements
+                .contains_key("overlay.embed_toolbar.open_menu_trigger")
+        );
+
+        // Mobile `@reference` popup omits Open split button completely.
+        mobile.overlay(OverlayEvent::SetSelection(None));
+        let _ = mobile.settle();
+        let (rx, ry) = mobile.app.update(|cx| {
+            mobile
+                .window
+                .read_with(cx, |v, _| {
+                    let layout = v.flow_layout().unwrap();
+                    let geom = crate::block_flow::page_geometry_with_full_width(
+                        390.0,
+                        v.is_current_page_full_width(),
+                    );
+                    let block = layout.block("p-ref").unwrap();
+                    let text = block.body.text.as_ref().unwrap();
+                    let crate::block_flow::FlowTextLayout::Rich(rich) = &text.layout else {
+                        panic!("expected Rich layout on p-ref");
+                    };
+                    let deco = rich.inline_decorations().first().unwrap();
+                    (
+                        geom.column_x + block.x + text.x + f32::from(deco.bounds.center().x),
+                        crate::TOPBAR_HEIGHT + block.y + text.y + f32::from(deco.bounds.center().y)
+                            - v.scroll_offset(),
+                    )
+                })
+                .unwrap()
+        });
+        mobile.press(rx, ry, 1);
+        mobile.release(rx, ry);
+        let m_ref_bar = mobile.settle();
+        assert!(
+            !m_ref_bar
+                .elements
+                .contains_key("overlay.link_popup.open_doc")
+        );
+        assert!(
+            !m_ref_bar
+                .elements
+                .contains_key("overlay.link_popup.open_menu")
+        );
+
+        // Unregistered standalone host shows single direct `Open` (no dropdown) and opens via open_linked_doc;
+        // `@reference` capsule omits fake 1-item dropdown.
+        let standalone = open_page(800, PlaygroundOptions::default(), seed_open_menu_state);
+        standalone.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "p-ref", 0,
+        ))));
+        let s_ref_bar = standalone.settle();
+        assert!(
+            !s_ref_bar
+                .elements
+                .contains_key("overlay.link_popup.open_menu")
+        );
+
+        standalone.overlay(OverlayEvent::SelectBlock("e-linked".into()));
+        let s_bar = standalone.settle();
+        assert!(s_bar.elements.contains_key("overlay.embed_toolbar.open"));
+        assert!(
+            !s_bar
+                .elements
+                .contains_key("overlay.embed_toolbar.open_menu_trigger")
+        );
+        standalone.click(&s_bar, "overlay.embed_toolbar.open");
+        let _ = standalone.settle();
+        assert!(
+            !standalone
+                .frame()
+                .elements
+                .contains_key("overlay.embed_toolbar.open_menu")
+        );
+        assert_eq!(
+            standalone.view(|v, _| v.active_doc_id().map(str::to_string)),
+            Some("doc-target".to_string())
+        );
+
+        // Edgeless canvas `EmbedSyncedDoc` must not expose `overlay.embed_toolbar.open` or menu.
+        let edgeless_synced = open_at(
+            800,
+            600,
+            PlaygroundOptions {
+                mode: crate::PlaygroundMode::Edgeless,
+                ..Default::default()
+            },
+            |state| {
+                seed_open_menu_state(state);
+                let page = home(state);
+                page.add_block("surface", BlockSpec::Surface, Some("page-root"), None, 20)
+                    .unwrap();
+                page.add_block(
+                    "c-synced",
+                    BlockSpec::EmbedSyncedDoc {
+                        page_id: "doc-target".into(),
+                        caption: String::new(),
+                    },
+                    Some("surface"),
+                    None,
+                    21,
+                )
+                .unwrap();
+                page.set_block_prop(
+                    "c-synced",
+                    "prop:xywh",
+                    SessionValue::Any(Any::String("[120,120,320,200]".into())),
+                    22,
+                )
+                .unwrap();
+            },
+        );
+        edgeless_synced.view(|v, cx| {
+            v.set_open_doc_handler(move |_, _, _| {});
+            cx.notify();
+        });
+        edgeless_synced.overlay(OverlayEvent::SelectBlock("c-synced".into()));
+        let c_bar = edgeless_synced.settle();
+        assert!(!c_bar.elements.contains_key("overlay.embed_toolbar.open"));
+        assert!(
+            !c_bar
+                .elements
+                .contains_key("overlay.embed_toolbar.open_menu_trigger")
+        );
     }
 }
