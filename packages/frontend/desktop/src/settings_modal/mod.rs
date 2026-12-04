@@ -16,7 +16,7 @@ use controls::{FocusStops, ScrollRegion, button, focus_stop, navigation, scroll_
 use pages::Page;
 
 use crate::{
-    CLOSE_ICON_SVG, DesktopFlexExt, DesktopPalette, WorkspaceKind,
+    CLOSE_ICON_SVG, DesktopFlexExt, DesktopPalette,
     doc_store::DesktopDocStore,
     draft_store::{ComposerDraftStore, DesktopDraftBackend},
     rgba_to_hsla,
@@ -36,12 +36,11 @@ pub(super) struct SettingsModal {
     focus: FocusHandle,
     pub(super) palette: DesktopPalette,
     pub(super) pref: ThemePreference,
-    pub(super) workspace: WorkspaceSummary,
 }
 
 pub(crate) fn render_settings_modal(
     pref: ThemePreference,
-    store: &DesktopDocStore,
+    _store: &DesktopDocStore,
     _draft_store: &ComposerDraftStore<DesktopDraftBackend>,
     focus: &FocusHandle,
     _size: (f32, f32),
@@ -53,7 +52,6 @@ pub(crate) fn render_settings_modal(
         focus: focus.clone(),
         palette,
         pref,
-        workspace: WorkspaceSummary::from_store(store),
     })
 }
 
@@ -201,28 +199,85 @@ impl RenderOnce for SettingsModal {
     }
 }
 
-pub(super) struct WorkspaceSummary {
-    pub(super) name: String,
-    pub(super) access: &'static str,
-    pub(super) sync: &'static str,
-    pub(super) documents: usize,
+/// What saves the changes of the active workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceStorage {
+    /// A read-only SQLite backup file. It saves nothing.
+    Backup,
+    /// A connected session that syncs with its server.
+    Server,
+    /// A session writer of a store on this device, such as the IndexedDB store of Web Desktop.
+    Device,
+    /// No session writer. Changes stay in memory.
+    Memory,
+}
+
+impl WorkspaceStorage {
+    pub(crate) fn of(shell: &DesktopShellView) -> Self {
+        let store = &shell.state().store;
+        if store.is_readonly_sqlite() {
+            Self::Backup
+        } else if syncs_active_workspace(shell) {
+            Self::Server
+        } else if store.saves_active_workspace() {
+            Self::Device
+        } else {
+            Self::Memory
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn syncs_active_workspace(shell: &DesktopShellView) -> bool {
+    shell.syncs_active_workspace()
+}
+
+#[cfg(target_family = "wasm")]
+fn syncs_active_workspace(_shell: &DesktopShellView) -> bool {
+    false
+}
+
+pub(crate) struct WorkspaceSummary {
+    pub(crate) name: String,
+    pub(crate) sync: &'static str,
+    /// The storage row of the web `Storage` page: what holds the workspace, and what that means.
+    pub(crate) storage: (String, &'static str),
 }
 
 impl WorkspaceSummary {
-    fn from_store(store: &DesktopDocStore) -> Self {
-        let workspace = store.active_workspace();
-        let read_only = store.is_readonly_sqlite();
-        let (access, sync) = match (read_only, workspace.kind, workspace.synced) {
-            (true, _, _) => ("Read-only", "Read-only"),
-            (false, WorkspaceKind::Local, _) => ("Local", "Local"),
-            (false, WorkspaceKind::Cloud, true) => ("Cloud", "Synced to AFFiNE Cloud"),
-            (false, WorkspaceKind::Cloud, false) => ("Cloud", "Not synced"),
+    pub(crate) fn of(shell: &DesktopShellView) -> Self {
+        let workspace = shell.state().store.active_workspace();
+        Self::new(&workspace.name, WorkspaceStorage::of(shell))
+    }
+
+    fn new(name: &str, storage: WorkspaceStorage) -> Self {
+        let (sync, storage, detail) = match storage {
+            WorkspaceStorage::Backup => (
+                "Read-only",
+                "Read-only SQLite backup".to_owned(),
+                "This workspace opens from a backup file. Changes are not saved to it.",
+            ),
+            // The session has a server, but the shell does not know if a sync completed.
+            WorkspaceStorage::Server => (
+                "Server sync configured",
+                format!("{name} is configured for server sync"),
+                "Local changes are saved on this device and sync with the configured server when connected.",
+            ),
+            WorkspaceStorage::Device => (
+                "Local",
+                format!("{name} is saved on this device"),
+                "Changes are saved on this device only. They do not sync to AFFiNE Cloud.",
+            ),
+            WorkspaceStorage::Memory => (
+                "In memory only",
+                format!("{name} is an in-memory session"),
+                "This session is not connected to storage. When it ends, your changes are lost.",
+            ),
         };
         Self {
-            name: workspace.name.clone(),
-            access,
+            name: name.to_owned(),
             sync,
-            documents: store.docs.len(),
+            storage: (storage, detail),
         }
     }
 }
@@ -716,5 +771,40 @@ mod tests {
             assert_eq!(settings_violations, Vec::new());
             assert!(snap.elements.contains_key(&Page::Storage.title_id()));
         });
+    }
+
+    #[test]
+    fn workspace_summary_reports_what_saves_the_workspace() {
+        use WorkspaceStorage::{Backup, Device, Memory, Server};
+        for (storage, sync, row, detail) in [
+            (
+                Backup,
+                "Read-only",
+                "Read-only SQLite backup",
+                "This workspace opens from a backup file. Changes are not saved to it.",
+            ),
+            (
+                Server,
+                "Server sync configured",
+                "Docs is configured for server sync",
+                "Local changes are saved on this device and sync with the configured server when connected.",
+            ),
+            (
+                Device,
+                "Local",
+                "Docs is saved on this device",
+                "Changes are saved on this device only. They do not sync to AFFiNE Cloud.",
+            ),
+            (
+                Memory,
+                "In memory only",
+                "Docs is an in-memory session",
+                "This session is not connected to storage. When it ends, your changes are lost.",
+            ),
+        ] {
+            let summary = WorkspaceSummary::new("Docs", storage);
+            assert_eq!(summary.sync, sync, "{storage:?}");
+            assert_eq!(summary.storage, (row.to_owned(), detail));
+        }
     }
 }

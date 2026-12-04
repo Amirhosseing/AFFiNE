@@ -3,12 +3,13 @@
 use affine_store::directory::DocMode;
 use playground::EditorFontStyle::{Mono, Sans, Serif};
 use ui::{
-    App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
+    App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, px,
 };
 use ui_tokens::icons;
 
 use super::{
-    MODAL_ID, SettingsModal,
+    MODAL_ID, SettingsModal, WorkspaceSummary,
     controls::{
         FocusStops, control_row, control_section, description_text, picker, readonly_select,
         section, value_row,
@@ -197,36 +198,46 @@ impl SettingsModal {
                 "Shortcuts for the workbench and editor",
                 shortcuts(app.platform_info().is_mac(), palette),
             ),
-            Page::Preference => (
-                "Workspace preference",
-                "Your current workspace and its connection",
-                vec![values(
-                    Some("Workspace"),
-                    &[
-                        ("Workspace name", &self.workspace.name),
-                        ("Sync status", self.workspace.sync),
-                    ],
-                )],
-            ),
-            Page::Storage => (
-                "Storage",
-                "Review workspace storage details",
-                vec![values(
-                    Some("Workspace storage"),
-                    &[
-                        ("Workspace type", self.workspace.access),
-                        ("Documents", &self.workspace.documents.to_string()),
-                    ],
-                )],
-            ),
-            Page::About => (
-                "About AFFiNE",
-                "AFFiNE Desktop",
-                vec![values(
-                    Some("Version"),
-                    &[("Desktop shell", env!("CARGO_PKG_VERSION"))],
-                )],
-            ),
+            Page::Preference => {
+                let workspace = WorkspaceSummary::of(self.shell.read(app));
+                (
+                    "Workspace preference",
+                    "Your current workspace and its connection",
+                    vec![values(
+                        Some("Workspace"),
+                        &[
+                            ("Workspace name", &workspace.name),
+                            ("Sync status", workspace.sync),
+                        ],
+                    )],
+                )
+            }
+            Page::Storage => {
+                let (storage, detail) = WorkspaceSummary::of(self.shell.read(app)).storage;
+                let panel = setting_row(storage.clone(), detail, palette)
+                    .snapshot(STORAGE_PANEL, Some(MODAL_ID))
+                    .snapshot_text(format!("{storage}\n{detail}"))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(palette.bg_surface);
+                (
+                    "Storage",
+                    "You can view current workspace's storage and files here.",
+                    vec![section(None, [panel], palette)],
+                )
+            }
+            Page::About => {
+                let versions = div().flex().flex_col().gap(px(25.0)).children([
+                    setting_row("AFFiNE", APP_VERSION, palette),
+                    setting_row("Editor version", APP_VERSION, palette),
+                    setting_row("Desktop build", env!("CARGO_PKG_VERSION"), palette),
+                ]);
+                (
+                    "About AFFiNE",
+                    "Information about AFFiNE",
+                    vec![section(Some("Version"), [versions], palette)],
+                )
+            }
         };
         let mut content = div().w_full();
         content.style().max_size.width = Some(px(560.0).into());
@@ -296,6 +307,33 @@ impl SettingsModal {
             ));
         vec![section(Some("Theme"), [rows], palette)]
     }
+}
+
+/// The storage panel of the `Storage` page.
+const STORAGE_PANEL: &str = "desktop.settings.storage.panel";
+
+/// The web `0.27.5` build that this shell matches. The web app reports its package version as
+/// both the app version and the editor version.
+const APP_VERSION: &str = "0.27.5";
+
+/// A web `SettingRow` without a control: a 14px semibold name over a 12px secondary description.
+fn setting_row(
+    name: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    palette: DesktopPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.into()))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .line_height(px(20.0))
+                .text_color(palette.text_secondary)
+                .child(desc.into()),
+        )
 }
 
 fn shortcuts(mac: bool, palette: DesktopPalette) -> Vec<Div> {

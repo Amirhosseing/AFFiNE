@@ -97,6 +97,14 @@ impl DesktopDocStore {
         self.writer = None;
     }
 
+    /// Whether a session writer saves the active workspace.
+    pub(crate) fn saves_active_workspace(&self) -> bool {
+        let active = &self.workspaces[self.active_workspace_idx].id;
+        self.writer
+            .as_ref()
+            .is_some_and(|w| &w.workspace_id == active)
+    }
+
     /// The connected session writer when it belongs to the active workspace.
     pub(crate) fn active_writer(&mut self) -> Option<&mut SessionWriter> {
         let active = &self.workspaces[self.active_workspace_idx].id;

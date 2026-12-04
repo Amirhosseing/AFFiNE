@@ -650,6 +650,8 @@ pub(super) fn render_detail_header(
         .children(split_indicator)
 }
 
+/// The primary web `Button` of the share menu: 32px tall, an 8px radius, 6px 8px padding,
+/// a 16px icon and 12px medium text.
 fn share_button(
     id: ControlId,
     target: DocTarget,
@@ -667,12 +669,20 @@ fn share_button(
             }
         }),
     )
+    .rounded(px(8.0))
     .px(px(8.0))
     .gap(px(4.0))
     .bg(palette.accent)
-    .text_size(px(13.0))
+    .text_size(px(12.0))
+    .line_height(px(20.0))
+    .font_weight(FontWeight::MEDIUM)
     .text_color(ui::white())
-    .child(glyph(ui_tokens::icons::LOCK.svg.as_bytes(), ui::white()))
+    .child(
+        svg()
+            .data(ui_tokens::icons::LOCK.svg.as_bytes())
+            .size(px(16.0))
+            .text_color(ui::white()),
+    )
     .child("Share")
 }
 

@@ -103,6 +103,14 @@ impl DesktopShellView {
         Ok(())
     }
 
+    /// Whether the connected session syncs the active workspace with its server.
+    pub(crate) fn syncs_active_workspace(&self) -> bool {
+        let active = &self.state.store.active_workspace().id;
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| &connection.workspace_id == active)
+    }
+
     pub fn disconnect_workspace(&mut self) -> ClientResult<()> {
         self.save_connected_workspace()?;
         self.state.store.unbind_writer();
@@ -286,6 +294,71 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_session_reports_server_sync_before_the_first_sync_until_disconnect() {
+        use crate::settings_modal::{WorkspaceStorage, WorkspaceSummary};
+        let dir =
+            std::env::temp_dir().join(format!("desktop-shell-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+        let space = state.store.active_workspace().id.clone();
+        let store = Arc::new(
+            SqliteWorkspaceStore::open(&dir, "workspace", "local", &space)
+                .await
+                .unwrap(),
+        );
+        let session = Arc::new(Mutex::new(
+            store
+                .load_workspace_session(
+                    "desktop",
+                    41,
+                    HostKind::Native,
+                    "local",
+                    "https://workspace.example.org",
+                    1_000,
+                )
+                .await
+                .unwrap(),
+        ));
+        let host = SqliteSyncHost::new(
+            store.clone(),
+            Arc::new(Mutex::new(MemoryHostBridge::new(
+                HostKind::Native,
+                "desktop",
+            ))),
+            "wss://workspace.example.org/socket.io/?EIO=4&transport=websocket".into(),
+            tokio::runtime::Handle::current(),
+        );
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        app.update(|cx| {
+            let shell = cx.new(|cx| DesktopShellView::new(state, cx));
+            shell.update(cx, |view, cx| {
+                assert_eq!(WorkspaceStorage::of(view), WorkspaceStorage::Memory);
+                view.connect_workspace(session, host, 1_000, |_| panic!("unexpected tick"), cx)
+                    .unwrap();
+                // No sync tick ran, so the server has confirmed nothing yet.
+                assert_eq!(WorkspaceStorage::of(view), WorkspaceStorage::Server);
+                let summary = WorkspaceSummary::of(view);
+                assert_eq!(summary.sync, "Server sync configured");
+                assert_eq!(
+                    summary.storage,
+                    (
+                        "AFFiNE Engineering is configured for server sync".to_owned(),
+                        "Local changes are saved on this device and sync with the configured server when connected.",
+                    )
+                );
+                for text in [summary.sync, &summary.storage.0, summary.storage.1] {
+                    assert!(!text.contains("AFFiNE Cloud") && !text.contains("Synced"), "{text}");
+                }
+                view.disconnect_workspace().unwrap();
+                assert_eq!(WorkspaceStorage::of(view), WorkspaceStorage::Memory);
+            });
+        });
+        store.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_folder_and_favorite_write_clocks_at_or_after_connect_time() {
         const NOW_MS: i64 = 1_764_400_000_000;
