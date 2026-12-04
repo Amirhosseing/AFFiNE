@@ -7,8 +7,8 @@ use affine_store::directory::DocMode;
 use ui::{Bounds, Context, Pixels, Window};
 
 use crate::{
-    DesktopAppState,
-    doc_store::{DesktopDocStore, QUICK_SEARCH_DOC_LIMIT},
+    DesktopAppState, ThemePreference,
+    doc_store::{DesktopDocStore, PageWidth, QUICK_SEARCH_DOC_LIMIT},
     split_view::{DesktopRoute, DocViewMode, SplitLayout},
     workbench::DesktopShellView,
 };
@@ -22,42 +22,55 @@ pub(crate) use modal::render_quick_search_modal;
 pub enum QuickCommandId {
     NewPage,
     NewEdgeless,
-    ToggleTheme,
+    /// Set the width of the page in the active pane.
+    SetPageWidth(PageWidth),
+    ColorMode(ThemePreference),
     OpenTodayJournal,
     ToggleSidebar,
-    SplitView,
 }
 
 impl QuickCommandId {
-    pub const ALL: [Self; 6] = [
-        Self::NewPage,
-        Self::NewEdgeless,
-        Self::ToggleTheme,
-        Self::OpenTodayJournal,
-        Self::ToggleSidebar,
-        Self::SplitView,
-    ];
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::NewPage => "New Page",
             Self::NewEdgeless => "New Edgeless Whiteboard",
-            Self::ToggleTheme => "Toggle Theme (Light / Dark)",
+            Self::SetPageWidth(PageWidth::Standard) => "Change current page width to standard",
+            Self::SetPageWidth(PageWidth::Full) => "Change current page width to full width",
+            Self::ColorMode(ThemePreference::System) => "Change colour mode to System",
+            Self::ColorMode(ThemePreference::Dark) => "Change colour mode to Dark",
+            Self::ColorMode(ThemePreference::Light) => "Change colour mode to Light",
             Self::OpenTodayJournal => "Open Today's Journal",
             Self::ToggleSidebar => "Toggle Sidebar",
-            Self::SplitView => "Split View (Page + Edgeless)",
         }
     }
 
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::ToggleSidebar => "⌘/",
-            Self::NewPage
-            | Self::NewEdgeless
-            | Self::ToggleTheme
-            | Self::OpenTodayJournal
-            | Self::SplitView => "",
+            _ => "",
         }
+    }
+
+    /// The commands in their list order. `page_width` is the width that the page in the
+    /// active pane can change to, if the pane shows an editable page.
+    fn available(
+        color_mode: ThemePreference,
+        page_width: Option<PageWidth>,
+    ) -> impl Iterator<Item = Self> {
+        [Self::NewPage, Self::NewEdgeless]
+            .into_iter()
+            .chain(page_width.map(Self::SetPageWidth))
+            .chain(
+                [
+                    ThemePreference::System,
+                    ThemePreference::Dark,
+                    ThemePreference::Light,
+                ]
+                .into_iter()
+                .filter(move |mode| *mode != color_mode)
+                .map(Self::ColorMode),
+            )
+            .chain([Self::OpenTodayJournal, Self::ToggleSidebar])
     }
 }
 
@@ -104,6 +117,8 @@ pub struct QuickSearchState {
     pub selected_index: usize,
     pub scroll_y: f32,
     pub(crate) text_bounds: Option<Bounds<Pixels>>,
+    /// The color mode when the palette opened, which its commands leave out.
+    pub(crate) color_mode: ThemePreference,
 }
 
 impl QuickSearchState {
@@ -131,7 +146,7 @@ impl QuickSearchState {
 
     /// Compute ordered document matches + matching quick commands.
     pub fn items(&self, store: &DesktopDocStore) -> Vec<QuickSearchItem> {
-        self.items_with_recent(store, &[])
+        self.items_with_recent(store, &[], None)
     }
 
     pub(crate) fn items_with_split(
@@ -139,12 +154,24 @@ impl QuickSearchState {
         store: &DesktopDocStore,
         split: &SplitLayout,
     ) -> Vec<QuickSearchItem> {
+        let active = split.active();
+        let page_width = active
+            .active_route()
+            .doc_id()
+            .filter(|_| active.active_mode() == DocViewMode::Page && !store.is_readonly_sqlite())
+            .filter(|id| store.get_doc(id).is_some_and(|entry| !entry.meta.trashed))
+            .map(|id| {
+                if store.effective_page_full_width(id) {
+                    PageWidth::Standard
+                } else {
+                    PageWidth::Full
+                }
+            });
         if !self.query.trim().is_empty() {
-            return self.items(store);
+            return self.items_with_recent(store, &[], page_width);
         }
 
         let scope = workspace_scope(store);
-        let active = split.active();
         let active_doc = active.active_route().doc_id().filter(|_| {
             active
                 .history
@@ -170,10 +197,15 @@ impl QuickSearchState {
                 }
             }
         }
-        self.items_with_recent(store, &recent)
+        self.items_with_recent(store, &recent, page_width)
     }
 
-    fn items_with_recent(&self, store: &DesktopDocStore, recent: &[&str]) -> Vec<QuickSearchItem> {
+    fn items_with_recent(
+        &self,
+        store: &DesktopDocStore,
+        recent: &[&str],
+        page_width: Option<PageWidth>,
+    ) -> Vec<QuickSearchItem> {
         let query = self.query.trim();
         let tag_query = query.strip_prefix('#').map(str::trim);
         let (collections, tags) = group_matches(store, query, tag_query);
@@ -246,7 +278,7 @@ impl QuickSearchState {
             out.extend(tags);
         }
         let q = query.to_ascii_lowercase();
-        for cmd in QuickCommandId::ALL {
+        for cmd in QuickCommandId::available(self.color_mode, page_width) {
             if !q.is_empty() && matches!(cmd, QuickCommandId::NewPage | QuickCommandId::NewEdgeless)
             {
                 continue;

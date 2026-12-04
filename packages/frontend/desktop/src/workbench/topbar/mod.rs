@@ -6,7 +6,7 @@ mod tabs;
 mod title;
 
 pub(super) use menu::{HeaderOverlay, render_header_overlay};
-pub(super) use tabs::{ThreePaneDrag, render_app_tabs, render_split_dividers};
+pub(super) use tabs::{SavedTabs, ThreePaneDrag, render_app_tabs, render_split_dividers};
 pub(super) use title::TitleEdit;
 
 use ui::{

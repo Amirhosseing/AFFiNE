@@ -5,8 +5,8 @@ use ui::{
 };
 
 use crate::{
-    DesktopFlexExt, INFO_ICON_SVG, PEEK_ICON_SVG, TRASH_ICON_SVG, doc_store::PageWidth,
-    split_view::DocViewMode, state::DocInspectorTab, views_extra::render_doc_info_body,
+    DesktopFlexExt, INFO_ICON_SVG, TRASH_ICON_SVG, split_view::DocViewMode, state::DocInspectorTab,
+    views_extra::render_doc_info_body,
 };
 
 use ui_tokens::icons;
@@ -21,8 +21,8 @@ use super::{
 const EDIT_ICON_SVG: &[u8] = icons::EDIT.svg.as_bytes();
 const SHARE_ICON_SVG: &[u8] = icons::SHARE.svg.as_bytes();
 const OPEN_IN_NEW_ICON_SVG: &[u8] = icons::OPEN_IN_NEW.svg.as_bytes();
-const PAGE_WIDTH_ICON_SVG: &[u8] = icons::PAGE_WIDTH.svg.as_bytes();
 const TOC_ICON_SVG: &[u8] = icons::TOC.svg.as_bytes();
+const FRAME_ICON_SVG: &[u8] = icons::FRAME.svg.as_bytes();
 
 pub(in crate::workbench) struct HeaderOverlay {
     target: DocTarget,
@@ -167,12 +167,11 @@ impl DesktopShellView {
 enum MenuAction {
     Rename,
     SwitchMode(DocMode, DocViewMode),
-    SetWidth(PageWidth),
     NewTab,
     Outline,
+    Frames,
     Favorite,
     Info,
-    Peek,
     Split,
     Duplicate,
     Trash,
@@ -183,12 +182,7 @@ impl MenuAction {
     fn edits_doc(self) -> bool {
         matches!(
             self,
-            Self::Rename
-                | Self::SwitchMode(..)
-                | Self::SetWidth(_)
-                | Self::Favorite
-                | Self::Duplicate
-                | Self::Trash
+            Self::Rename | Self::SwitchMode(..) | Self::Favorite | Self::Duplicate | Self::Trash
         )
     }
 }
@@ -228,9 +222,6 @@ fn run_menu_action(
                 shell.flush_persistence();
             }
         }
-        MenuAction::SetWidth(width) => {
-            shell.apply_doc_page_width(&target.doc, width, cx);
-        }
         MenuAction::NewTab => {
             shell.sync_editors(cx);
             #[cfg(target_arch = "wasm32")]
@@ -248,6 +239,9 @@ fn run_menu_action(
         }
         MenuAction::Outline => {
             shell.state.inspector_tab = Some(DocInspectorTab::Outline);
+        }
+        MenuAction::Frames => {
+            shell.state.inspector_tab = Some(DocInspectorTab::Frame);
         }
         MenuAction::Trash => {
             shell.show_header_overlay(
@@ -270,10 +264,6 @@ fn run_menu_action(
         }
         MenuAction::Favorite => {
             shell.state.store.toggle_favorite(&target.doc);
-        }
-        MenuAction::Peek => {
-            shell.sync_editors(cx);
-            shell.state.open_peek_view(&target.doc);
         }
         MenuAction::Split if f32::from(window.viewport_size().width) >= SPLIT_BREAKPOINT => {
             shell.sync_editors(cx);
@@ -306,7 +296,6 @@ pub(in crate::workbench) fn render_header_overlay(
     let target = &overlay.target;
     let entry = shell.state.store.get_doc(&target.doc)?;
     let locked = shell.state.store.is_readonly_sqlite() || entry.meta.trashed;
-    let full_width = shell.state.effective_page_full_width(&target.doc);
     let (width, height) = size;
     if let OverlayKind::Menu {
         right,
@@ -334,11 +323,6 @@ pub(in crate::workbench) fn render_header_overlay(
                 icons::PAGE,
             ),
         };
-        let (next_width, width_label) = if full_width {
-            (PageWidth::Standard, "Standard width")
-        } else {
-            (PageWidth::Full, "Full width")
-        };
         let (favorite_label, favorite_icon) = if entry.meta.is_favorite {
             ("Remove from favorites", icons::FAVORITED)
         } else {
@@ -357,12 +341,6 @@ pub(in crate::workbench) fn render_header_overlay(
                     convert_label,
                     convert_icon.svg.as_bytes(),
                 ),
-                is_page.then_some((
-                    SetWidth(next_width),
-                    "full_width",
-                    width_label,
-                    PAGE_WIDTH_ICON_SVG,
-                )),
                 row(
                     Favorite,
                     "favorite",
@@ -372,7 +350,6 @@ pub(in crate::workbench) fn render_header_overlay(
             ],
             &[
                 row(NewTab, "new_tab", "Open in new tab", OPEN_IN_NEW_ICON_SVG),
-                row(Peek, "peek", "Open in center peek", PEEK_ICON_SVG),
                 (width >= SPLIT_BREAKPOINT).then_some((
                     Split,
                     "split",
@@ -382,7 +359,11 @@ pub(in crate::workbench) fn render_header_overlay(
             ],
             &[
                 row(Info, "doc_info", "View info", INFO_ICON_SVG),
-                is_page.then_some((Outline, "toc", "View table of contents", TOC_ICON_SVG)),
+                if is_page {
+                    row(Outline, "toc", "View table of contents", TOC_ICON_SVG)
+                } else {
+                    row(Frames, "frames", "View all frames", FRAME_ICON_SVG)
+                },
             ],
             &[(!is_journal).then_some((
                 Duplicate,

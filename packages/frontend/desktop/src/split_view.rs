@@ -38,9 +38,7 @@ impl DocViewMode {
 pub enum DesktopRoute {
     Doc(String),
     AllDocs,
-    Favorites,
     Journals,
-    Folder(String),
     Collection(String),
     Tag(String),
     Trash,
@@ -58,22 +56,23 @@ impl DesktopRoute {
         match self {
             Self::Doc(id) => NavTarget::Doc(id.clone()),
             Self::AllDocs => NavTarget::AllDocs,
-            Self::Favorites => NavTarget::Home,
             Self::Journals => NavTarget::Journals,
-            Self::Folder(id) => NavTarget::Folder(id.clone()),
             Self::Collection(id) => NavTarget::Collection(id.clone()),
             Self::Tag(tag) => NavTarget::Tag(tag.clone()),
             Self::Trash => NavTarget::Trash,
         }
     }
 
+    /// The workbench has no page for home, search, settings, or a folder: they show All Docs.
     pub fn from_nav_target(target: &NavTarget) -> Self {
         match target {
             NavTarget::Doc(id) => Self::Doc(id.clone()),
-            NavTarget::AllDocs => Self::AllDocs,
-            NavTarget::Home | NavTarget::Search | NavTarget::Settings => Self::Favorites,
+            NavTarget::AllDocs
+            | NavTarget::Home
+            | NavTarget::Search
+            | NavTarget::Settings
+            | NavTarget::Folder(_) => Self::AllDocs,
             NavTarget::Journals => Self::Journals,
-            NavTarget::Folder(id) => Self::Folder(id.clone()),
             NavTarget::Collection(id) => Self::Collection(id.clone()),
             NavTarget::Tag(tag) => Self::Tag(tag.clone()),
             NavTarget::Trash => Self::Trash,
@@ -87,6 +86,8 @@ pub struct TabItem {
     pub id: u64,
     pub route: DesktopRoute,
     pub mode: DocViewMode,
+    /// Pinned tabs come before the other tabs.
+    pub pinned: bool,
 }
 
 /// State of a single workbench pane (independent tabs, history stack, scroll, and canvas camera).
@@ -117,6 +118,7 @@ impl PaneState {
                 id: 1,
                 route: initial_route,
                 mode,
+                pinned: false,
             }],
             active_tab: 0,
             history,
@@ -193,17 +195,83 @@ impl PaneState {
     }
 
     pub(crate) fn push_tab(&mut self, scope: Scope, route: DesktopRoute, mode: DocViewMode) {
-        let tab_id = self.next_tab_id;
+        self.add_tab(scope, route, mode, false, true);
+    }
+
+    /// Add a tab at the end of its pinned or unpinned group and return its ID.
+    fn add_tab(
+        &mut self,
+        scope: Scope,
+        route: DesktopRoute,
+        mode: DocViewMode,
+        pinned: bool,
+        select: bool,
+    ) -> u64 {
+        let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let index = if pinned {
+            self.pinned_count()
+        } else {
+            self.tabs.len()
+        };
         let target = route.to_nav_target();
-        self.tabs.push(TabItem {
-            id: tab_id,
-            route,
-            mode,
-        });
-        self.select_tab(self.tabs.len() - 1);
-        self.history
-            .push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
+        self.tabs.insert(
+            index,
+            TabItem {
+                id,
+                route,
+                mode,
+                pinned,
+            },
+        );
+        if index <= self.active_tab {
+            self.active_tab += 1;
+        }
+        let origin = Origin::Direct(DirectKind::AllDocs);
+        if select {
+            self.select_tab(index);
+            self.history.push(scope, target, origin, None);
+        } else {
+            let mut history = NavHistory::default();
+            history.push(scope, target, origin, None);
+            self.inactive_history.insert(id, history);
+        }
+        id
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|tab| tab.pinned).count()
+    }
+
+    /// Pin or unpin the tab at `idx`. The tab moves to the end of the pinned tabs, which is
+    /// also the start of the unpinned tabs.
+    pub fn set_tab_pinned(&mut self, idx: usize, pinned: bool) {
+        if self.tabs.get(idx).is_none_or(|tab| tab.pinned == pinned) {
+            return;
+        }
+        let active = self.active_tab().id;
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = pinned;
+        let index = self.pinned_count();
+        self.tabs.insert(index, tab);
+        self.active_tab = self.tab_index(active).unwrap_or(0);
+    }
+
+    pub(crate) fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    /// Close every tab except `idx` and the pinned tabs, and select `idx`.
+    pub fn close_other_tabs(&mut self, idx: usize) {
+        let Some(keep) = self.tabs.get(idx).map(|tab| tab.id) else {
+            return;
+        };
+        self.select_tab(idx);
+        self.tabs.retain(|tab| tab.id == keep || tab.pinned);
+        let tabs = &self.tabs;
+        self.inactive_history
+            .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
+        self.active_tab = self.tab_index(keep).unwrap_or(0);
     }
 
     pub fn select_tab(&mut self, idx: usize) {
@@ -314,6 +382,55 @@ impl SplitLayout {
             app_tab_owner: 1,
             app_tab_splits: BTreeMap::new(),
         }
+    }
+
+    /// A layout of app tabs, each with its pin state and its views. Pinned tabs come first.
+    /// Returns `None` without a tab or for a tab without a view.
+    pub(crate) fn from_tabs(
+        scope: Scope,
+        tabs: Vec<(bool, Vec<(DesktopRoute, DocViewMode)>)>,
+        active_tab: usize,
+        active_pane: usize,
+    ) -> Option<Self> {
+        let (pinned, unpinned): (Vec<_>, Vec<_>) = tabs.into_iter().partition(|tab| tab.0);
+        let mut tabs = pinned.into_iter().chain(unpinned);
+        let (pinned, mut views) = tabs.next()?;
+        let (route, mode) = (!views.is_empty()).then(|| views.remove(0))?;
+        let mut layout = Self::single(scope.clone(), route, mode);
+        layout.panes[0].tabs[0].pinned = pinned;
+        let mut splits = vec![(layout.panes[0].tabs[0].id, views)];
+        for (pinned, mut views) in tabs {
+            let (route, mode) = (!views.is_empty()).then(|| views.remove(0))?;
+            let id = layout.panes[0].add_tab(scope.clone(), route, mode, pinned, false);
+            splits.push((id, views));
+        }
+        for (id, views) in splits {
+            let panes: Vec<_> = views
+                .into_iter()
+                .take(Self::MAX_PANES - 1)
+                .map(|(route, mode)| layout.new_pane(scope.clone(), route, mode))
+                .collect();
+            if !panes.is_empty() {
+                layout.app_tab_splits.insert(
+                    id,
+                    AppTabSplit {
+                        panes,
+                        active: 0,
+                        split_ratio: 0.5,
+                        dividers: [1.0 / 3.0, 2.0 / 3.0],
+                    },
+                );
+            }
+        }
+        let owner = layout.panes[0].tabs[0].id;
+        if let Some(split) = layout.app_tab_splits.remove(&owner) {
+            layout.panes.extend(split.panes);
+        }
+        let last = layout.panes[0].tabs.len() - 1;
+        layout.panes[0].select_tab(active_tab.min(last));
+        layout.sync_app_tab();
+        layout.focus_pane(active_pane);
+        Some(layout)
     }
 
     pub fn is_split(&self) -> bool {
@@ -450,6 +567,122 @@ impl SplitLayout {
         }
     }
 
+    /// Show view `view` of app tab `tab_id`: select the tab and focus that pane.
+    pub(crate) fn activate_app_tab_view(&mut self, tab_id: u64, view: usize) -> bool {
+        let Some(index) = self.panes[0].tab_index(tab_id) else {
+            return false;
+        };
+        self.panes[0].select_tab(index);
+        self.sync_app_tab();
+        self.focus_pane(view);
+        true
+    }
+
+    pub(crate) fn close_app_tab(&mut self, tab_id: u64) -> bool {
+        let closed = self.panes[0]
+            .tab_index(tab_id)
+            .is_some_and(|index| self.panes[0].close_tab(index));
+        self.sync_app_tab();
+        closed
+    }
+
+    /// Close the unpinned app tabs other than `tab_id` and select it.
+    pub(crate) fn close_other_app_tabs(&mut self, tab_id: u64) {
+        if let Some(index) = self.panes[0].tab_index(tab_id) {
+            self.panes[0].close_other_tabs(index);
+            self.sync_app_tab();
+        }
+    }
+
+    pub(crate) fn set_app_tab_pinned(&mut self, tab_id: u64, pinned: bool) {
+        if let Some(index) = self.panes[0].tab_index(tab_id) {
+            self.panes[0].set_tab_pinned(index, pinned);
+        }
+    }
+
+    fn new_pane(&mut self, scope: Scope, route: DesktopRoute, mode: DocViewMode) -> PaneState {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        PaneState::new(id, scope, route, mode)
+    }
+
+    /// Open All Docs beside the single view of app tab `tab_id` and keep the focus where it is.
+    pub(crate) fn open_all_docs_beside_app_tab(&mut self, scope: Scope, tab_id: u64) -> bool {
+        if self.panes[0].tab_index(tab_id).is_none() || !self.app_tab_split_panes(tab_id).is_empty()
+        {
+            return false;
+        }
+        let pane = self.new_pane(scope, DesktopRoute::AllDocs, DocViewMode::Page);
+        if tab_id == self.app_tab_owner {
+            self.panes.push(pane);
+        } else {
+            self.app_tab_splits.insert(
+                tab_id,
+                AppTabSplit {
+                    panes: vec![pane],
+                    active: 0,
+                    split_ratio: 0.5,
+                    dividers: [1.0 / 3.0, 2.0 / 3.0],
+                },
+            );
+        }
+        true
+    }
+
+    /// Move view `view` of app tab `tab_id` to a new tab with the same pin state, and select it.
+    pub(crate) fn separate_app_tab_view(&mut self, scope: Scope, tab_id: u64, view: usize) -> bool {
+        let Some(index) = self.panes[0].tab_index(tab_id) else {
+            return false;
+        };
+        let pinned = self.panes[0].tabs[index].pinned;
+        self.panes[0].select_tab(index);
+        self.sync_app_tab();
+        let Some(pane) = self.panes.get(view).filter(|_| self.is_split()) else {
+            return false;
+        };
+        let (route, mode) = (pane.active_route().clone(), pane.active_mode());
+        self.close_pane(view);
+        self.panes[0].add_tab(scope, route, mode, pinned, true);
+        self.sync_app_tab();
+        true
+    }
+
+    /// Add an unpinned copy of app tab `tab_id` and its views at the end, without selecting it.
+    pub(crate) fn duplicate_app_tab(&mut self, scope: Scope, tab_id: u64) -> bool {
+        let Some(tab) = self.panes[0]
+            .tab_index(tab_id)
+            .map(|index| self.panes[0].tabs[index].clone())
+        else {
+            return false;
+        };
+        let views: Vec<_> = self
+            .app_tab_split_panes(tab_id)
+            .iter()
+            .map(|pane| (pane.active_route().clone(), pane.active_mode()))
+            .collect();
+        let (split_ratio, dividers) = match self.app_tab_splits.get(&tab_id) {
+            Some(split) => (split.split_ratio, split.dividers),
+            None => (self.split_ratio, self.three_pane_dividers),
+        };
+        let id = self.panes[0].add_tab(scope.clone(), tab.route, tab.mode, false, false);
+        if !views.is_empty() {
+            let panes = views
+                .into_iter()
+                .map(|(route, mode)| self.new_pane(scope.clone(), route, mode))
+                .collect();
+            self.app_tab_splits.insert(
+                id,
+                AppTabSplit {
+                    panes,
+                    active: 0,
+                    split_ratio,
+                    dividers,
+                },
+            );
+        }
+        true
+    }
+
     pub(crate) fn mounted_pane_ids(&self) -> Vec<PaneId> {
         self.panes
             .iter()
@@ -483,9 +716,8 @@ impl SplitLayout {
     /// or reusing the rightmost split pane when already at `MAX_PANES`).
     pub fn open_in_split(&mut self, scope: Scope, route: DesktopRoute, mode: DocViewMode) -> usize {
         if self.panes.len() < Self::MAX_PANES {
-            let pane_id = self.next_pane_id;
-            self.next_pane_id += 1;
-            self.panes.push(PaneState::new(pane_id, scope, route, mode));
+            let pane = self.new_pane(scope, route, mode);
+            self.panes.push(pane);
             self.active_pane = self.panes.len() - 1;
             self.active_pane
         } else {
@@ -546,7 +778,11 @@ mod tests {
         layout
             .active_mut()
             .navigate(test_scope(), DesktopRoute::Journals, None);
-        layout.open_in_split(test_scope(), DesktopRoute::Favorites, DocViewMode::Page);
+        layout.open_in_split(
+            test_scope(),
+            DesktopRoute::Collection("c".into()),
+            DocViewMode::Page,
+        );
         let right = layout.active().id;
 
         layout.panes[0].push_tab(test_scope(), DesktopRoute::Trash, DocViewMode::Page);
@@ -561,7 +797,98 @@ mod tests {
         assert_eq!(layout.panes[0].active_route(), &DesktopRoute::AllDocs);
         assert!(layout.close_pane(0));
         assert_eq!(layout.active().tabs.len(), 2);
-        assert_eq!(layout.active().active_route(), &DesktopRoute::Favorites);
+        assert_eq!(
+            layout.active().active_route(),
+            &DesktopRoute::Collection("c".into())
+        );
+    }
+
+    #[test]
+    fn nav_targets_without_a_workbench_page_fall_back_to_all_docs() {
+        for target in [
+            NavTarget::Home,
+            NavTarget::Search,
+            NavTarget::Settings,
+            NavTarget::Folder("folder".into()),
+        ] {
+            assert_eq!(
+                DesktopRoute::from_nav_target(&target),
+                DesktopRoute::AllDocs
+            );
+        }
+    }
+
+    fn tab_routes(layout: &SplitLayout) -> Vec<(DesktopRoute, bool)> {
+        let pane = &layout.panes[0];
+        pane.tabs
+            .iter()
+            .map(|tab| (tab.route.clone(), tab.pinned))
+            .collect()
+    }
+
+    #[test]
+    fn app_tab_pin_close_duplicate_split_and_separate_follow_the_tab_menu() {
+        let doc = |id: &str| DesktopRoute::Doc(id.into());
+        let mut layout = SplitLayout::single(test_scope(), doc("a"), DocViewMode::Page);
+        for id in ["b", "c"] {
+            layout.panes[0].push_tab(test_scope(), doc(id), DocViewMode::Page);
+        }
+        layout.sync_app_tab();
+        let ids: Vec<_> = layout.panes[0].tabs.iter().map(|tab| tab.id).collect();
+
+        // Pinning moves the tab to the end of the pinned tabs and keeps the selection.
+        layout.set_app_tab_pinned(ids[2], true);
+        layout.set_app_tab_pinned(ids[1], true);
+        assert_eq!(
+            tab_routes(&layout),
+            [(doc("c"), true), (doc("b"), true), (doc("a"), false)]
+        );
+        assert_eq!(layout.panes[0].active_route(), &doc("c"));
+        layout.set_app_tab_pinned(ids[2], false);
+        assert_eq!(
+            tab_routes(&layout),
+            [(doc("b"), true), (doc("c"), false), (doc("a"), false)]
+        );
+
+        // Open in split view adds All Docs beside an inactive tab without selecting it.
+        assert!(layout.open_all_docs_beside_app_tab(test_scope(), ids[0]));
+        assert!(!layout.open_all_docs_beside_app_tab(test_scope(), ids[0]));
+        assert!(!layout.is_split());
+        assert_eq!(layout.app_tab_split_panes(ids[0]).len(), 1);
+
+        // Duplicate copies the views to a new unpinned tab at the end.
+        assert!(layout.duplicate_app_tab(test_scope(), ids[0]));
+        let copy = layout.panes[0].tabs[3].id;
+        assert_eq!(layout.panes[0].tabs[3].route, doc("a"));
+        assert_eq!(
+            layout.app_tab_split_panes(copy)[0].active_route(),
+            &DesktopRoute::AllDocs
+        );
+        assert_eq!(layout.panes[0].active_route(), &doc("c"));
+
+        // A click on the second view selects the tab and focuses that pane.
+        assert!(layout.activate_app_tab_view(ids[0], 1));
+        assert_eq!(layout.active_pane, 1);
+        assert_eq!(layout.panes[0].active_route(), &doc("a"));
+
+        // Separate moves the first view to a new selected tab and keeps the other view.
+        assert!(layout.separate_app_tab_view(test_scope(), ids[0], 0));
+        assert_eq!(layout.panes[0].active_route(), &doc("a"));
+        assert!(!layout.is_split());
+        let source = layout.panes[0].tabs[2].id;
+        assert_eq!(source, ids[0]);
+        assert_eq!(layout.panes[0].tabs[2].route, DesktopRoute::AllDocs);
+        assert!(layout.app_tab_split_panes(source).is_empty());
+        assert!(!layout.separate_app_tab_view(test_scope(), source, 1));
+
+        // Close other tabs keeps the pinned tabs and selects the target.
+        layout.close_other_app_tabs(copy);
+        assert_eq!(tab_routes(&layout), [(doc("b"), true), (doc("a"), false)]);
+        assert_eq!(layout.panes[0].active_route(), &doc("a"));
+        assert!(layout.is_split());
+        assert!(layout.close_app_tab(ids[1]));
+        assert!(!layout.close_app_tab(copy));
+        assert_eq!(tab_routes(&layout), [(doc("a"), false)]);
     }
 
     #[test]
@@ -569,7 +896,11 @@ mod tests {
         let mut layout =
             SplitLayout::single(test_scope(), DesktopRoute::AllDocs, DocViewMode::Page);
         layout.open_in_split(test_scope(), DesktopRoute::Journals, DocViewMode::Page);
-        layout.open_in_split(test_scope(), DesktopRoute::Favorites, DocViewMode::Page);
+        layout.open_in_split(
+            test_scope(),
+            DesktopRoute::Collection("c".into()),
+            DocViewMode::Page,
+        );
         let [first, _, third] = layout.pane_fractions();
         layout.move_three_pane_divider(0, 0.35);
         let [new_first, _, new_third] = layout.pane_fractions();

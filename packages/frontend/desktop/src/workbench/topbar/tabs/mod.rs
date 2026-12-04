@@ -2,23 +2,30 @@ use std::{collections::HashMap, ops::Range};
 
 use blocksuite_editor::scroll::{ScrollAxis, dominant_axis_delta, wheel_delta};
 use ui::{
-    App, BoxShadow, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle,
-    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    RenderOnce, SharedString, Styled, ViewElement, Window, canvas, div,
-    prelude::FluentBuilder as _, px,
+    App, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    RenderOnce, SharedString, Styled, ViewElement, Window, canvas, div, px,
 };
 use ui_tokens::{Rgba, ThemeMode};
 
 use crate::{
     CHEVRON_LEFT_SVG, CHEVRON_RIGHT_SVG, DesktopFlexExt, PLUS_ICON_SVG,
-    split_view::{DocViewMode, PaneId},
+    split_view::{DocViewMode, PaneId, SplitLayout},
 };
 
 use super::{
-    APP_TABS_HEIGHT, ControlId, DesktopPalette, DesktopShellView, button, icon_button,
-    interaction::{ResizeTarget, close_tab_button},
-    sidebar_switch,
+    APP_TABS_HEIGHT, ControlId, DesktopPalette, DesktopShellView, SPLIT_BREAKPOINT, icon_button,
+    interaction::ResizeTarget, sidebar_switch,
 };
+
+mod dividers;
+mod label;
+mod menu;
+mod saved;
+
+use label::render_tab_range;
+
+pub(in crate::workbench) use dividers::{ThreePaneDrag, render_split_dividers};
+pub(in crate::workbench) use saved::SavedTabs;
 
 pub(in crate::workbench) fn render_app_tabs(
     shell: &DesktopShellView,
@@ -128,6 +135,7 @@ fn render_strip(
         });
     }
     let labels = render_tab_labels(shell, palette, state.clone(), window, cx);
+    let menu = menu::render_tab_menu(shell, state.clone(), palette, window, cx);
     let new_is_focused = new.is_focused(window);
     let new_button_focus = new.clone();
     let count = shell.state.split.panes[0].tabs.len();
@@ -168,16 +176,22 @@ fn render_strip(
                 else {
                     return;
                 };
-                if focus != tab.title {
-                    window.focus(&tab.title.clone(), app);
-                } else if let Some(previous_tab) = stored
+                // Step back through the controls of the tab, then to the last control of the
+                // tab before it.
+                let controls = tab.controls();
+                let position = controls.iter().position(|control| **control == focus);
+                if let Some(control) = position
+                    .and_then(|position| position.checked_sub(1))
+                    .map(|position| controls[position].clone())
+                {
+                    window.focus(&control, app);
+                } else if let Some(last) = stored
                     .tabs
                     .values()
                     .find(|other| other.index + 1 == tab.index)
+                    .map(|previous_tab| previous_tab.last().clone())
                 {
-                    let title = previous_tab.title.clone();
-                    window.focus(&title, app);
-                    window.focus_next(app);
+                    window.focus(&last, app);
                 } else if tab.index == 0
                     && let Some(previous) = &previous
                 {
@@ -190,6 +204,7 @@ fn render_strip(
             app.stop_propagation();
         })
         .child(labels)
+        .children(menu)
         .child(
             icon_button(
                 "desktop.app_tabs.new",
@@ -210,15 +225,139 @@ fn render_strip(
 
 const TAB_WIDTH: f32 = 200.0;
 const TAB_GAP: f32 = 4.0;
-const TAB_STRIDE: f32 = TAB_WIDTH + TAB_GAP;
 const TAB_OVERSCAN: usize = 2;
 /// The active tab ring lies outside the tab: the clipped label area keeps this margin for it.
 const TAB_RING: f32 = 1.0;
+const TAB_HEIGHT: f32 = 26.0;
+/// A pinned tab is as wide as its views, at least this width.
+const PINNED_TAB_WIDTH: f32 = 64.0;
+const PINNED_VIEW_WIDTH: f32 = 52.0;
+/// The divider between the pinned tabs and the other tabs.
+const PIN_SEPARATOR_WIDTH: f32 = 1.0;
+
+/// Horizontal geometry of the strip: the pinned tabs at their own widths, the divider, and
+/// the other tabs at `TAB_WIDTH`.
+#[derive(Clone, Debug, PartialEq)]
+struct StripLayout {
+    pinned: Vec<f32>,
+    unpinned: usize,
+}
+
+impl StripLayout {
+    fn new(split: &SplitLayout) -> Self {
+        let tabs = &split.panes[0].tabs;
+        let pinned: Vec<f32> = tabs
+            .iter()
+            .take_while(|tab| tab.pinned)
+            .map(|tab| {
+                let views = 1 + split.app_tab_split_panes(tab.id).len();
+                (views as f32 * PINNED_VIEW_WIDTH).max(PINNED_TAB_WIDTH)
+            })
+            .collect();
+        Self {
+            unpinned: tabs.len() - pinned.len(),
+            pinned,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.pinned.len() + self.unpinned
+    }
+
+    /// The x of the divider, when pinned and unpinned tabs both exist.
+    fn separator(&self) -> Option<f32> {
+        (!self.pinned.is_empty() && self.unpinned > 0)
+            .then(|| self.pinned.iter().map(|width| width + TAB_GAP).sum())
+    }
+
+    /// The x and the width of tab `index`.
+    fn span(&self, index: usize) -> (f32, f32) {
+        if let Some(&width) = self.pinned.get(index) {
+            let x: f32 = self.pinned[..index].iter().map(|w| w + TAB_GAP).sum();
+            return (x, width);
+        }
+        let start = self
+            .separator()
+            .map_or(0.0, |x| x + PIN_SEPARATOR_WIDTH + TAB_GAP);
+        let unpinned = (index - self.pinned.len()) as f32;
+        (start + unpinned * (TAB_WIDTH + TAB_GAP), TAB_WIDTH)
+    }
+
+    fn content_width(&self) -> f32 {
+        self.count().checked_sub(1).map_or(0.0, |last| {
+            let (x, width) = self.span(last);
+            x + width
+        })
+    }
+
+    /// The first tab index for which `before` is false; `before` must hold for a prefix.
+    fn partition(&self, before: impl Fn(f32, f32) -> bool) -> usize {
+        let (mut low, mut high) = (0, self.count());
+        while low < high {
+            let middle = (low + high) / 2;
+            let (x, width) = self.span(middle);
+            if before(x, width) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
+    /// Clamps `scroll_x` to the content and, for `reveal`, moves the least distance
+    /// that shows that whole tab in `viewport`.
+    fn clamp_scroll(&self, scroll_x: f32, viewport: f32, reveal: Option<usize>) -> f32 {
+        let mut scroll_x = scroll_x;
+        if let Some(index) = reveal.filter(|index| *index < self.count()) {
+            let (start, width) = self.span(index);
+            if start < scroll_x {
+                scroll_x = start;
+            } else if start + width > scroll_x + viewport {
+                scroll_x = start + width - viewport;
+            }
+        }
+        scroll_x.clamp(0.0, (self.content_width() - viewport).max(0.0))
+    }
+
+    /// Tabs that intersect `[scroll_x, scroll_x + viewport]`, with `TAB_OVERSCAN` tabs on each
+    /// side.
+    fn visible(&self, scroll_x: f32, viewport: f32) -> Range<usize> {
+        if self.count() == 0 || viewport <= 0.0 {
+            return 0..0;
+        }
+        let first = self.partition(|x, width| x + width <= scroll_x);
+        let end = self.partition(|x, _| x < scroll_x + viewport);
+        first.saturating_sub(TAB_OVERSCAN).min(self.count())
+            ..end.saturating_add(TAB_OVERSCAN).min(self.count())
+    }
+}
 
 struct TabFocus {
     index: usize,
     scope: FocusHandle,
+    /// The control of the first view.
     title: FocusHandle,
+    /// The controls of the other views.
+    views: Vec<FocusHandle>,
+    close: Option<FocusHandle>,
+}
+
+impl TabFocus {
+    /// The focusable controls of the tab in order.
+    fn controls(&self) -> Vec<&FocusHandle> {
+        std::iter::once(&self.title)
+            .chain(&self.views)
+            .chain(&self.close)
+            .collect()
+    }
+
+    fn last(&self) -> &FocusHandle {
+        self.close
+            .as_ref()
+            .or(self.views.last())
+            .unwrap_or(&self.title)
+    }
 }
 
 #[derive(Clone)]
@@ -237,6 +376,9 @@ struct TabStripScroll {
     tabs: HashMap<u64, TabFocus>,
     new: FocusHandle,
     entry: Option<TabEntry>,
+    menu: Option<menu::TabMenu>,
+    /// The tab under the middle button press, which closes when the button goes up on it.
+    middle_down: Option<u64>,
 }
 
 impl TabStripScroll {
@@ -250,37 +392,10 @@ impl TabStripScroll {
             tabs: HashMap::new(),
             new: app.focus_handle().tab_stop(true),
             entry: None,
+            menu: None,
+            middle_down: None,
         }
     }
-}
-
-fn content_width(count: usize) -> f32 {
-    count as f32 * TAB_WIDTH + count.saturating_sub(1) as f32 * TAB_GAP
-}
-
-/// Clamps `scroll_x` to the content and, for `reveal`, moves the least distance
-/// that shows that whole tab in `viewport`.
-fn clamp_scroll(scroll_x: f32, count: usize, viewport: f32, reveal: Option<usize>) -> f32 {
-    let mut scroll_x = scroll_x;
-    if let Some(index) = reveal {
-        let start = index as f32 * TAB_STRIDE;
-        if start < scroll_x {
-            scroll_x = start;
-        } else if start + TAB_WIDTH > scroll_x + viewport {
-            scroll_x = start + TAB_WIDTH - viewport;
-        }
-    }
-    scroll_x.clamp(0.0, (content_width(count) - viewport).max(0.0))
-}
-
-/// Tabs that intersect `[scroll_x, scroll_x + viewport]`, with `TAB_OVERSCAN` tabs on each side.
-fn visible_tabs(count: usize, scroll_x: f32, viewport: f32) -> Range<usize> {
-    if count == 0 || viewport <= 0.0 {
-        return 0..0;
-    }
-    let first = (scroll_x / TAB_STRIDE).floor() as usize;
-    let end = ((scroll_x + viewport) / TAB_STRIDE).ceil() as usize;
-    first.saturating_sub(TAB_OVERSCAN).min(count)..end.saturating_add(TAB_OVERSCAN).min(count)
 }
 
 /// Mount the tabs in the viewport and the overscan.
@@ -295,7 +410,8 @@ fn render_tab_labels(
     let count = pane.tabs.len();
     let active = pane.active_tab;
     let active_id = pane.active_tab().id;
-    let content = content_width(count);
+    let layout = StripLayout::new(&shell.state.split);
+    let content = layout.content_width();
     let stored = state.read(cx);
     let viewport = match stored.measured {
         Some((measured_content, width)) if width < measured_content => width.min(content),
@@ -334,30 +450,44 @@ fn render_tab_labels(
     let reveal = entry_index
         .or(active_changed.then_some(active))
         .or(focused_index.filter(|_| focus_changed));
-    let scroll_x = clamp_scroll(stored.scroll_x, count, viewport, reveal);
+    let scroll_x = layout.clamp_scroll(stored.scroll_x, viewport, reveal);
     let resize_reveal =
         reveal.or_else(|| (!scrolled_away).then_some(focused_index.unwrap_or(active)));
-    let range = visible_tabs(count, scroll_x, viewport);
+    let range = layout.visible(scroll_x, viewport);
     // Keep the same handles while a tab stays mounted.
     let tabs = range
         .clone()
         .map(|index| {
-            let id = pane.tabs[index].id;
-            let (scope, title) = match stored.tabs.get(&id) {
-                Some(tab) => (tab.scope.clone(), tab.title.clone()),
-                None => (cx.focus_handle(), cx.focus_handle().tab_stop(true)),
+            let tab = &pane.tabs[index];
+            let stop = |cx: &Context<DesktopShellView>| cx.focus_handle().tab_stop(true);
+            let (scope, title, mut views, close) = match stored.tabs.get(&tab.id) {
+                Some(focus) => (
+                    focus.scope.clone(),
+                    focus.title.clone(),
+                    focus.views.clone(),
+                    focus.close.clone(),
+                ),
+                None => (cx.focus_handle(), stop(cx), Vec::new(), None),
             };
+            views.resize_with(shell.state.split.app_tab_split_panes(tab.id).len(), || {
+                stop(cx)
+            });
+            let close = (count > 1 && !tab.pinned).then(|| close.unwrap_or_else(|| stop(cx)));
             (
-                id,
+                tab.id,
                 TabFocus {
                     index,
                     scope,
                     title,
+                    views,
+                    close,
                 },
             )
         })
         .collect::<HashMap<_, _>>();
-    let labels = render_tab_range(shell, range, &tabs, scroll_x, palette, window, cx);
+    let labels = render_tab_range(
+        shell, &layout, range, &tabs, &state, scroll_x, palette, window, cx,
+    );
     let pending_entry = entry.and_then(|entry| {
         let Some(tab) = entry_index
             .and_then(|index| pane.tabs.get(index))
@@ -366,14 +496,11 @@ fn render_tab_labels(
             return Some(entry);
         };
         let TabEntry { from, reverse } = entry;
-        let title = tab.title.clone();
+        let target = if reverse { tab.last() } else { &tab.title }.clone();
         // Mount the entry tab before it receives focus.
         window.defer(cx, move |window, app| {
             if from.is_focused(window) {
-                window.focus(&title, app);
-                if reverse && count > 1 {
-                    window.focus_next(app);
-                }
+                window.focus(&target, app);
             }
         });
         None
@@ -388,6 +515,7 @@ fn render_tab_labels(
     });
 
     let measure_state = state.clone();
+    let measure_layout = layout.clone();
     let measure = canvas(
         move |bounds, window, app| {
             let width = f32::from(bounds.size.width) - 2.0 * TAB_RING;
@@ -397,7 +525,8 @@ fn render_tab_labels(
                         stored.measured = Some((content, width));
                         if width != viewport {
                             let reveal = resize_reveal.filter(|_| width < viewport);
-                            stored.scroll_x = clamp_scroll(stored.scroll_x, count, width, reveal);
+                            stored.scroll_x =
+                                measure_layout.clamp_scroll(stored.scroll_x, width, reveal);
                             cx.notify();
                         }
                     });
@@ -423,7 +552,7 @@ fn render_tab_labels(
                 if axis.apply(dominant_axis_delta(dx, dy)) {
                     stored.scroll_x = axis.offset;
                     stored.scrolled_away =
-                        clamp_scroll(axis.offset, count, viewport, Some(active)) != axis.offset;
+                        layout.clamp_scroll(axis.offset, viewport, Some(active)) != axis.offset;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -469,294 +598,14 @@ fn app_tab_border(mode: ThemeMode) -> ui::Hsla {
     )
 }
 
-fn render_tab_range(
-    shell: &DesktopShellView,
-    range: Range<usize>,
-    focus: &HashMap<u64, TabFocus>,
-    scroll_x: f32,
-    palette: DesktopPalette,
-    window: &Window,
-    cx: &mut Context<DesktopShellView>,
-) -> Vec<ui::AnyElement> {
-    let pane = &shell.state.split.panes[0];
-    let can_close = pane.tabs.len() > 1;
-    let pane_id = pane.id;
-    let default_background = app_tab_background(shell.state.theme, false);
-    let active_background = app_tab_background(shell.state.theme, true);
-    let active_border = app_tab_border(shell.state.theme);
-    let mut labels = Vec::with_capacity(range.len());
-    for (idx, tab) in pane.tabs[range.clone()].iter().enumerate() {
-        let idx = range.start + idx;
-        let tab_id = tab.id;
-        let Some(focus) = focus.get(&tab_id) else {
-            continue;
-        };
-        let title: SharedString = std::iter::once(&tab.route)
-            .chain(
-                shell
-                    .state
-                    .split
-                    .app_tab_split_panes(tab_id)
-                    .iter()
-                    .map(|pane| pane.active_route()),
-            )
-            .map(|route| shell.state.route_title(route))
-            .collect::<Vec<_>>()
-            .join(" | ")
-            .into();
-        let mut label = div()
-            .track_focus(&focus.scope)
-            .absolute()
-            .top(px(TAB_RING))
-            .left(px(TAB_RING + idx as f32 * TAB_STRIDE - scroll_x))
-            .flex()
-            .items_center()
-            .w(px(TAB_WIDTH))
-            .h(px(26.0))
-            .rounded(px(4.0))
-            .bg(if idx == pane.active_tab {
-                active_background
-            } else {
-                default_background
-            })
-            .when(idx == pane.active_tab, |label| {
-                let ring =
-                    BoxShadow::new(px(0.0), px(0.0), active_border).spread_radius(px(TAB_RING));
-                label.shadow([ring].into_iter().collect())
-            })
-            .child(
-                button(
-                    // The runtime identity follows the tab, the snapshot ID its position.
-                    ControlId::new(
-                        ("desktop.app_tabs.tab", tab_id),
-                        ui::snap_id!("desktop.app_tabs.tab.{idx}"),
-                    ),
-                    false,
-                    palette,
-                    cx.listener(move |shell, _, window, cx| {
-                        shell.sync_editors(cx);
-                        if let Some(pane) = shell
-                            .state
-                            .split
-                            .panes
-                            .iter_mut()
-                            .find(|pane| pane.id == pane_id)
-                            && let Some(index) = pane.tabs.iter().position(|tab| tab.id == tab_id)
-                        {
-                            pane.select_tab(index);
-                            window.focus(&shell.focus_handle, cx);
-                            cx.notify();
-                        }
-                    }),
-                )
-                .track_focus(&focus.title)
-                .snapshot_text(title.clone())
-                .snapshot_focused(focus.title.is_focused(window))
-                .flex_1()
-                .flex_shrink(1.0)
-                .h(px(26.0))
-                .min_w_0()
-                .px(px(8.0))
-                .text_size(px(13.0))
-                .text_color(palette.text_primary)
-                .child(div().w_full().truncate().child(title)),
-            );
-        if can_close {
-            label = label.child(close_tab_button(0, idx, palette, cx));
-        }
-        labels.push(label.into_any_element());
-    }
-    labels
-}
-
-const SPLIT_RESIZE_GROUPS: [&str; 2] = ["split-resize-0", "split-resize-1"];
-const RESIZE_HIT_WIDTH: f32 = 10.0;
-const SPLIT_RESIZE_ID: u64 = 0x5350_4c49_5400_0000;
-const RESIZE_LINE_WIDTH: f32 = 3.0;
-
-#[derive(Clone, Copy)]
-pub(in crate::workbench) struct ThreePaneDrag {
-    index: usize,
-    origin: f32,
-    width: f32,
-    offset: f32,
-}
-
-impl ThreePaneDrag {
-    fn update(self, x: f32, shell: &mut DesktopShellView) {
-        shell
-            .state
-            .split
-            .move_three_pane_divider(self.index, (x - self.origin - self.offset) / self.width);
-    }
-}
-
-fn split_divider(
-    center: f32,
-    top: f32,
-    group: &'static str,
-    primary: ui::Hsla,
-    resizing: bool,
-) -> ui::Div {
-    let glow = BoxShadow::new(px(0.0), px(12.0), primary.opacity(0.15))
-        .blur_radius(px(21.0))
-        .spread_radius(px(4.0));
-    let shadow = [glow].into_iter().collect();
-    let line = div()
-        .absolute()
-        .top_0()
-        .bottom(px(0.0))
-        .left(px((RESIZE_HIT_WIDTH - RESIZE_LINE_WIDTH) / 2.0))
-        .w(px(RESIZE_LINE_WIDTH))
-        .rounded(px(RESIZE_LINE_WIDTH / 2.0));
-    let line = if resizing {
-        line.bg(primary).shadow(shadow)
-    } else {
-        line.group_hover(group, move |style| style.bg(primary).shadow(shadow))
-    };
-    div()
-        .group(group)
-        .absolute()
-        .top(px(top))
-        .bottom(px(0.0))
-        .left(px((center - RESIZE_HIT_WIDTH / 2.0).max(0.0)))
-        .w(px(RESIZE_HIT_WIDTH))
-        .occlude()
-        .cursor(CursorStyle::ResizeColumn)
-        .child(line)
-}
-
-pub(in crate::workbench) fn render_split_dividers(
-    shell: &DesktopShellView,
-    x: f32,
-    top: f32,
-    width: f32,
-    _palette: DesktopPalette,
-    cx: &mut Context<DesktopShellView>,
-) -> Vec<ui::AnyElement> {
-    let pane_count = shell.state.split.panes.len();
-    if width <= 0.0 || !matches!(pane_count, 2 | 3) {
-        return Vec::new();
-    }
-    let widths = shell.state.split.pane_fractions();
-    let primary = crate::theme_color(
-        crate::theme_tokens_for(shell.state.theme),
-        "--affine-v2-button-primary",
-        Rgba::new(30, 150, 235, 255),
-    );
-    if pane_count == 2 {
-        let center = x + width * widths[0];
-        let resizing = shell
-            .resize
-            .is_some_and(|drag| matches!(drag.target, ResizeTarget::Split(_)));
-        return vec![
-            split_divider(center, top, "split-resize", primary, resizing)
-                .id(SPLIT_RESIZE_ID)
-                .snapshot(
-                    ui::snap_id!("desktop.split.resize"),
-                    Some("desktop.shell.root"),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, event: &ui::MouseDownEvent, _, cx| {
-                        shell.start_resize(ResizeTarget::Split(width), center, event, cx);
-                    }),
-                )
-                .into_any_element(),
-        ];
-    }
-    let mut elements = Vec::new();
-    for (index, ratio) in [widths[0], widths[0] + widths[1]].into_iter().enumerate() {
-        let center = x + width * ratio;
-        let resizing = shell
-            .three_pane_drag
-            .is_some_and(|drag| drag.index == index);
-        elements.push(
-            split_divider(center, top, SPLIT_RESIZE_GROUPS[index], primary, resizing)
-                .id(SPLIT_RESIZE_ID + 1 + index as u64)
-                .snapshot(
-                    ui::snap_id!("desktop.split.resize.{index}"),
-                    Some("desktop.shell.root"),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, event: &ui::MouseDownEvent, _, cx| {
-                        shell.three_pane_drag = Some(ThreePaneDrag {
-                            index,
-                            origin: x,
-                            width,
-                            offset: f32::from(event.position.x) - center,
-                        });
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-        );
-    }
-    if shell.three_pane_drag.is_some() {
-        let on_move = cx.listener(|shell, event: &MouseMoveEvent, _, cx| {
-            if let Some(drag) = shell.three_pane_drag {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    drag.update(event.position.x.into(), shell);
-                } else {
-                    shell.three_pane_drag = None;
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }
-        });
-        let on_up = cx.listener(|shell, event: &MouseUpEvent, _, cx| {
-            if let Some(drag) = shell.three_pane_drag.take() {
-                drag.update(event.position.x.into(), shell);
-                cx.stop_propagation();
-                cx.notify();
-            }
-        });
-        elements.push(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .cursor(CursorStyle::ResizeColumn)
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |_, (), window, _| {
-                            window.on_mouse_event(
-                                move |event: &MouseMoveEvent, phase, window, cx| {
-                                    if phase == DispatchPhase::Capture {
-                                        on_move(event, window, cx);
-                                    }
-                                },
-                            );
-                            window.on_mouse_event(
-                                move |event: &MouseUpEvent, phase, window, cx| {
-                                    if phase == DispatchPhase::Capture
-                                        && event.button == MouseButton::Left
-                                    {
-                                        on_up(event, window, cx);
-                                    }
-                                },
-                            );
-                        },
-                    )
-                    .absolute(),
-                )
-                .into_any_element(),
-        );
-    }
-    elements
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{dividers::RESIZE_HIT_WIDTH, *};
     use crate::{DesktopAppState, register_desktop_fonts};
     use ui::{
         AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow,
-        Keystroke, PlatformInput, PlatformWindow, ScrollDelta, ScrollEvent, WindowBounds,
-        WindowHandle, WindowOptions, point, size,
+        Keystroke, MouseButton, MouseMoveEvent, MouseUpEvent, PlatformInput, PlatformWindow,
+        ScrollDelta, ScrollEvent, WindowBounds, WindowHandle, WindowOptions, point, size,
     };
 
     const TABS: usize = 1_001;
@@ -774,9 +623,13 @@ mod tests {
 
     #[test]
     fn tab_strip_geometry_clamps_reveals_and_bounds_the_mounted_range() {
-        assert_eq!(content_width(0), 0.0);
-        assert_eq!(content_width(1), 200.0);
-        assert_eq!(content_width(3), 608.0);
+        let unpinned = |count| StripLayout {
+            pinned: Vec::new(),
+            unpinned: count,
+        };
+        assert_eq!(unpinned(0).content_width(), 0.0);
+        assert_eq!(unpinned(1).content_width(), 200.0);
+        assert_eq!(unpinned(3).content_width(), 608.0);
         for (scroll_x, count, viewport, reveal, expected) in [
             (0.0, 3, 1000.0, None, 0.0),
             (500.0, 3, 1000.0, None, 0.0),
@@ -788,7 +641,7 @@ mod tests {
             (300.0, 10, 500.0, Some(2), 300.0),
         ] {
             assert_eq!(
-                clamp_scroll(scroll_x, count, viewport, reveal),
+                unpinned(count).clamp_scroll(scroll_x, viewport, reveal),
                 expected,
                 "{scroll_x} {count} {viewport} {reveal:?}"
             );
@@ -799,14 +652,43 @@ mod tests {
             (3, 0.0, 800.0, 0..3),
             (TABS, 0.0, 1000.0, 0..7),
             (TABS, 204.0 * 500.0 + 10.0, 1000.0, 498..507),
-            (TABS, content_width(TABS) - 1000.0, 1000.0, 994..TABS),
+            (
+                TABS,
+                unpinned(TABS).content_width() - 1000.0,
+                1000.0,
+                994..TABS,
+            ),
         ] {
             assert_eq!(
-                visible_tabs(count, scroll_x, viewport),
+                unpinned(count).visible(scroll_x, viewport),
                 expected,
                 "{count} {scroll_x} {viewport}"
             );
         }
+
+        // Pinned tabs keep the width of their views and a divider precedes the other tabs.
+        let mixed = StripLayout {
+            pinned: vec![64.0, 104.0],
+            unpinned: TABS,
+        };
+        for (index, expected) in [
+            (0, (0.0, 64.0)),
+            (1, (68.0, 104.0)),
+            (2, (181.0, 200.0)),
+            (3, (385.0, 200.0)),
+        ] {
+            assert_eq!(mixed.span(index), expected, "{index}");
+        }
+        assert_eq!(mixed.separator(), Some(176.0));
+        assert_eq!(mixed.visible(0.0, 300.0), 0..5);
+        assert_eq!(mixed.visible(400.0, 100.0), 1..6);
+        assert_eq!(mixed.clamp_scroll(0.0, 300.0, Some(3)), 285.0);
+        let pinned_only = StripLayout {
+            pinned: vec![64.0, 64.0],
+            unpinned: 0,
+        };
+        assert_eq!(pinned_only.separator(), None);
+        assert_eq!(pinned_only.content_width(), 132.0);
     }
 
     struct Shell {
@@ -1210,6 +1092,146 @@ mod tests {
         assert_eq!(shell.active(), (0, 20));
     }
 
+    impl Shell {
+        /// The focused control of the strip: a view, a close button, or the new tab button.
+        fn focused_control(&self) -> Option<String> {
+            self.update(|_, window, _| {
+                window
+                    .frame_snapshot()
+                    .elements
+                    .iter()
+                    .find_map(|(id, item)| {
+                        let control = id.starts_with("desktop.app_tabs.tab.")
+                            || (id.starts_with("desktop.pane.0.tab.") && id.ends_with(".close"))
+                            || id == "desktop.app_tabs.new";
+                        (item.focused && control).then(|| id.to_string())
+                    })
+            })
+        }
+
+        fn press_key(&self, key: &'static str) {
+            let keystroke = Keystroke::parse(key).expect("key");
+            self.window
+                .dispatch_input(PlatformInput::KeyDown(ui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }));
+            self.window
+                .dispatch_input(PlatformInput::KeyUp(ui::KeyUpEvent { keystroke }));
+            self.frame();
+        }
+
+        /// Move the focus forward until `id` has it.
+        fn focus_control(&self, id: &str) {
+            for _ in 0..32 {
+                if self.focused_control().as_deref() == Some(id) {
+                    return;
+                }
+                self.update(|_, window, cx| window.focus_next(cx));
+                self.frame();
+            }
+            panic!("{id} never took the focus");
+        }
+    }
+
+    #[test]
+    fn shift_tab_steps_back_through_views_close_buttons_and_pinned_tabs() {
+        let tab = |index: usize| format!("desktop.app_tabs.tab.{index}");
+        let close = |index: usize| format!("desktop.pane.0.tab.{index}.close");
+        // (pinned tabs of two, focus order back from the new tab button)
+        for (pinned, expected) in [
+            (vec![true], vec![close(1), tab(1), tab(0)]),
+            (vec![true, true], vec![tab(1), tab(0)]),
+        ] {
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.open_app_tab(DocViewMode::Page);
+            for (index, pin) in pinned.iter().enumerate() {
+                state.split.panes[0].set_tab_pinned(index, *pin);
+            }
+            let shell = Shell::with_state(state);
+            shell.focus_control("desktop.app_tabs.new");
+            let mut order = Vec::new();
+            for _ in &expected {
+                shell.press_key("shift-tab");
+                order.extend(shell.focused_control());
+            }
+            assert_eq!(order, expected, "{pinned:?}");
+            // The first tab leads out of the strip instead of back into it.
+            shell.press_key("shift-tab");
+            assert_eq!(shell.focused_control(), None, "{pinned:?}");
+        }
+
+        // A split tab steps back from its close button to its second view, and Enter shows
+        // the pane of that view.
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_app_tab(DocViewMode::Page);
+        let scope = state.current_scope();
+        let owner = state.split.panes[0].active_tab().id;
+        state.split.open_all_docs_beside_app_tab(scope, owner);
+        let shell = Shell::with_state(state);
+        shell.focus_control(&tab(1));
+        for (key, expected) in [
+            ("tab", "desktop.app_tabs.tab.1.view.1".to_owned()),
+            ("tab", close(1)),
+            ("shift-tab", "desktop.app_tabs.tab.1.view.1".to_owned()),
+        ] {
+            shell.press_key(key);
+            assert_eq!(shell.focused_control().as_deref(), Some(expected.as_str()));
+        }
+        shell.press_key("enter");
+        assert_eq!(shell.update(|shell, _, _| shell.state.split.active_pane), 1);
+    }
+
+    #[test]
+    fn the_middle_button_closes_a_tab_only_when_it_goes_down_and_up_on_that_tab() {
+        let shell = Shell::with_tabs_in(ThemeMode::Light, 3, 0);
+        shell.update(|shell, _, cx| {
+            let pinned = shell.state.split.panes[0].tabs[2].id;
+            shell.state.split.set_app_tab_pinned(pinned, true);
+            cx.notify();
+        });
+        shell.frame();
+        let position = |index: usize| {
+            let b = shell
+                .bounds(&format!("desktop.app_tabs.tab.{index}"))
+                .expect("tab");
+            point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+        };
+        let middle = |down: usize, up: usize| {
+            for (index, pressed) in [(down, true), (up, false)] {
+                let position = position(index);
+                let held = (!pressed).then_some(MouseButton::Middle);
+                shell.pointer(position, held);
+                shell.window.dispatch_input(if pressed {
+                    PlatformInput::MouseDown(ui::MouseDownEvent {
+                        button: MouseButton::Middle,
+                        position,
+                        modifiers: ui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    })
+                } else {
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Middle,
+                        position,
+                        modifiers: ui::Modifiers::default(),
+                        click_count: 1,
+                    })
+                });
+            }
+            shell.frame();
+        };
+        let ids = shell.tab_ids();
+        middle(1, 2);
+        assert_eq!(shell.tab_ids(), ids);
+        // The pinned tab comes first and closes as well.
+        middle(0, 0);
+        assert_eq!(shell.tab_ids(), ids[1..]);
+        middle(1, 1);
+        assert_eq!(shell.tab_ids(), ids[1..2]);
+    }
+
     #[test]
     fn tab_and_shift_tab_visit_every_tab_in_order() {
         let shell = Shell::with_tabs(20);
@@ -1331,6 +1353,127 @@ mod tests {
                 assert_pixel(&image, point, expected, &format!("{theme:?} {what}"));
             }
         }
+    }
+
+    impl Shell {
+        fn press(&self, id: &str, button: MouseButton) {
+            let b = self.bounds(id).expect(id);
+            let position = point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0));
+            self.pointer(position, None);
+            self.window
+                .dispatch_input(PlatformInput::MouseDown(ui::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            self.window
+                .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    modifiers: ui::Modifiers::default(),
+                    click_count: 1,
+                }));
+            self.frame();
+        }
+
+        fn key(&self, key: &'static str) {
+            self.app.update(|cx| {
+                ui::AnyWindowHandle::from(self.handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse(key).expect("key"), cx);
+                    })
+                    .expect("desktop window");
+            });
+            self.frame();
+        }
+
+        fn has(&self, id: &str) -> bool {
+            self.bounds(id).is_some()
+        }
+
+        /// Whether the close glyph paints: its center differs from the corner of its button.
+        fn close_glyph(&self, index: usize) -> bool {
+            let b = self
+                .bounds(&format!("desktop.pane.0.tab.{index}.close"))
+                .expect("close button");
+            let image = self.image();
+            let pixel = |x: f32, y: f32| *image.get_pixel(x as u32, y as u32);
+            pixel(b.x + b.width / 2.0, b.y + b.height / 2.0) != pixel(b.x + 1.0, b.y + 1.0)
+        }
+
+        fn pinned(&self) -> Vec<bool> {
+            self.update(|shell, _, _| {
+                shell.state.split.panes[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.pinned)
+                    .collect()
+            })
+        }
+    }
+
+    #[test]
+    fn tab_menu_pins_splits_separates_and_closes_while_hover_shows_the_close_button() {
+        let shell = Shell::with_tabs_in(ThemeMode::Light, 3, 0);
+        let tab = |index: usize| format!("desktop.app_tabs.tab.{index}");
+        // The close button of an inactive tab shows only under the pointer.
+        assert!(shell.close_glyph(0));
+        assert!(!shell.close_glyph(2));
+        let inactive = shell.bounds(&tab(2)).unwrap();
+        shell.pointer(
+            point(px(inactive.x + 4.0), px(inactive.y + inactive.height / 2.0)),
+            None,
+        );
+        assert!(shell.close_glyph(2));
+
+        // Escape and a click outside dismiss the menu.
+        shell.press(&tab(2), MouseButton::Right);
+        assert!(shell.has("desktop.app_tabs.menu"));
+        for item in ["pin", "duplicate", "split", "close", "close_others"] {
+            assert!(
+                shell.has(&format!("desktop.app_tabs.menu.{item}")),
+                "{item}"
+            );
+        }
+        shell.key("escape");
+        assert!(!shell.has("desktop.app_tabs.menu"));
+        shell.press(&tab(2), MouseButton::Right);
+        shell.click("desktop.app_tabs.menu.dismiss");
+        assert!(!shell.has("desktop.app_tabs.menu"));
+
+        // A pinned tab moves first, shrinks to its icon width, and has no close button.
+        shell.press(&tab(2), MouseButton::Right);
+        shell.click("desktop.app_tabs.menu.pin");
+        assert_eq!(shell.pinned(), [true, false, false]);
+        assert_eq!(shell.bounds(&tab(0)).unwrap().width, PINNED_TAB_WIDTH);
+        assert!(!shell.has("desktop.pane.0.tab.0.close"));
+        shell.press(&tab(0), MouseButton::Right);
+        assert!(shell.has("desktop.app_tabs.menu.unpin"));
+        shell.key("escape");
+
+        // Open in split view adds a view to the tab; a click on it focuses that pane.
+        shell.press(&tab(1), MouseButton::Right);
+        shell.click("desktop.app_tabs.menu.split");
+        assert!(shell.has("desktop.app_tabs.tab.1.view.1"));
+        shell.click("desktop.app_tabs.tab.1.view.1");
+        assert_eq!(shell.update(|shell, _, _| shell.state.split.active_pane), 1);
+        assert_eq!(shell.active(), (1, 3));
+        shell.press("desktop.app_tabs.tab.1.view.1", MouseButton::Right);
+        assert!(shell.has("desktop.app_tabs.menu.separate"));
+        shell.click("desktop.app_tabs.menu.separate");
+        assert!(!shell.has("desktop.app_tabs.tab.1.view.1"));
+        assert_eq!(shell.active(), (3, 4));
+
+        // The middle button closes any tab, the pinned one too.
+        shell.press(&tab(0), MouseButton::Middle);
+        assert_eq!(shell.pinned(), [false, false, false]);
+        shell.press(&tab(0), MouseButton::Right);
+        shell.click("desktop.app_tabs.menu.close_others");
+        assert_eq!(shell.active(), (0, 1));
+        shell.press(&tab(0), MouseButton::Right);
+        assert!(!shell.has("desktop.app_tabs.menu.close"));
     }
 
     #[test]

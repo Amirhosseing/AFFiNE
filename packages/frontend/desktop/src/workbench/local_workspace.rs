@@ -27,7 +27,7 @@ use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
 use ui::Context;
 use ui_tokens::ThemeMode;
 
-use super::{DesktopAppState, DesktopShellView};
+use super::{DesktopAppState, DesktopShellView, topbar::SavedTabs};
 use crate::{
     doc_store::{
         DesktopDocStore, LoadedWorkspace, PendingUpdates, SessionWriter, load_workspace,
@@ -81,6 +81,14 @@ pub trait LocalDocStore {
 
     /// Ask a host with asynchronous writes to retry its pending blob writes.
     fn retry_blob_writes(&self) {}
+
+    /// Remember the app tabs of workspace `workspace_id`, as JSON.
+    fn set_tabs(&self, _workspace_id: &str, _tabs: &str) {}
+
+    /// The app tabs that [`LocalDocStore::set_tabs`] remembered for workspace `workspace_id`.
+    fn tabs(&self, _workspace_id: &str) -> Option<String> {
+        None
+    }
 }
 
 struct LocalSession {
@@ -303,6 +311,8 @@ pub(super) struct LocalBinding {
     workspaces: Rc<LocalWorkspaces>,
     bound: Option<String>,
     saved: Option<SavedView>,
+    /// The workspace and the JSON of its app tabs at the last save.
+    saved_tabs: Option<(String, String)>,
     _timer: ui::Task<()>,
 }
 
@@ -569,6 +579,7 @@ impl DesktopShellView {
             workspaces: workspaces.clone(),
             bound: None,
             saved: None,
+            saved_tabs: None,
             _timer: cx.spawn(async move |view, cx| {
                 loop {
                     clock.timer(Self::LOCAL_SAVE_INTERVAL).await;
@@ -615,7 +626,7 @@ impl DesktopShellView {
             local.workspaces.save_queued(false);
         }
         let route = self.state.split.active().active_route();
-        let view = (active, store.derived.meta_rev, route.clone());
+        let view = (active.clone(), store.derived.meta_rev, route.clone());
         if local
             .saved
             .as_ref()
@@ -624,6 +635,15 @@ impl DesktopShellView {
             local.workspaces.store.set_view_route(&view.0, route);
         }
         local.saved = Some(view);
+        if let Some(tabs) = SavedTabs::json(&self.state.split)
+            && local
+                .saved_tabs
+                .as_ref()
+                .is_none_or(|(id, saved)| (id, saved) != (&active, &tabs))
+        {
+            local.workspaces.store.set_tabs(&active, &tabs);
+            local.saved_tabs = Some((active, tabs));
+        }
     }
 
     /// Save at once when the active workspace, its document list, or the active route
@@ -689,6 +709,7 @@ mod tests {
         fail_blob: std::cell::Cell<bool>,
         blob_attempts: std::cell::Cell<usize>,
         writes: RefCell<Vec<(&'static str, String)>>,
+        tabs: RefCell<BTreeMap<String, String>>,
     }
 
     impl LocalDocStore for MemoryStore {
@@ -756,6 +777,16 @@ mod tests {
         fn set_route(&self, workspace_id: &str, doc_id: Option<&str>) {
             *self.route.borrow_mut() = Some((workspace_id.to_owned(), doc_id.map(str::to_owned)));
         }
+
+        fn set_tabs(&self, workspace_id: &str, tabs: &str) {
+            self.tabs
+                .borrow_mut()
+                .insert(workspace_id.to_owned(), tabs.to_owned());
+        }
+
+        fn tabs(&self, workspace_id: &str) -> Option<String> {
+            self.tabs.borrow().get(workspace_id).cloned()
+        }
     }
 
     impl MemoryStore {
@@ -802,6 +833,118 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn local_store_reopens_the_pinned_tabs_split_views_and_selection_of_each_workspace() {
+        use crate::split_view::{DesktopRoute, DocViewMode};
+
+        let local = Rc::new(MemoryStore::default());
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        let mount = |local: &Rc<MemoryStore>| {
+            let (mut state, sessions) = open(local);
+            state.restore_saved_tabs(|id| local.tabs(id));
+            app.update(|cx| {
+                cx.new(|cx| {
+                    let mut shell = DesktopShellView::new(state, cx);
+                    shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                    shell
+                })
+            })
+        };
+        let tabs = |shell: &ui::Entity<DesktopShellView>| {
+            app.update(|cx| {
+                let state = &shell.read(cx).state;
+                let split = &state.split;
+                let tabs: Vec<_> = split.panes[0]
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        let views = split.app_tab_split_panes(tab.id).len();
+                        (tab.route.clone(), tab.mode, tab.pinned, views)
+                    })
+                    .collect();
+                let workspace = state.store.active_workspace().id.clone();
+                (
+                    workspace,
+                    tabs,
+                    split.panes[0].active_tab,
+                    split.active_pane,
+                )
+            })
+        };
+        let switch = |shell: &ui::Entity<DesktopShellView>, index: usize| {
+            app.update(|cx| {
+                shell.update(cx, |shell, _| {
+                    shell.state.switch_workspace(index);
+                    shell.save_local_workspaces();
+                })
+            });
+        };
+        let shell = mount(&local);
+        // Pin tabs and split one in the second workspace, then return to the first.
+        switch(&shell, 1);
+        app.update(|cx| {
+            shell.update(cx, |shell, _| {
+                let scope = shell.state.current_scope();
+                let split = &mut shell.state.split;
+                let first = split.panes[0].tabs[0].id;
+                for (route, mode) in [
+                    (DesktopRoute::Tag("rust".into()), DocViewMode::Page),
+                    (DesktopRoute::Trash, DocViewMode::Page),
+                ] {
+                    split.panes[0].push_tab(scope.clone(), route, mode);
+                }
+                split.sync_app_tab();
+                let tag = split.panes[0].tabs[1].id;
+                split.set_app_tab_pinned(first, true);
+                split.set_app_tab_pinned(tag, true);
+                split.open_all_docs_beside_app_tab(scope, split.panes[0].active_tab().id);
+                split.focus_pane(1);
+                shell.save_local_workspaces();
+            });
+        });
+        let second = tabs(&shell);
+        assert_eq!(second.1.iter().filter(|tab| tab.2).count(), 2);
+        assert_eq!((second.2, second.3), (2, 1));
+        assert_eq!(
+            second.1[2],
+            (DesktopRoute::Trash, DocViewMode::Page, false, 1)
+        );
+        let kept = local.tabs(&second.0);
+        switch(&shell, 0);
+        let first = tabs(&shell);
+
+        // A new shell opens each workspace with its tabs and saves them unchanged.
+        let shell = mount(&local);
+        assert_eq!(tabs(&shell), first);
+        switch(&shell, 1);
+        assert_eq!(tabs(&shell), second);
+        assert_eq!(local.tabs(&second.0), kept);
+
+        // A route that this version does not know opens All Docs, a document that is gone
+        // closes its tab, and the selection then starts at the first tab.
+        local.tabs.borrow_mut().insert(
+            first.0.clone(),
+            r#"{"tabs":[{"pinned":true,"views":[{"kind":"favorites"}]},
+                {"views":[{"kind":"doc","id":"doc-missing"}]},
+                {"views":[{"kind":"folder","id":"f"},{"kind":"doc","id":"doc-sync"}]}],
+                "active_tab":2,"active_pane":1}"#
+                .to_owned(),
+        );
+        assert_eq!(
+            tabs(&mount(&local)),
+            (
+                first.0,
+                vec![
+                    (DesktopRoute::AllDocs, DocViewMode::Page, true, 0),
+                    (DesktopRoute::AllDocs, DocViewMode::Page, false, 1),
+                ],
+                0,
+                0
+            )
+        );
     }
 
     #[test]

@@ -886,7 +886,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        assert_eq!(row_ids.len(), 10);
+        assert_eq!(row_ids.len(), 11);
         for (index, id) in row_ids
             .iter()
             .enumerate()

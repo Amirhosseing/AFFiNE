@@ -707,7 +707,6 @@ fn sqlite_readonly_badge_covers_document_and_non_document_topbars() {
             DesktopRoute::Journals,
             DesktopRoute::Collection("col-rust-core".into()),
             DesktopRoute::Tag("rust".into()),
-            DesktopRoute::Favorites,
         ] {
             shell.state(|state| {
                 if route == DesktopRoute::Journals {

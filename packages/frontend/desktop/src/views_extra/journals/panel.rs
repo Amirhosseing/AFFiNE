@@ -118,14 +118,14 @@ impl Activity {
         activity
     }
 
-    /// Documents of `field` on `day`, most recent first.
+    /// Documents of `field` on `day`, oldest first.
     fn on(&self, field: Field, day: i64) -> Vec<String> {
         let list = match field {
             Field::Created => &self.created,
             Field::Updated => &self.updated,
         };
         let mut docs: Vec<_> = list.iter().filter(|entry| entry.2 == day).collect();
-        docs.sort_by(|(a, a_ms, _), (b, b_ms, _)| b_ms.cmp(a_ms).then_with(|| a.cmp(b)));
+        docs.sort_by(|(a, a_ms, _), (b, b_ms, _)| a_ms.cmp(b_ms).then_with(|| a.cmp(b)));
         docs.into_iter().map(|(id, ..)| id.clone()).collect()
     }
 }
@@ -555,6 +555,30 @@ mod tests {
 
     use super::{Activity, Field};
     use crate::DesktopAppState;
+
+    #[test]
+    fn documents_of_one_day_list_oldest_first_with_ids_breaking_ties() {
+        let day = 20_000;
+        let ms = |minutes: i64| day * super::DAY_MS + minutes * 60_000;
+        let entry = |id: &str, minutes| (id.to_owned(), ms(minutes), day);
+        let entries = vec![
+            entry("doc-late", 30),
+            entry("doc-b", 10),
+            entry("doc-a", 10),
+            entry("doc-other-day", 0),
+        ];
+        let mut activity = Activity {
+            key: (String::new(), 0),
+            created: entries.clone(),
+            updated: entries,
+            dates: Default::default(),
+        };
+        activity.created[3].2 = day + 1;
+        activity.updated[3].2 = day + 1;
+        for field in [Field::Created, Field::Updated] {
+            assert_eq!(activity.on(field, day), ["doc-a", "doc-b", "doc-late"]);
+        }
+    }
 
     #[test]
     fn activity_days_follow_the_local_calendar_across_utc_midnight() {

@@ -17,7 +17,7 @@ use ui_tokens::FONT_SANS;
 
 use crate::{
     COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG,
-    JOURNAL_ICON_SVG, PLUS_ICON_SVG, SIDEBAR_TOGGLE_SVG, SPLIT_ICON_SVG, TAG_ICON_SVG,
+    JOURNAL_ICON_SVG, PLUS_ICON_SVG, SETTINGS_ICON_SVG, SIDEBAR_TOGGLE_SVG, TAG_ICON_SVG,
     doc_store::DesktopDocStore,
     rgba_to_hsla,
     workbench::{DesktopShellView, search_input_handler},
@@ -473,8 +473,8 @@ fn command_icon(command: QuickCommandId) -> &'static [u8] {
         QuickCommandId::NewPage | QuickCommandId::NewEdgeless => PLUS_ICON_SVG,
         QuickCommandId::OpenTodayJournal => JOURNAL_ICON_SVG,
         QuickCommandId::ToggleSidebar => SIDEBAR_TOGGLE_SVG,
-        QuickCommandId::SplitView => SPLIT_ICON_SVG,
-        QuickCommandId::ToggleTheme => ui_tokens::icons::BRUSH.svg.as_bytes(),
+        QuickCommandId::SetPageWidth(_) => DOC_ICON_SVG,
+        QuickCommandId::ColorMode(_) => SETTINGS_ICON_SVG,
     }
 }
 
@@ -526,10 +526,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toggle_theme_uses_the_appearance_brush() {
-        let icon = command_icon(QuickCommandId::ToggleTheme);
-        assert_eq!(icon, ui_tokens::icons::BRUSH.svg.as_bytes());
-        assert_ne!(icon, crate::SEARCH_ICON_SVG);
+    fn color_mode_and_page_width_commands_follow_the_theme_and_the_active_page() {
+        use crate::{ThemePreference, doc_store::PageWidth, split_view::DocViewMode};
+
+        let commands = |state: &DesktopAppState| -> Vec<QuickCommandId> {
+            state
+                .quick_search
+                .items_with_split(&state.store, &state.split)
+                .into_iter()
+                .filter_map(|item| match item {
+                    QuickSearchItem::Command(command) => Some(command),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_doc_in_active_pane("doc-arch");
+        state.open_quick_search();
+        assert_eq!(
+            commands(&state),
+            [
+                QuickCommandId::NewPage,
+                QuickCommandId::NewEdgeless,
+                QuickCommandId::SetPageWidth(PageWidth::Full),
+                QuickCommandId::ColorMode(ThemePreference::System),
+                QuickCommandId::ColorMode(ThemePreference::Dark),
+                QuickCommandId::OpenTodayJournal,
+                QuickCommandId::ToggleSidebar,
+            ]
+        );
+        state.execute_quick_command(QuickCommandId::SetPageWidth(PageWidth::Full));
+        assert!(state.effective_page_full_width("doc-arch"));
+        state.open_quick_search();
+        assert!(commands(&state).contains(&QuickCommandId::SetPageWidth(PageWidth::Standard)));
+
+        // Edgeless views, routes without a page, and Trash previews have no width command.
+        state.split.active_mut().set_mode(DocViewMode::Edgeless);
+        assert!(
+            !commands(&state)
+                .iter()
+                .any(|c| matches!(c, QuickCommandId::SetPageWidth(_)))
+        );
+        state.navigate_active_pane(DesktopRoute::AllDocs);
+        assert!(
+            !commands(&state)
+                .iter()
+                .any(|c| matches!(c, QuickCommandId::SetPageWidth(_)))
+        );
+
+        state.set_theme_preference(ThemePreference::System);
+        state.open_quick_search();
+        let modes: Vec<_> = commands(&state)
+            .into_iter()
+            .filter(|c| matches!(c, QuickCommandId::ColorMode(_)))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                QuickCommandId::ColorMode(ThemePreference::Dark),
+                QuickCommandId::ColorMode(ThemePreference::Light),
+            ]
+        );
+        assert_eq!(
+            command_icon(QuickCommandId::ColorMode(ThemePreference::Dark)),
+            crate::SETTINGS_ICON_SVG
+        );
     }
 
     #[test]

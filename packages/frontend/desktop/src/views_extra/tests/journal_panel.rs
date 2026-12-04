@@ -79,7 +79,7 @@ fn journal_activity_tabs_list_created_and_updated_documents_and_open_them() {
     // (tab, listed documents, documents left out)
     let tabs = [
         ("created", vec![&created], vec![&edited]),
-        ("updated", vec![&edited, &created], vec![]),
+        ("updated", vec![&created, &edited], vec![]),
     ];
     for (tab, listed, absent) in tabs {
         app.click(&format!("desktop.inspector.journal.tab.{tab}"));

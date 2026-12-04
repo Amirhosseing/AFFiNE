@@ -293,12 +293,13 @@ impl TagInput {
             return false;
         };
         let focused = self.focused_tag.filter(|index| *index <= last);
-        self.highlighted = None;
         match key {
             "left" => {
+                self.highlighted = None;
                 self.focused_tag = Some(focused.map_or(last, |index| index.saturating_sub(1)));
             }
             "right" => {
+                self.highlighted = None;
                 self.focused_tag = focused
                     .map(|index| index + 1)
                     .filter(|index| *index <= last)
@@ -670,5 +671,65 @@ impl EntityInputHandler for TagInput {
         bounds
             .contains(&position)
             .then(|| self.line(bounds, palette, window).index_at_x(position.x))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ui::{AnyWindowHandle, Keystroke, point, px};
+    use ui_tokens::ThemeMode;
+
+    use crate::{DesktopAppState, DocInspectorTab, editor_host::tests::open_test_shell};
+
+    #[test]
+    fn backspace_on_an_empty_query_keeps_the_highlighted_candidate_for_enter() {
+        const DOC: &str = "doc-sync";
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_doc_in_active_pane(DOC);
+        state.inspector_tab = Some(DocInspectorTab::Info);
+        let (_, app, handle, window) = open_test_shell(state, 1280, 800);
+        window.request_frame();
+        let tags = || {
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, _, _| {
+                        shell
+                            .state
+                            .store
+                            .get_doc(DOC)
+                            .map_or(0, |e| e.meta.tags.len())
+                    })
+                    .expect("desktop view")
+            })
+        };
+        let add = app.update(|cx| {
+            handle
+                .update(cx, |_, window, _| {
+                    window.frame_snapshot().elements["desktop.inspector.tag.add"].bounds
+                })
+                .expect("desktop view")
+        });
+        window.simulate_click(point(
+            px(add.x + add.width / 2.0),
+            px(add.y + add.height / 2.0),
+        ));
+        window.request_frame();
+        let key = |key: &'static str| {
+            app.update(|cx| {
+                AnyWindowHandle::from(handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse(key).expect("key"), cx);
+                    })
+                    .expect("desktop window");
+            });
+            window.request_frame();
+        };
+        let attached = tags();
+        assert!(attached > 0);
+        key("down");
+        key("backspace");
+        assert_eq!(tags(), attached - 1);
+        key("enter");
+        assert_eq!(tags(), attached);
     }
 }

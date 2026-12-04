@@ -1995,7 +1995,6 @@ pub(crate) mod tests {
         // 1. Switching pane 0 to non-doc routes or missing docs clears ONLY pane 0's embeds.
         for route in [
             DesktopRoute::AllDocs,
-            DesktopRoute::Favorites,
             DesktopRoute::Journals,
             DesktopRoute::Trash,
             DesktopRoute::Doc("nonexistent-doc".into()),

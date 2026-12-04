@@ -1,12 +1,12 @@
 use ui::{
     ClickEvent, Context, CursorStyle, DispatchPhase, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    StatefulInteractiveElement, Styled, Window, canvas, div, px, svg,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 
 use crate::{
-    CLOSE_ICON_SVG, DesktopFlexExt, DesktopModal, DesktopPalette, DocInspectorTab,
-    quick_search::QuickCommandId, views_extra::capture_trash_confirm_key,
+    DesktopFlexExt, DesktopModal, DesktopPalette, DocInspectorTab, quick_search::QuickCommandId,
+    views_extra::capture_trash_confirm_key,
 };
 
 use super::DesktopShellView;
@@ -189,15 +189,22 @@ impl DesktopShellView {
             QuickCommandId::NewPage => !self.state.create_new_doc(DocMode::Page).is_empty(),
             QuickCommandId::NewEdgeless => !self.state.create_new_doc(DocMode::Edgeless).is_empty(),
             QuickCommandId::OpenTodayJournal => !self.state.open_today_journal().is_empty(),
-            QuickCommandId::ToggleTheme => {
+            QuickCommandId::ColorMode(mode) => {
                 let before = (self.state.default_doc_mode, self.state.theme_preference);
-                self.state.toggle_theme();
+                self.state.set_theme_preference(mode);
                 self.save_preferences(before);
                 false
             }
-            QuickCommandId::ToggleSidebar | QuickCommandId::SplitView => {
-                self.state.execute_quick_command(command);
-                command == QuickCommandId::SplitView
+            QuickCommandId::SetPageWidth(width) => {
+                if let Some(doc_id) = self.state.split.active().active_route().doc_id() {
+                    let doc_id = doc_id.to_owned();
+                    self.apply_doc_page_width(&doc_id, width, cx);
+                }
+                false
+            }
+            QuickCommandId::ToggleSidebar => {
+                self.state.sidebar.toggle_open();
+                false
             }
         };
         self.finish_search(navigated, window, cx);
@@ -493,48 +500,6 @@ pub(crate) fn backdrop(
         .occlude()
         .bg(palette.scrim)
         .on_click(dismiss)
-}
-
-pub(super) fn close_tab_button(
-    pane: usize,
-    tab: usize,
-    palette: DesktopPalette,
-    cx: &mut Context<DesktopShellView>,
-) -> impl IntoElement + use<> {
-    div()
-        .id(("close-tab", ((pane as u64) << 32) | tab as u64))
-        .snapshot(
-            ui::snap_id!("desktop.pane.{pane}.tab.{tab}.close"),
-            Some("desktop.workbench"),
-        )
-        .w(px(24.0))
-        .h(px(24.0))
-        .flex_shrink(0.0)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .tab_index(0)
-        .hover(move |s| s.bg(palette.bg_active))
-        .focus_visible(move |s| s.bg(palette.bg_active))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.editor_host.sync_all(&mut this.state.store, cx);
-            if let Some(pane) = this.state.split.panes.get_mut(pane)
-                && pane.close_tab(tab)
-            {
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }
-        }))
-        .child(
-            svg()
-                .data(CLOSE_ICON_SVG)
-                .w(px(12.0))
-                .h(px(12.0))
-                .text_color(palette.text_muted),
-        )
 }
 
 #[derive(Clone, Copy)]

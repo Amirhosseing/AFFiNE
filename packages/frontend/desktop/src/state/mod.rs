@@ -296,7 +296,7 @@ impl DesktopAppState {
         }
     }
 
-    fn current_scope(&self) -> Scope {
+    pub(crate) fn current_scope(&self) -> Scope {
         Scope::new(
             "local-user",
             "https://app.affine.pro",
@@ -307,17 +307,6 @@ impl DesktopAppState {
     fn tick_ms(&mut self) -> i64 {
         self.logical_clock_ms += 10;
         self.logical_clock_ms
-    }
-
-    pub fn toggle_theme(&mut self) {
-        self.theme = match self.theme {
-            ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::Light,
-        };
-        self.theme_preference = match self.theme {
-            ThemeMode::Light => ThemePreference::Light,
-            ThemeMode::Dark => ThemePreference::Dark,
-        };
     }
 
     pub(crate) fn duplicate_header_doc(&mut self, doc_id: &str) -> Option<String> {
@@ -584,6 +573,7 @@ impl DesktopAppState {
         self.modal = None;
         self.peek_view.close();
         self.quick_search.open();
+        self.quick_search.color_mode = self.theme_preference;
     }
 
     pub fn open_peek_view(&mut self, target_doc_id: &str) {
@@ -653,12 +643,17 @@ impl DesktopAppState {
             QuickCommandId::NewEdgeless => {
                 self.create_new_doc(DocMode::Edgeless);
             }
-            QuickCommandId::ToggleTheme => self.toggle_theme(),
+            QuickCommandId::SetPageWidth(width) => {
+                if let Some(doc_id) = self.split.active().active_route().doc_id() {
+                    let doc_id = doc_id.to_owned();
+                    self.store.set_doc_page_width(&doc_id, width);
+                }
+            }
+            QuickCommandId::ColorMode(mode) => self.set_theme_preference(mode),
             QuickCommandId::OpenTodayJournal => {
                 self.open_today_journal();
             }
             QuickCommandId::ToggleSidebar => self.sidebar.toggle_open(),
-            QuickCommandId::SplitView => self.open_split_edgeless_for_active_doc(),
         }
     }
 
@@ -694,15 +689,7 @@ impl DesktopAppState {
                 .filter(|e| !e.meta.title.is_empty())
                 .map_or_else(|| "Untitled".to_string(), |e| e.meta.title.clone()),
             DesktopRoute::AllDocs => "All Docs".to_string(),
-            DesktopRoute::Favorites => "Favorites".to_string(),
             DesktopRoute::Journals => "Journals".to_string(),
-            DesktopRoute::Folder(id) => self
-                .store
-                .folder_rows
-                .iter()
-                .find(|r| r.id == *id)
-                .map(|r| r.data.clone())
-                .unwrap_or_else(|| "Folder".to_string()),
             DesktopRoute::Collection(id) => self
                 .store
                 .collections
@@ -923,14 +910,11 @@ mod tests {
             QuickSearchItem::Doc { title, .. } if title == "Bulk Spec Document 160"
         )));
 
-        // toggle_theme must stay synchronized with theme_preference.
+        // A color mode command sets the preference and the resolved theme together.
         state.set_theme_preference(ThemePreference::Light);
-        state.toggle_theme();
+        state.execute_quick_command(QuickCommandId::ColorMode(ThemePreference::Dark));
         assert_eq!(state.theme, ThemeMode::Dark);
         assert_eq!(state.theme_preference, ThemePreference::Dark);
-        state.toggle_theme();
-        assert_eq!(state.theme, ThemeMode::Light);
-        assert_eq!(state.theme_preference, ThemePreference::Light);
 
         // External DesktopDocStore constructed via from_doc_store starts with zero synthetic drafts.
         let external = DesktopAppState::from_doc_store(

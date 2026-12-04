@@ -516,8 +516,14 @@ mod tests {
         assert!(widths(true)[0] > standard);
         app.click("desktop.settings.close");
 
-        app.click("desktop.topbar.more");
-        app.click("desktop.header.menu.full_width");
+        app.shell(|shell, window, cx| {
+            shell.run_search_command(
+                crate::QuickCommandId::SetPageWidth(PageWidth::Standard),
+                window,
+                cx,
+            );
+        });
+        app.window.request_frame();
         assert_eq!(widths(false), [standard]);
         app.click("desktop.topbar.more");
         app.click("desktop.header.menu.split");
@@ -559,7 +565,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn changing_theme_in_another_tab_preserves_saved_default_page_width() {
-        use crate::{quick_search::QuickCommandId, wasm_entry::TEST_PAGE_WIDTH};
+        use crate::{ThemePreference, quick_search::QuickCommandId, wasm_entry::TEST_PAGE_WIDTH};
 
         let tab_a = Session::new(1280, 800, ThemeMode::Light);
         let tab_b = Session::new(1280, 800, ThemeMode::Light);
@@ -572,7 +578,7 @@ mod tests {
         assert_eq!(stored_width().as_deref(), Some("true"));
 
         tab_b.shell(|shell, window, cx| {
-            shell.run_search_command(QuickCommandId::ToggleTheme, window, cx);
+            shell.run_search_command(QuickCommandId::ColorMode(ThemePreference::Dark), window, cx);
             assert_eq!(shell.state.theme, ThemeMode::Dark);
             assert!(!shell.state.full_width_layout());
         });
@@ -612,8 +618,11 @@ mod tests {
         };
         const DOC: &str = "doc-arch";
         show(DesktopRoute::Doc(DOC.into()));
-        for id in ["rename", "duplicate", "new_tab", "full_width", "toc"] {
+        for id in ["rename", "duplicate", "new_tab", "toc"] {
             assert!(has(id), "{id}");
+        }
+        for id in ["full_width", "peek", "frames"] {
+            assert!(!has(id), "{id}");
         }
         app.click("desktop.header.menu.rename");
         let mut window = app.window.clone();
@@ -649,6 +658,11 @@ mod tests {
             );
         });
         app.click("desktop.topbar.more");
+        app.click("desktop.header.menu.frames");
+        app.shell(|shell, _, _| {
+            assert_eq!(shell.state.inspector_tab, Some(DocInspectorTab::Frame));
+        });
+        app.click("desktop.topbar.more");
         assert!(!has("full_width"));
         assert!(!has("toc"));
         assert_eq!(label("switch_mode").as_deref(), Some("Convert to Page"));
@@ -676,7 +690,7 @@ mod tests {
         for id in ["rename", "duplicate"] {
             assert!(!has(id), "{id}");
         }
-        for id in ["switch_mode", "full_width", "toc"] {
+        for id in ["switch_mode", "toc"] {
             assert!(has(id), "{id}");
         }
     }

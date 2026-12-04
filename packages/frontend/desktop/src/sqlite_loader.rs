@@ -690,14 +690,7 @@ mod tests {
         app.update(|app| {
             handle
                 .update(app, |_, window, _| {
-                    for id in [
-                        "rename",
-                        "switch_mode",
-                        "full_width",
-                        "duplicate",
-                        "trash",
-                        "favorite",
-                    ] {
+                    for id in ["rename", "switch_mode", "duplicate", "trash", "favorite"] {
                         let row =
                             &window.frame_snapshot().elements[&format!("desktop.header.menu.{id}")];
                         assert!(!row.interactive, "{id}");

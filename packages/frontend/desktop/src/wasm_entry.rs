@@ -3,6 +3,8 @@
 //! Provides the desktop shell mount (`wasm_desktop_main`) that `hosts/web/desktop/start.js`
 //! calls with the IndexedDB document store of the local workspaces.
 
+use std::collections::BTreeMap;
+
 use affine_client::WorkspaceSession;
 use affine_store::directory::DocMode;
 use ui_tokens::ThemeMode;
@@ -29,6 +31,8 @@ pub struct WebDesktopMountOptions {
     pub initial_element_ids: Vec<String>,
     pub split_view: bool,
     pub today_date: String,
+    /// The app tabs that the local store kept, as JSON by workspace ID.
+    pub saved_tabs: BTreeMap<String, String>,
 }
 
 impl Default for WebDesktopMountOptions {
@@ -47,6 +51,7 @@ impl Default for WebDesktopMountOptions {
             initial_element_ids: Vec::new(),
             split_view: false,
             today_date: "2026-11-28".to_string(),
+            saved_tabs: BTreeMap::new(),
         }
     }
 }
@@ -114,13 +119,21 @@ impl WebDesktopMountOptions {
             );
             state.split = SplitLayout::single(entry.scope.clone(), route, mode);
         }
-        if let Some(doc_id) = &self.initial_doc_id
+        // The kept tabs open first, then the route and the split view of the URL.
+        state.restore_saved_tabs(|id| self.saved_tabs.get(id).cloned());
+        // A route in the URL belongs to the URL's workspace: never open it in another one.
+        let workspace_matched = self
+            .initial_workspace_id
+            .as_ref()
+            .is_none_or(|id| *id == state.store.active_workspace().id);
+        let requested = |id: &Option<String>| id.clone().filter(|_| workspace_matched);
+        if let Some(doc_id) = requested(&self.initial_doc_id)
             && state
                 .store
-                .get_doc(doc_id)
+                .get_doc(&doc_id)
                 .is_some_and(|doc| !doc.meta.trashed)
         {
-            state.navigate_active_pane(DesktopRoute::Doc(doc_id.clone()));
+            state.navigate_active_pane(DesktopRoute::Doc(doc_id));
             match self.initial_doc_mode {
                 Some(DocMode::Edgeless) => state.split.active_mut().set_mode(DocViewMode::Edgeless),
                 Some(DocMode::Page) => state.split.active_mut().set_mode(DocViewMode::Page),
@@ -129,18 +142,18 @@ impl WebDesktopMountOptions {
                 }
                 None => {}
             }
-        } else if let Some(tag_id) = &self.initial_tag_id
-            && state.store.views().tag(tag_id).is_some()
+        } else if let Some(tag_id) = requested(&self.initial_tag_id)
+            && state.store.views().tag(&tag_id).is_some()
         {
-            state.navigate_active_pane(DesktopRoute::Tag(tag_id.clone()));
-        } else if let Some(collection_id) = &self.initial_collection_id
+            state.navigate_active_pane(DesktopRoute::Tag(tag_id));
+        } else if let Some(collection_id) = requested(&self.initial_collection_id)
             && state
                 .store
                 .collections
                 .iter()
-                .any(|collection| &collection.id == collection_id)
+                .any(|collection| collection.id == collection_id)
         {
-            state.navigate_active_pane(DesktopRoute::Collection(collection_id.clone()));
+            state.navigate_active_pane(DesktopRoute::Collection(collection_id));
         }
         if self.split_view {
             let initial_pane = state.split.active_pane;
@@ -353,6 +366,14 @@ mod web_store {
             WebDesktopStore::set_route(self, workspace_id, doc_id.map(str::to_owned), None, None);
         }
 
+        fn set_tabs(&self, workspace_id: &str, tabs: &str) {
+            super::web_local_storage_set(&format!("affine.desktop.tabs.{workspace_id}"), tabs);
+        }
+
+        fn tabs(&self, workspace_id: &str) -> Option<String> {
+            super::web_local_storage_get(&format!("affine.desktop.tabs.{workspace_id}"))
+        }
+
         fn set_view_route(&self, workspace_id: &str, route: &DesktopRoute) {
             let (doc_id, tag_id, collection_id) = match route {
                 DesktopRoute::Doc(id) => (Some(id.clone()), None, None),
@@ -541,6 +562,15 @@ pub fn wasm_desktop_main(
             date.get_month() + 1,
             date.get_date(),
         ),
+        saved_tabs: store
+            .as_ref()
+            .map(|store| {
+                web_desktop_workspace_ids()
+                    .into_iter()
+                    .filter_map(|id| store.tabs(&id).map(|tabs| (id, tabs)))
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let now_ms = now_ms as i64;
     let stored = store
@@ -676,6 +706,118 @@ mod tests {
             .unwrap();
             assert_eq!(state.store.active_workspace().id, workspace);
             assert_eq!(state.split.active().active_route(), &expected);
+        }
+    }
+
+    #[test]
+    fn cold_desktop_ignores_doc_tag_and_collection_routes_of_a_missing_workspace() {
+        let initial = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let tag = initial.store.views().tags[0].definition.id.clone();
+        let collection = initial.store.collections[0].id.clone();
+        let doc = initial
+            .store
+            .visible_docs()
+            .last()
+            .map(|doc| doc.id.clone());
+        let fallback = initial.split.active().active_route().clone();
+        assert_ne!(doc.as_deref(), fallback.doc_id());
+        for (doc_id, tag_id, collection_id) in [
+            (doc, None, None),
+            (None, Some(tag), None),
+            (None, None, Some(collection)),
+        ] {
+            let (state, _) = WebDesktopMountOptions {
+                initial_workspace_id: Some("missing".into()),
+                initial_doc_id: doc_id,
+                initial_tag_id: tag_id,
+                initial_collection_id: collection_id,
+                ..Default::default()
+            }
+            .build_state(None, 0)
+            .unwrap();
+            assert_eq!(state.split.active().active_route(), &fallback);
+        }
+    }
+
+    #[test]
+    fn cold_mount_opens_kept_tabs_then_the_url_route_and_split_modes_before_the_first_route_write()
+    {
+        use std::rc::Rc;
+
+        use crate::workbench::LocalDocStore;
+
+        #[derive(Default)]
+        struct Routes(std::cell::RefCell<Vec<DesktopRoute>>);
+
+        impl LocalDocStore for Routes {
+            fn push_update(&self, _: &str, _: &str, _: Vec<u8>) {}
+            fn delete_doc(&self, _: &str, _: &str) {}
+            fn set_route(&self, _: &str, _: Option<&str>) {}
+            fn set_view_route(&self, _: &str, route: &DesktopRoute) {
+                self.0.borrow_mut().push(route.clone());
+            }
+        }
+
+        let workspace = crate::showcase::SHOWCASE_WORKSPACE_IDS[0];
+        let kept: BTreeMap<_, _> = [(
+            workspace.to_owned(),
+            r#"{"tabs":[{"views":[{"kind":"doc","id":"doc-arch"}]}]}"#.to_owned(),
+        )]
+        .into();
+        // (document, mode, kept tabs, modes of the two panes)
+        for ((doc, mode, saved_tabs), expected) in [
+            (
+                ("doc-sync", Some(DocMode::Edgeless), kept.clone()),
+                [DocViewMode::Edgeless, DocViewMode::Page],
+            ),
+            (
+                ("doc-arch", None, BTreeMap::new()),
+                [DocViewMode::Page, DocViewMode::Edgeless],
+            ),
+            (
+                ("doc-arch", None, kept.clone()),
+                [DocViewMode::Page, DocViewMode::Edgeless],
+            ),
+        ] {
+            let options = WebDesktopMountOptions {
+                initial_workspace_id: Some(workspace.into()),
+                initial_doc_id: Some(doc.into()),
+                initial_doc_mode: mode,
+                initial_block_ids: mode.map(|_| "blk-1".to_owned()).into_iter().collect(),
+                split_view: true,
+                saved_tabs,
+                ..Default::default()
+            };
+            let (state, sessions) = options
+                .build_state(Some(&StoredWorkspaces::default()), 100)
+                .unwrap();
+            let routes = Rc::new(Routes::default());
+            let store = routes.clone();
+            let app = ui::Application::with_platform(ui::HeadlessPlatform::new(1440, 900, 1.0))
+                .run_embedded(|_| {});
+            let shell = app.update(|cx| {
+                use ui::AppContext as _;
+                cx.new(|cx| {
+                    let mut shell = options.mount_shell(state, cx);
+                    shell.bind_local_workspaces(sessions, store, 100, cx);
+                    shell
+                })
+            });
+            let route = DesktopRoute::Doc(doc.into());
+            assert_eq!(routes.0.borrow().first(), Some(&route), "{doc}");
+            app.update(|cx| {
+                let split = &shell.read(cx).state.split;
+                let panes: Vec<_> = split
+                    .panes
+                    .iter()
+                    .map(|pane| (pane.active_route().clone(), pane.active_mode()))
+                    .collect();
+                assert_eq!(
+                    panes,
+                    [(route.clone(), expected[0]), (route.clone(), expected[1])],
+                    "{doc}"
+                );
+            });
         }
     }
 
