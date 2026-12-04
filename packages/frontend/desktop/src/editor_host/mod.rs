@@ -3149,7 +3149,27 @@ pub(crate) mod tests {
             })
         };
         let first_tab = open();
-        ui.return_to_reference_source();
+        ui.update(|shell, _, cx| {
+            let pane = shell.state.split.active_mut();
+            assert_eq!(pane.tabs.len(), 1);
+            assert!(pane.go_back());
+            assert_eq!(pane.active_mode(), DocViewMode::Page);
+            shell.state.split.sync_app_tab();
+            cx.notify();
+        });
+        ui.frame();
+        ui.update(|shell, _, cx| {
+            let pane = shell.state.split.active_mut();
+            assert!(pane.go_forward());
+            assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+            assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
+            assert_eq!(pane.active_tab().id, first_tab);
+            assert!(pane.go_back());
+            assert_eq!(pane.active_mode(), DocViewMode::Page);
+            shell.state.split.sync_app_tab();
+            cx.notify();
+        });
+        ui.frame();
         assert_eq!(open(), first_tab);
     }
 
@@ -3199,7 +3219,7 @@ pub(crate) mod tests {
         let ui = ReferenceTestShell::new();
         let parked_tab = ui.update(|shell, _, cx| {
             let state = &mut shell.state;
-            state.open_doc_in_active_pane(target);
+            state.open_header_doc_in_new_tab(target);
             let tab = state.split.active().active_tab().id;
             state.open_doc_in_split(journal);
             assert_eq!(state.split.active_pane, 1);

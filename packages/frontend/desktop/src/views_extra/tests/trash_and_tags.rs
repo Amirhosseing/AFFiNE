@@ -123,9 +123,9 @@ fn trash_row_opens_a_read_only_preview_in_the_pane_split_or_tab_that_its_modifie
     let open = format!("desktop.trash.open.{TRASHED}");
     // (width, modifiers, panes after, new app tab)
     let cases = [
-        (1280, Modifiers::default(), 1, true),
+        (1280, Modifiers::default(), 1, false),
         (1280, shift(), 2, false),
-        (639, shift(), 1, true),
+        (639, shift(), 1, false),
         (1280, platform(), 1, true),
     ];
     for (width, modifiers, panes, new_tab) in cases {

@@ -317,7 +317,7 @@ fn trash_and_permanent_delete_clear_peek_panes_parked_tabs_and_history_and_survi
             assert!(shell.editor_host().pane_entity(parked.1).is_some());
             let state = &mut shell.state;
             state.split.focus_pane(0);
-            state.open_doc_in_active_pane(TARGET);
+            state.open_header_doc_in_new_tab(TARGET);
             state.open_doc_in_split(TARGET);
             let visible = state.split.active().id;
             state.split.focus_pane(0);

@@ -2,19 +2,21 @@
 
 use affine_store::directory::DocMode;
 use ui::{
-    Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
+    ClickEvent, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
 };
 
-use super::{SidebarRow, SidebarRowKey, TreeGroup};
+use super::{
+    RowOpenMode, SPLIT_BREAKPOINT, SidebarRow, SidebarRowKey, TreeGroup, click_open_mode,
+    open_sidebar_route,
+};
 use crate::{
     CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt,
     DesktopPalette, EDGELESS_ICON_SVG, FOLDER_ICON_SVG, JOURNAL_ICON_SVG, PLUS_ICON_SVG,
     TAG_ICON_SVG, TRASH_ICON_SVG,
     doc_store::{DesktopDocMeta, DesktopDocStore, DocViews},
     sidebar::{
-        Popup, SidebarSection, SidebarState, TreeMenu, TreeTarget, add_doc_or_folder, close_drawer,
-        route_row,
+        Popup, SidebarSection, SidebarState, TreeMenu, TreeTarget, add_doc_or_folder, route_row,
     },
     split_view::DesktopRoute,
     theme_color, theme_tokens_for,
@@ -394,21 +396,16 @@ impl RowPresentation<'_, '_> {
             id: doc_id.clone(),
             folder_id,
         };
-        let row = self
-            .node(
-                &key,
-                snap_id,
-                NodeIcon::Svg(icon),
-                doc.title.clone(),
-                depth,
-                None,
-                matches!(self.active_route, DesktopRoute::Doc(id) if id == &doc_id),
-            )
-            .on_click(self.cx.listener(move |this, _, window, cx| {
-                this.state.open_doc_in_active_pane(&doc_id);
-                close_drawer(&mut this.state.sidebar, window);
-                cx.notify();
-            }));
+        let row = self.node(
+            &key,
+            snap_id,
+            NodeIcon::Svg(icon),
+            doc.title.clone(),
+            depth,
+            None,
+            matches!(self.active_route, DesktopRoute::Doc(id) if id == &doc_id),
+        );
+        let row = self.bind_route_open(row, DesktopRoute::Doc(doc_id), true);
         self.actions(row, &key, target, !self.readonly)
             .into_any_element()
     }
@@ -446,15 +443,42 @@ impl RowPresentation<'_, '_> {
         )
         .snapshot(snap_id, Some("desktop.sidebar"))
         .child(disclosure)
-        .child(title_label(label, palette))
-        .on_click(self.cx.listener(move |this, _, window, cx| {
-            this.state.navigate_active_pane(route.clone());
-            close_drawer(&mut this.state.sidebar, window);
-            cx.notify();
-        }));
+        .child(title_label(label, palette));
+        let row = self.bind_route_open(row, route, false);
         let row = self.hover_row(row, key.clone());
         self.actions(row, &key, target, add_child)
             .into_any_element()
+    }
+
+    fn bind_route_open(
+        &self,
+        row: ui::Stateful<ui::Div>,
+        route: DesktopRoute,
+        allow_peek: bool,
+    ) -> ui::Stateful<ui::Div> {
+        let aux_route = route.clone();
+        let mut row = row.on_click(self.cx.listener(
+            move |this, event: &ClickEvent, window, cx| {
+                let split_allowed = window.viewport_size().width >= SPLIT_BREAKPOINT;
+                if let Some(mode) = click_open_mode(event.modifiers(), split_allowed, allow_peek) {
+                    open_sidebar_route(this, &route, mode, window, cx);
+                }
+            },
+        ));
+        row.interactivity().on_aux_click(self.cx.listener(
+            move |this, event: &ClickEvent, window, cx| {
+                if matches!(
+                    event,
+                    ClickEvent::Mouse(click)
+                        if click.down.button == MouseButton::Middle
+                            && click.up.button == MouseButton::Middle
+                ) {
+                    open_sidebar_route(this, &aux_route, RowOpenMode::NewTab, window, cx);
+                    cx.stop_propagation();
+                }
+            },
+        ));
+        row
     }
 
     fn node(

@@ -100,26 +100,27 @@ pub struct PaneState {
     pub block_flow: BlockFlow,
     pub edgeless: EdgelessCanvasState,
     next_tab_id: u64,
-    inactive_history: BTreeMap<u64, NavHistory>,
+    inactive_history: BTreeMap<u64, (NavHistory, BTreeMap<u64, DocViewMode>)>,
+    active_history_modes: BTreeMap<u64, DocViewMode>,
 }
 
 impl PaneState {
     pub fn new(id: PaneId, scope: Scope, initial_route: DesktopRoute, mode: DocViewMode) -> Self {
         let mut history = NavHistory::default();
-        history.push(
-            scope,
+        let (target, origin) = (
             initial_route.to_nav_target(),
             Origin::Direct(DirectKind::Home),
-            None,
         );
+        let seq = history.push(scope, target, origin, None);
+        let tab = TabItem {
+            id: 1,
+            route: initial_route,
+            mode,
+            pinned: false,
+        };
         Self {
             id,
-            tabs: vec![TabItem {
-                id: 1,
-                route: initial_route,
-                mode,
-                pinned: false,
-            }],
+            tabs: vec![tab],
             active_tab: 0,
             history,
             scroll_y: 0.0,
@@ -127,6 +128,7 @@ impl PaneState {
             edgeless: EdgelessCanvasState::new(),
             next_tab_id: 2,
             inactive_history: BTreeMap::new(),
+            active_history_modes: BTreeMap::from([(seq, mode)]),
         }
     }
 
@@ -146,11 +148,29 @@ impl PaneState {
         self.active_tab().mode
     }
 
+    fn reset_viewport(&mut self) {
+        self.scroll_y = 0.0;
+        self.edgeless.camera_initialized = false;
+    }
+
     pub fn set_mode(&mut self, mode: DocViewMode) {
         self.active_tab_mut().mode = mode;
+        if let Some(seq) = self.history.current().map(|entry| entry.seq) {
+            self.active_history_modes.insert(seq, mode);
+        }
         if mode == DocViewMode::Edgeless {
             self.edgeless.camera_initialized = false;
         }
+    }
+
+    fn record_history(&mut self, scope: Scope, target: NavTarget, mode: DocViewMode) {
+        let seq = self
+            .history
+            .push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
+        self.active_history_modes.insert(seq, mode);
+        let history = &self.history;
+        self.active_history_modes
+            .retain(|s, _| history.entry_by_seq(*s).is_some());
     }
 
     /// Navigate the active tab to `route`, pushing onto this pane's independent `NavHistory`.
@@ -159,14 +179,11 @@ impl PaneState {
             return;
         }
         let target = route.to_nav_target();
-        self.active_tab_mut().route = route;
-        if let Some(m) = mode {
-            self.active_tab_mut().mode = m;
-        }
-        self.scroll_y = 0.0;
-        self.edgeless.camera_initialized = false;
-        self.history
-            .push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
+        let active_mode = mode.unwrap_or_else(|| self.active_tab().mode);
+        let tab = self.active_tab_mut();
+        (tab.route, tab.mode) = (route, active_mode);
+        self.reset_viewport();
+        self.record_history(scope, target, active_mode);
     }
 
     /// Open `route` in a new tab (or focus an existing tab with the same route & mode).
@@ -184,8 +201,8 @@ impl PaneState {
                 .current()
                 .is_none_or(|entry| entry.target != target)
             {
-                self.history
-                    .push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
+                self.active_tab_mut().mode = mode;
+                self.record_history(scope, target, mode);
             } else if already_active {
                 self.history.touch_current_visit();
             }
@@ -196,6 +213,15 @@ impl PaneState {
 
     pub(crate) fn push_tab(&mut self, scope: Scope, route: DesktopRoute, mode: DocViewMode) {
         self.add_tab(scope, route, mode, false, true);
+    }
+
+    pub(crate) fn push_background_tab(
+        &mut self,
+        scope: Scope,
+        route: DesktopRoute,
+        mode: DocViewMode,
+    ) -> u64 {
+        self.add_tab(scope, route, mode, false, false)
     }
 
     /// Add a tab at the end of its pinned or unpinned group and return its ID.
@@ -227,14 +253,14 @@ impl PaneState {
         if index <= self.active_tab {
             self.active_tab += 1;
         }
-        let origin = Origin::Direct(DirectKind::AllDocs);
         if select {
             self.select_tab(index);
-            self.history.push(scope, target, origin, None);
+            self.record_history(scope, target, mode);
         } else {
             let mut history = NavHistory::default();
-            history.push(scope, target, origin, None);
-            self.inactive_history.insert(id, history);
+            let seq = history.push(scope, target, Origin::Direct(DirectKind::AllDocs), None);
+            self.inactive_history
+                .insert(id, (history, BTreeMap::from([(seq, mode)])));
         }
         id
     }
@@ -276,25 +302,26 @@ impl PaneState {
 
     pub fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() && idx != self.active_tab {
-            let history = self
-                .inactive_history
-                .remove(&self.tabs[idx].id)
-                .unwrap_or_default();
-            let old_history = std::mem::replace(&mut self.history, history);
-            self.inactive_history
-                .insert(self.active_tab().id, old_history);
+            let next_id = self.tabs[idx].id;
+            let prev_id = self.active_tab().id;
+            let (history, modes) = self.inactive_history.remove(&next_id).unwrap_or_default();
+            let old = (
+                std::mem::replace(&mut self.history, history),
+                std::mem::replace(&mut self.active_history_modes, modes),
+            );
+            self.inactive_history.insert(prev_id, old);
             self.active_tab = idx;
             self.history.touch_current_visit();
-            self.scroll_y = 0.0;
-            self.edgeless.camera_initialized = false;
+            self.reset_viewport();
         }
     }
 
     pub(crate) fn history_entries(&self) -> impl Iterator<Item = &NavEntry> {
-        self.history
-            .entries()
-            .iter()
-            .chain(self.inactive_history.values().flat_map(NavHistory::entries))
+        let inactive = self
+            .inactive_history
+            .values()
+            .flat_map(|(h, _)| h.entries());
+        self.history.entries().iter().chain(inactive)
     }
 
     /// Close tab at `idx`; keeps at least one tab open (returns `true` if closed).
@@ -303,11 +330,12 @@ impl PaneState {
             return false;
         }
         if idx == self.active_tab {
-            self.select_tab(if idx + 1 < self.tabs.len() {
+            let next = if idx + 1 < self.tabs.len() {
                 idx + 1
             } else {
                 idx - 1
-            });
+            };
+            self.select_tab(next);
         }
         let closed = self.tabs.remove(idx);
         self.inactive_history.remove(&closed.id);
@@ -325,26 +353,33 @@ impl PaneState {
         self.history.can_forward()
     }
 
-    /// Step backward in this pane's independent history (`Alt/Cmd+[`).
-    pub fn go_back(&mut self) -> bool {
-        let Some(entry) = self.history.back().cloned() else {
+    fn step_history(&mut self, forward: bool) -> bool {
+        let entry = if forward {
+            self.history.forward()
+        } else {
+            self.history.back()
+        };
+        let Some(entry) = entry.cloned() else {
             return false;
         };
-        self.active_tab_mut().route = DesktopRoute::from_nav_target(&entry.target);
-        self.scroll_y = 0.0;
-        self.edgeless.camera_initialized = false;
+        let mode = self.active_history_modes.get(&entry.seq).copied();
+        let tab = self.active_tab_mut();
+        tab.route = DesktopRoute::from_nav_target(&entry.target);
+        if let Some(mode) = mode {
+            tab.mode = mode;
+        }
+        self.reset_viewport();
         true
+    }
+
+    /// Step backward in this pane's independent history (`Alt/Cmd+[`).
+    pub fn go_back(&mut self) -> bool {
+        self.step_history(false)
     }
 
     /// Step forward in this pane's independent history (`Alt/Cmd+]`).
     pub fn go_forward(&mut self) -> bool {
-        let Some(entry) = self.history.forward().cloned() else {
-            return false;
-        };
-        self.active_tab_mut().route = DesktopRoute::from_nav_target(&entry.target);
-        self.scroll_y = 0.0;
-        self.edgeless.camera_initialized = false;
-        true
+        self.step_history(true)
     }
 }
 
@@ -367,6 +402,17 @@ struct AppTabSplit {
     active: usize,
     split_ratio: f32,
     dividers: [f32; 2],
+}
+
+impl AppTabSplit {
+    fn new(panes: Vec<PaneState>, split_ratio: f32, dividers: [f32; 2]) -> Self {
+        Self {
+            panes,
+            active: 0,
+            split_ratio,
+            dividers,
+        }
+    }
 }
 
 impl SplitLayout {
@@ -398,12 +444,14 @@ impl SplitLayout {
         let (pinned, unpinned): (Vec<_>, Vec<_>) = tabs.into_iter().partition(|tab| tab.0);
         let mut tabs = pinned.into_iter().chain(unpinned);
         let (pinned, mut views) = tabs.next()?;
-        let (route, mode) = (!views.is_empty()).then(|| views.remove(0))?;
+        let (route, mode) = views.first().cloned()?;
+        views.remove(0);
         let mut layout = Self::single(scope.clone(), route, mode);
         layout.panes[0].tabs[0].pinned = pinned;
         let mut splits = vec![(layout.panes[0].tabs[0].id, views)];
         for (pinned, mut views) in tabs {
-            let (route, mode) = (!views.is_empty()).then(|| views.remove(0))?;
+            let (route, mode) = views.first().cloned()?;
+            views.remove(0);
             let id = layout.panes[0].add_tab(scope.clone(), route, mode, pinned, false);
             splits.push((id, views));
         }
@@ -414,15 +462,9 @@ impl SplitLayout {
                 .map(|(route, mode)| layout.new_pane(scope.clone(), route, mode))
                 .collect();
             if !panes.is_empty() {
-                layout.app_tab_splits.insert(
-                    id,
-                    AppTabSplit {
-                        panes,
-                        active: 0,
-                        split_ratio: 0.5,
-                        dividers: [1.0 / 3.0, 2.0 / 3.0],
-                    },
-                );
+                layout
+                    .app_tab_splits
+                    .insert(id, AppTabSplit::new(panes, 0.5, [1.0 / 3.0, 2.0 / 3.0]));
             }
         }
         let owner = layout.panes[0].tabs[0].id;
@@ -468,58 +510,49 @@ impl SplitLayout {
                 .values_mut()
                 .flat_map(|split| &mut split.panes),
         ) {
-            for history in
-                std::iter::once(&mut pane.history).chain(pane.inactive_history.values_mut())
+            for (history, modes) in
+                std::iter::once((&mut pane.history, &mut pane.active_history_modes))
+                    .chain(pane.inactive_history.values_mut().map(|(h, m)| (h, m)))
             {
                 let invalid: BTreeSet<_> = history
                     .entries()
                     .iter()
-                    .filter_map(|entry| {
-                        entry
-                            .target
+                    .filter_map(|e| {
+                        e.target
                             .doc_id()
                             .filter(|id| !openable(id))
-                            .map(ToOwned::to_owned)
+                            .map(str::to_owned)
                     })
                     .collect();
                 for id in invalid {
                     history.remove_target(scope, &NavTarget::Doc(id));
                 }
+                modes.retain(|seq, _| history.entry_by_seq(*seq).is_some());
             }
             let active_removed = pane.active_route().doc_id().is_some_and(|id| !openable(id));
+            let ensure_all_docs =
+                |history: &mut NavHistory, modes: &mut BTreeMap<u64, DocViewMode>| {
+                    if history
+                        .current()
+                        .is_none_or(|entry| entry.target != NavTarget::AllDocs)
+                    {
+                        let target = NavTarget::AllDocs;
+                        let origin = Origin::Direct(DirectKind::AllDocs);
+                        let seq = history.push(scope.clone(), target, origin, None);
+                        modes.insert(seq, DocViewMode::Page);
+                    }
+                };
             for tab in &mut pane.tabs {
                 if tab.route.doc_id().is_some_and(|id| !openable(id)) {
-                    tab.route = DesktopRoute::AllDocs;
-                    tab.mode = DocViewMode::Page;
-                    if let Some(history) = pane.inactive_history.get_mut(&tab.id)
-                        && history
-                            .current()
-                            .is_none_or(|entry| entry.target != NavTarget::AllDocs)
-                    {
-                        history.push(
-                            scope.clone(),
-                            NavTarget::AllDocs,
-                            Origin::Direct(DirectKind::AllDocs),
-                            None,
-                        );
+                    (tab.route, tab.mode) = (DesktopRoute::AllDocs, DocViewMode::Page);
+                    if let Some((history, modes)) = pane.inactive_history.get_mut(&tab.id) {
+                        ensure_all_docs(history, modes);
                     }
                 }
             }
             if active_removed {
-                if pane
-                    .history
-                    .current()
-                    .is_none_or(|entry| entry.target != NavTarget::AllDocs)
-                {
-                    pane.history.push(
-                        scope.clone(),
-                        NavTarget::AllDocs,
-                        Origin::Direct(DirectKind::AllDocs),
-                        None,
-                    );
-                }
-                pane.scroll_y = 0.0;
-                pane.edgeless.camera_initialized = false;
+                ensure_all_docs(&mut pane.history, &mut pane.active_history_modes);
+                pane.reset_viewport();
             }
         }
     }
@@ -550,9 +583,8 @@ impl SplitLayout {
                 self.split_ratio = tab.split_ratio;
                 self.three_pane_dividers = tab.dividers;
             } else {
-                self.active_pane = 0;
-                self.split_ratio = 0.5;
-                self.three_pane_dividers = [1.0 / 3.0, 2.0 / 3.0];
+                (self.active_pane, self.split_ratio, self.three_pane_dividers) =
+                    (0, 0.5, [1.0 / 3.0, 2.0 / 3.0]);
             }
             self.app_tab_owner = active_tab_id;
         }
@@ -619,15 +651,8 @@ impl SplitLayout {
         if tab_id == self.app_tab_owner {
             self.panes.push(pane);
         } else {
-            self.app_tab_splits.insert(
-                tab_id,
-                AppTabSplit {
-                    panes: vec![pane],
-                    active: 0,
-                    split_ratio: 0.5,
-                    dividers: [1.0 / 3.0, 2.0 / 3.0],
-                },
-            );
+            let split = AppTabSplit::new(vec![pane], 0.5, [1.0 / 3.0, 2.0 / 3.0]);
+            self.app_tab_splits.insert(tab_id, split);
         }
         true
     }
@@ -673,15 +698,8 @@ impl SplitLayout {
                 .into_iter()
                 .map(|(route, mode)| self.new_pane(scope.clone(), route, mode))
                 .collect();
-            self.app_tab_splits.insert(
-                id,
-                AppTabSplit {
-                    panes,
-                    active: 0,
-                    split_ratio,
-                    dividers,
-                },
-            );
+            let split = AppTabSplit::new(panes, split_ratio, dividers);
+            self.app_tab_splits.insert(id, split);
         }
         true
     }
@@ -722,13 +740,12 @@ impl SplitLayout {
             let pane = self.new_pane(scope, route, mode);
             self.panes.push(pane);
             self.active_pane = self.panes.len() - 1;
-            self.active_pane
         } else {
             let last = self.panes.len() - 1;
             self.panes[last].navigate(scope, route, Some(mode));
             self.active_pane = last;
-            last
         }
+        self.active_pane
     }
 
     pub(crate) fn replace_active_split(
@@ -738,17 +755,18 @@ impl SplitLayout {
         mode: DocViewMode,
     ) {
         self.panes.truncate(1);
-        self.active_pane = 0;
-        self.split_ratio = 0.5;
-        self.three_pane_dividers = [1.0 / 3.0, 2.0 / 3.0];
+        (self.active_pane, self.split_ratio, self.three_pane_dividers) =
+            (0, 0.5, [1.0 / 3.0, 2.0 / 3.0]);
         self.panes[0].navigate(scope.clone(), route.clone(), Some(mode));
         self.open_in_split(scope, route, mode.toggle());
     }
 
     /// Split the currently active document side-by-side in the opposite mode (`Page` <-> `Edgeless`).
     pub fn split_active_doc_opposite_mode(&mut self, scope: Scope) -> bool {
-        let route = self.active().active_route().clone();
-        let opposite = self.active().active_mode().toggle();
+        let (route, opposite) = (
+            self.active().active_route().clone(),
+            self.active().active_mode().toggle(),
+        );
         self.open_in_split(scope, route, opposite);
         true
     }
@@ -934,6 +952,30 @@ mod tests {
         let focused = layout.active().id;
         assert!(layout.close_pane(0));
         assert_eq!(layout.active().id, focused);
+    }
+
+    #[test]
+    fn pane_history_restores_doc_view_mode_on_back_and_forward() {
+        let scope = test_scope();
+        let doc_a = DesktopRoute::Doc("doc-a".into());
+        let doc_b = DesktopRoute::Doc("doc-b".into());
+        let mut pane = PaneState::new(1, scope.clone(), doc_a.clone(), DocViewMode::Page);
+        let tab_id = pane.active_tab().id;
+
+        pane.navigate(scope, doc_b.clone(), Some(DocViewMode::Edgeless));
+        assert_eq!(pane.active_tab().id, tab_id);
+        assert_eq!(pane.active_route(), &doc_b);
+        assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
+
+        assert!(pane.go_back());
+        assert_eq!(pane.active_tab().id, tab_id);
+        assert_eq!(pane.active_route(), &doc_a);
+        assert_eq!(pane.active_mode(), DocViewMode::Page);
+
+        assert!(pane.go_forward());
+        assert_eq!(pane.active_tab().id, tab_id);
+        assert_eq!(pane.active_route(), &doc_b);
+        assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
     }
 
     #[test]

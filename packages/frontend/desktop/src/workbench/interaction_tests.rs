@@ -315,16 +315,18 @@ fn resizing_clamps_at_limits_and_pointer_down_activates_either_split_pane() {
 #[test]
 fn workbench_buttons_close_an_inactive_tab_and_confirm_before_moving_the_page_to_trash() {
     let app = Workbench::new(1100, 780);
+    app.click("desktop.app_tabs.new");
+    let second_tab_id = app.shell(|view, _, _| {
+        assert_eq!(view.state.split.active().tabs.len(), 2);
+        view.state.split.active().active_tab().id
+    });
     app.key("ctrl-n");
     let new_id = app.shell(|view, _, _| {
-        assert_eq!(view.state.split.active().tabs.len(), 2);
-        view.state
-            .split
-            .active()
-            .active_route()
-            .doc_id()
-            .expect("new page")
-            .to_string()
+        let pane = view.state.split.active();
+        assert_eq!(pane.tabs.len(), 2);
+        assert_eq!(pane.active_tab().id, second_tab_id);
+        assert!(pane.can_go_back());
+        pane.active_route().doc_id().expect("new page").to_string()
     });
     app.click("desktop.pane.0.tab.0.close");
     app.shell(|view, _, _| {

@@ -29,6 +29,35 @@ impl DesktopAppState {
         self.split.focus_pane(0);
     }
 
+    pub(crate) fn open_header_doc_in_background_tab(&mut self, doc_id: &str) {
+        let Some(mode) = self.openable_doc_mode(doc_id) else {
+            return;
+        };
+        let scope = self.current_scope();
+        self.split.panes[0].push_background_tab(scope, DesktopRoute::Doc(doc_id.to_owned()), mode);
+        self.split.sync_app_tab();
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if !self.split.active_mut().go_back() {
+            return false;
+        }
+        if !self.web_chrome {
+            self.split.sync_app_tab();
+        }
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        if !self.split.active_mut().go_forward() {
+            return false;
+        }
+        if !self.web_chrome {
+            self.split.sync_app_tab();
+        }
+        true
+    }
+
     /// Whether this workspace contains a document that can be opened outside Trash.
     pub fn is_openable_doc(&self, doc_id: &str) -> bool {
         is_openable_doc(&self.store, doc_id)
@@ -105,12 +134,9 @@ impl DesktopAppState {
         let mode = prefer_mode.unwrap_or(default_mode);
         let scope = self.current_scope();
         let route = DesktopRoute::Doc(doc_id.to_string());
-        if self.web_chrome || self.split.active_pane != 0 {
-            self.split.active_mut().navigate(scope, route, Some(mode));
-        } else {
-            self.split.active_mut().open_tab(scope, route, mode);
+        self.split.active_mut().navigate(scope, route, Some(mode));
+        if !self.web_chrome {
             self.split.sync_app_tab();
-            self.split.focus_pane(0);
         }
     }
 
