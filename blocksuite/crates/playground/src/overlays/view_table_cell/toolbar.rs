@@ -1,12 +1,13 @@
 //! Simple Table (`affine:table`) desktop hover affordances (16 px add-column/add-row bars and
-//! corner drag-to-add, 28 × 16 / 16 × 28 three-dot axis pills, 5 px `ew-resize` column dividers,
-//! and axis menu triggers).
+//! corner drag-to-add, 28 × 16 / 16 × 28 three-dot axis pills that open the axis menu or drag
+//! their row or column, 5 px `ew-resize` column dividers, and axis menu triggers).
 
 use ui::{
     AnyElement, CursorStyle, FontWeight, MouseButton, MouseDownEvent, SharedString, div,
     prelude::*, px,
 };
 
+use super::TablePaintFrame;
 use crate::{
     PlaygroundView,
     block_flow::{FlowLayout, FlowRect, PageViewport},
@@ -47,6 +48,7 @@ impl PlaygroundView {
         let hover = &self.overlays.table_hover;
         let pinned = focused_cell.filter(|c| c.axis_menu.is_some());
         let active_block_id = pinned
+            .or_else(|| focused_cell.filter(|c| c.axis_drag.is_some()))
             .map(|c| c.block_id.as_str())
             .or_else(|| hover.add_drag.as_ref().map(|d| d.block_id.as_str()))
             .or(hover.block_id.as_deref())
@@ -275,8 +277,12 @@ impl PlaygroundView {
                 )
         };
 
+        let dragging_axis = self.table_axis_dragging(active_block_id);
         let active = hover.add_drag.as_ref().map(|d| d.kind).or_else(|| {
-            if pinned.is_some() || hover.block_id.as_deref() != Some(active_block_id) {
+            if dragging_axis
+                || pinned.is_some()
+                || hover.block_id.as_deref() != Some(active_block_id)
+            {
                 return None;
             }
             let (x, y) = hover.pointer?;
@@ -405,7 +411,8 @@ impl PlaygroundView {
         let mut col_pill_anchor = FlowRect::new(table_screen_left, table_screen_top, 28.0, 16.0);
         let mut row_pill_anchor = FlowRect::new(table_screen_left, table_screen_top, 16.0, 28.0);
 
-        if let (Some(rid), Some(cid)) = (target_row_id, target_col_id)
+        if !dragging_axis
+            && let (Some(rid), Some(cid)) = (target_row_id, target_col_id)
             && let Some(cell_hit) = block
                 .body
                 .table_cells
@@ -439,17 +446,23 @@ impl PlaygroundView {
                     .justify_center()
                     .gap(px(2.5))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.overlays.table_axis_scroll.set(0.0);
-                        this.open_table_axis_menu_for(
-                            bid_c.clone(),
-                            rid_c.clone(),
-                            cid_c.clone(),
-                            TableAxisMenu::Column,
-                            win,
-                            cx,
-                        );
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
+                            cx.stop_propagation();
+                            this.begin_table_axis_drag(
+                                bid_c.clone(),
+                                rid_c.clone(),
+                                cid_c.clone(),
+                                TableAxisMenu::Column,
+                                (f32::from(ev.position.x), f32::from(ev.position.y)),
+                                win,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        this.click_table_axis_pill(TableAxisMenu::Column, win, cx);
                     }))
                     .child(
                         div()
@@ -491,17 +504,23 @@ impl PlaygroundView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.overlays.table_axis_scroll.set(0.0);
-                        this.open_table_axis_menu_for(
-                            bid_r.clone(),
-                            rid_r.clone(),
-                            cid_r.clone(),
-                            TableAxisMenu::Row,
-                            win,
-                            cx,
-                        );
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
+                            cx.stop_propagation();
+                            this.begin_table_axis_drag(
+                                bid_r.clone(),
+                                rid_r.clone(),
+                                cid_r.clone(),
+                                TableAxisMenu::Row,
+                                (f32::from(ev.position.x), f32::from(ev.position.y)),
+                                win,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        this.click_table_axis_pill(TableAxisMenu::Row, win, cx);
                     }))
                     .child(
                         div()
@@ -533,6 +552,8 @@ impl PlaygroundView {
                 cx,
             ));
         }
+        layer =
+            layer.children(self.table_axis_drag_elements(block, TablePaintFrame::Page(v), palette));
         Some(layer.into_any_element())
     }
 }

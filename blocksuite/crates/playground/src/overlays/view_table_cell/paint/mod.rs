@@ -125,6 +125,7 @@ impl PlaygroundView {
         };
         let block_id = block.block_id.as_str();
         out.extend(self.table_axis_preview_in(block, frame, width, height, palette));
+        out.extend(self.table_axis_drag_elements(block, frame, palette));
         if self.table_is_readonly() || block.body.table_cells.is_empty() {
             return out;
         }
@@ -172,6 +173,10 @@ impl PlaygroundView {
             .theme
             .css_var("--affine-v2-table-indicator-activated")
             .unwrap_or(palette.brand);
+
+        if self.table_axis_dragging(block_id) {
+            return out;
+        }
 
         // Column resize dividers on the first row's right borders.
         let first_row = cells[0].row_id.clone();
@@ -357,10 +362,17 @@ impl PlaygroundView {
                     .justify_center()
                     .gap(px(2.5))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
+                            cx.stop_propagation();
+                            let (b, r, c) = (bid.clone(), rid.clone(), cid.clone());
+                            let at = (f32::from(ev.position.x), f32::from(ev.position.y));
+                            this.begin_table_axis_drag(b, r, c, axis, at, win, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, win, cx| {
-                        let (b, r, c) = (bid.clone(), rid.clone(), cid.clone());
-                        this.open_table_axis_menu_for(b, r, c, axis, win, cx);
+                        this.click_table_axis_pill(axis, win, cx);
                     }))
                     .snapshot(
                         format_args!("overlay.table_hover.{snap_suffix}"),

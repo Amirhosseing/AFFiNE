@@ -434,8 +434,8 @@ impl PlaygroundView {
             .reveal_table_cell_x(&cell.block_id, cell_left, cell_right, caret_x, code);
     }
 
-    /// Extend the active table cell's text selection, update live column-resize preview, or
-    /// update Simple Table hover add-bar drag preview (0 CRDT writes until release).
+    /// Extend the active table cell's text selection, or update the live preview of an axis pill
+    /// drag, a column resize, or a hover add-bar drag (0 CRDT writes until release).
     pub(crate) fn table_cell_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -443,11 +443,21 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_table_axis_drag(window, cx);
             self.finish_table_add_drag(window, cx);
             self.finish_table_col_resize_drag(window, cx);
             if let Some(cell) = self.table_cell.as_mut() {
                 cell.dragging = false;
             }
+            return;
+        }
+        if self
+            .table_cell
+            .as_ref()
+            .is_some_and(|c| c.axis_drag.is_some())
+        {
+            let position = (f32::from(event.position.x), f32::from(event.position.y));
+            self.table_axis_drag_move(position, cx);
             return;
         }
         // Drag distances are measured in flow units: an Active Note divides out the camera.

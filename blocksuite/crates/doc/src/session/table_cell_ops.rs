@@ -5,7 +5,7 @@
 
 use y_octo::{Any, SessionValue, TextDeltaOp, TypePath, TypeTarget};
 
-use crate::{DocError, DocResult};
+use crate::{DocError, DocResult, read::TableData};
 
 use super::{
     PageCommit, PageDocSession,
@@ -337,38 +337,45 @@ impl PageDocSession {
         let Some(table) = self.read_table_block(block_id)? else {
             return Ok(None);
         };
-        let orders: Vec<(&str, &str)> = if is_row {
-            table
-                .rows
-                .iter()
-                .map(|r| (r.row_id.as_str(), r.order.as_str()))
-                .collect()
-        } else {
-            table
-                .columns
-                .iter()
-                .map(|c| (c.column_id.as_str(), c.order.as_str()))
-                .collect()
-        };
-        let Some(idx) = orders.iter().position(|(id, _)| *id == axis_id) else {
+        let Some(index) = table_axis_orders(&table, is_row)
+            .iter()
+            .position(|(id, _)| *id == axis_id)
+        else {
             return Ok(None);
         };
-        let (prev_order, next_order) = if earlier {
-            if idx == 0 {
-                return Ok(None);
-            }
-            let prev = idx.checked_sub(2).map(|i| orders[i].1);
-            let next = Some(orders[idx - 1].1);
-            (prev, next)
+        let gap = if earlier {
+            index.saturating_sub(1)
         } else {
-            if idx + 1 >= orders.len() {
-                return Ok(None);
-            }
-            let prev = Some(orders[idx + 1].1);
-            let next = orders.get(idx + 2).map(|(_, o)| *o);
-            (prev, next)
+            index + 2
         };
-        let new_order = self.next_jittered_order_key(prev_order, next_order)?;
+        self.move_table_axis_to(block_id, is_row, axis_id, gap, now_ms)
+    }
+
+    /// Move a table row (`is_row == true`) or column (`is_row == false`) into `gap` of the
+    /// visible order (`0` is before the first, `len` is after the last), like BlockSuite
+    /// `moveRow` / `moveColumn`: one fractional `order` write in one undo step. A gap beside
+    /// the axis or past the end writes nothing.
+    pub fn move_table_axis_to(
+        &mut self,
+        block_id: &str,
+        is_row: bool,
+        axis_id: &str,
+        gap: usize,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        let Some(table) = self.read_table_block(block_id)? else {
+            return Ok(None);
+        };
+        let orders = table_axis_orders(&table, is_row);
+        let Some(index) = orders.iter().position(|(id, _)| *id == axis_id) else {
+            return Ok(None);
+        };
+        if gap > orders.len() || gap == index || gap == index + 1 {
+            return Ok(None);
+        }
+        let prev = gap.checked_sub(1).map(|i| orders[i].1);
+        let next = orders.get(gap).map(|(_, order)| *order);
+        let new_order = self.next_jittered_order_key(prev, next)?;
         self.set_table_axis_field(
             block_id,
             is_row,
@@ -457,6 +464,23 @@ impl PageDocSession {
             }
             Ok(())
         })
+    }
+}
+
+/// `(id, order)` of every row (`is_row == true`) or column in visible order.
+fn table_axis_orders(table: &TableData, is_row: bool) -> Vec<(&str, &str)> {
+    if is_row {
+        table
+            .rows
+            .iter()
+            .map(|r| (r.row_id.as_str(), r.order.as_str()))
+            .collect()
+    } else {
+        table
+            .columns
+            .iter()
+            .map(|c| (c.column_id.as_str(), c.order.as_str()))
+            .collect()
     }
 }
 
@@ -702,6 +726,71 @@ mod tests {
             );
             assert!(crate::fractional_index::validate_order_key(&pair[0].order).is_ok());
             assert!(crate::fractional_index::validate_order_key(&pair[1].order).is_ok());
+        }
+    }
+
+    #[test]
+    fn move_table_axis_to_writes_one_order_per_real_move_and_undoes_in_one_step() {
+        let ids = |page: &PageDocSession, is_row: bool| -> Vec<String> {
+            let table = page.read_table_block("tbl").unwrap().unwrap();
+            if is_row {
+                table.rows.into_iter().map(|r| r.row_id).collect()
+            } else {
+                table.columns.into_iter().map(|c| c.column_id).collect()
+            }
+        };
+        for (is_row, axis, gap, expected) in [
+            (true, "row-0", 3, Some(["row-1", "row-2", "row-0", "row-3"])),
+            (true, "row-3", 0, Some(["row-3", "row-0", "row-1", "row-2"])),
+            (true, "row-1", 4, Some(["row-0", "row-2", "row-3", "row-1"])),
+            (
+                false,
+                "col-2",
+                1,
+                Some(["col-0", "col-2", "col-1", "col-3"]),
+            ),
+            (true, "row-1", 1, None),
+            (true, "row-1", 2, None),
+            (false, "col-0", 5, None),
+            (false, "missing", 0, None),
+        ] {
+            let mut page = PageDocSession::new("p-move", 7).unwrap();
+            page.add_block("page", BlockSpec::Page { title: "T".into() }, None, None, 1)
+                .unwrap();
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("page"),
+                None,
+                2,
+            )
+            .unwrap();
+            let rows = (0..4)
+                .map(|r| (0..4).map(|c| format!("{r}{c}")).collect())
+                .collect();
+            page.add_block("tbl", BlockSpec::Table { rows }, Some("note"), None, 3)
+                .unwrap();
+            page.stop_capturing().unwrap();
+            let before = page.read_table_block("tbl").unwrap().unwrap();
+            let commit = page
+                .move_table_axis_to("tbl", is_row, axis, gap, 10)
+                .unwrap();
+            let case = format!("{axis} -> {gap}");
+            let Some(expected) = expected else {
+                assert!(commit.is_none(), "{case}: zero writes");
+                assert_eq!(page.read_table_block("tbl").unwrap().unwrap(), before);
+                continue;
+            };
+            assert!(commit.is_some(), "{case}");
+            assert_eq!(ids(&page, is_row), expected, "{case}");
+            let after = page.read_table_block("tbl").unwrap().unwrap();
+            assert_eq!(after.cells, before.cells, "{case}: cells follow their ids");
+            page.undo().unwrap();
+            assert_eq!(
+                page.read_table_block("tbl").unwrap().unwrap(),
+                before,
+                "{case}: one undo step"
+            );
         }
     }
 }

@@ -29,6 +29,22 @@ pub struct TableColResizeDrag {
     pub preview_width: f32,
 }
 
+/// Press on a Simple Table three-dot axis pill. A release within 10 px opens the axis menu;
+/// further movement drags the row or column to the gap under the pointer (BlockSuite
+/// `rowDrag` / `columnDrag`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableAxisDrag {
+    pub axis: TableAxisMenu,
+    /// Visible index of the dragged row or column.
+    pub source: usize,
+    pub start_screen: (f32, f32),
+    pub pointer_screen: (f32, f32),
+    /// Whether the pointer has moved more than 10 px along the axis.
+    pub active: bool,
+    /// Gap (`0..=len`) the release moves the axis into; `None` keeps it in place.
+    pub drop_gap: Option<usize>,
+}
+
 /// Kind of Simple Table hover add-bar drag (right bar = columns, bottom bar = rows, corner = both).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableAddDragKind {
@@ -101,6 +117,7 @@ pub struct InlineTableCell {
     pub drag_mode: TableCellDragMode,
     pub axis_menu: Option<TableAxisMenu>,
     pub col_resize_drag: Option<TableColResizeDrag>,
+    pub axis_drag: Option<TableAxisDrag>,
 }
 
 impl Deref for InlineTableCell {
@@ -136,6 +153,7 @@ impl InlineTableCell {
             drag_mode: TableCellDragMode::Character,
             axis_menu: None,
             col_resize_drag: None,
+            axis_drag: None,
         }
     }
 }

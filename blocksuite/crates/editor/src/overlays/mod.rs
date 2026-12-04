@@ -125,8 +125,8 @@ pub use slash::{
     slash_rows_for_entries, slash_rows_for_query, slash_submenu_items, slash_surface_refs,
 };
 pub use table_cell::{
-    InlineTableCell, TableAddDrag, TableAddDragKind, TableAxisMenu, TableCellDragMode,
-    TableColResizeDrag, TableHoverState,
+    InlineTableCell, TableAddDrag, TableAddDragKind, TableAxisDrag, TableAxisMenu,
+    TableCellDragMode, TableColResizeDrag, TableHoverState,
 };
 pub use toolbar::{
     ActiveSelection, FormatAction, FormatMoreAction, LinkBar, LinkEditField, MarkState,

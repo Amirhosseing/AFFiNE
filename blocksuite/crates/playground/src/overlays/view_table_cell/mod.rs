@@ -1,6 +1,7 @@
 //! In-place live `Y.Text` editing glue for `affine:table` cells on [`PlaygroundView`].
 
 mod area;
+mod axis_drag;
 mod navigation;
 mod paint;
 mod pointer;

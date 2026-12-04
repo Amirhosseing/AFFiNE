@@ -21,6 +21,9 @@ impl PlaygroundView {
             return false;
         };
         let key = e.keystroke.key.as_str();
+        if key == "escape" && self.cancel_table_axis_drag(cx) {
+            return true;
+        }
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
         if composing || (e.prefer_character_input && key != "escape") {
