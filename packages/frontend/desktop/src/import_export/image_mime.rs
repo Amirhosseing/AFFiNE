@@ -41,7 +41,22 @@ fn is_avif(bytes: &[u8]) -> bool {
             return false;
         };
         match header.kind {
-            b"meta" => has_meta |= header.payload.len() > 4,
+            b"meta" => {
+                let Some(mut children) = header.payload.get(4..) else {
+                    return false;
+                };
+                if children.is_empty() {
+                    return false;
+                }
+                while !children.is_empty() {
+                    let Some((child, tail)) = BoxHeader::read(children) else {
+                        return false;
+                    };
+                    has_media_data |= child.kind == b"idat" && !child.payload.is_empty();
+                    children = tail;
+                }
+                has_meta = true;
+            }
             b"mdat" => has_media_data |= !header.payload.is_empty(),
             _ => {}
         }
@@ -113,5 +128,51 @@ mod tests {
             sniff(&[ftyp, META, b"\0\0\0\0mdat\x01"].concat()),
             Some("image/avif")
         );
+    }
+
+    #[test]
+    fn avif_requires_complete_meta_children_and_nonempty_item_data() {
+        let ftyp = b"\0\0\0\x10ftypavif\0\0\0\0".as_slice();
+        let mdat = b"\0\0\0\x09mdat\x01".as_slice();
+        for (name, meta, after_meta, expected) in [
+            (
+                "empty item data",
+                b"\0\0\0\x14meta\0\0\0\0\0\0\0\x08idat".as_slice(),
+                b"".as_slice(),
+                None,
+            ),
+            (
+                "truncated child after item data",
+                b"\0\0\0\x1dmeta\0\0\0\0\0\0\0\x09idat\x01\0\0\0\x09free",
+                mdat,
+                None,
+            ),
+            (
+                "trailing byte",
+                b"\0\0\0\x16meta\0\0\0\0\0\0\0\x09idat\x01\xff",
+                mdat,
+                None,
+            ),
+            ("short FullBox header", b"\0\0\0\x0bmeta\0\0\0", mdat, None),
+            ("no children", b"\0\0\0\x0cmeta\0\0\0\0", mdat, None),
+            (
+                "item data extends to the end of meta",
+                b"\0\0\0\x15meta\0\0\0\0\0\0\0\0idat\x01",
+                b"\0\0\0\x08free",
+                Some("image/avif"),
+            ),
+            (
+                "empty item data ends before the next top-level box",
+                b"\0\0\0\x14meta\0\0\0\0\0\0\0\0idat",
+                b"\0\0\0\x08free",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                sniff(&[ftyp, meta, after_meta].concat()),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

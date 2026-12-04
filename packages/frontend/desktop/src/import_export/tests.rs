@@ -271,14 +271,22 @@ fn visual_exports_embed_avif_and_report_unsupported_images() -> Result<()> {
     let entry = store.get_doc(&id).context("Document with a swatch")?;
     let space = &store.active_workspace().id;
 
-    // A 16 by 16 red AVIF image.
-    let avif = base64::decode(concat!(
-        "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscg",
-        "AAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAAB",
-        "AAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAdAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQ",
-        "IAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAQAAAA",
-        "EAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2",
-        "lwbWEAAAAAAAAAAQABBAECgwQAAAAlbWRhdAoGGAz/2wCAMhMYAAAAUAAAAACpjmy2qrHGtoVA",
+    // The same 100 by 100 red image with an mdat or a meta/idat payload.
+    let mdat = base64::decode(concat!(
+        "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAANZtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABw",
+        "aWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAAA+gABAAAAAAAAADkAAAAjaWlu",
+        "ZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAVmlwcnAAAAA4aXBj",
+        "bwAAAAxhdjFDgUBsAAAAABRpc3BlAAAAAAAAAGQAAABkAAAAEHBpeGkAAAAAAwwMDAAAABZpcG1h",
+        "AAAAAAAAAAEAAQOBAgMAAABBbWRhdBIACgpYGbHja0BDQbhAMikSUeHhiGJpppmgBUDPzAxgvgqC",
+        "6HbhczE4Sq54fOFcbaMRog1YRW9b9Q==",
+    ))?;
+    let idat = base64::decode(concat!(
+        "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAARVtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABw",
+        "aWN0AAAAAAAAAAAAAAAAAAAAACBpbG9jAQAAAEQAAAEAAQABAAAAAQAAAAAAAAA5AAAAI2lpbmYA",
+        "AAAAAAEAAAAVaW5mZQIAAAAAAQAAYXYwMQAAAAAOcGl0bQAAAAAAAQAAAFZpcHJwAAAAOGlwY28A",
+        "AAAMYXYxQ4FAbAAAAAAUaXNwZQAAAAAAAABkAAAAZAAAABBwaXhpAAAAAAMMDAwAAAAWaXBtYQAA",
+        "AAAAAAABAAEDgQIDAAAAQWlkYXQSAAoKWBmx42tAQ0G4QDIpElHh4YhiaaaZoAVAz8wMYL4Kguh2",
+        "4XMxOEqueHzhXG2jEaINWEVvW/U=",
     ))?;
     // A 16 by 16 AVIF sequence with two frames.
     let avis = base64::decode(concat!(
@@ -302,13 +310,17 @@ fn visual_exports_embed_avif_and_report_unsupported_images() -> Result<()> {
         "AAAUAAAAFHN0Y28AAAAAAAAAAQAAA+gAAAA+bWRhdAoKAAAAAZ/5tfMAgDIUEADAAAACgAAAAKmO",
         "bLaqsca2hUAyEjADwIAAAAbAAAACgAAAgAB2kA==",
     ))?;
+    let samples = [("mdat", &mdat), ("meta/idat", &idat), ("avis", &avis)];
+    for (storage, sample) in samples {
+        assert_eq!(image_mime::sniff(sample), Some("image/avif"), "{storage}");
+    }
     let mut images = playground::room_client::BlobMap::default();
     let vector_image = concat!("<", "svg xmlns='http://www.w3.org/2000/svg'/>");
-    for format in [
-        ExportFormat::Html,
-        ExportFormat::Png,
-        ExportFormat::Print,
-        ExportFormat::Pdf,
+    for (name, format) in [
+        ("HTML", ExportFormat::Html),
+        ("PNG", ExportFormat::Png),
+        ("Print", ExportFormat::Print),
+        ("PDF", ExportFormat::Pdf),
     ] {
         let render = |images: &playground::room_client::BlobMap| {
             export(
@@ -323,9 +335,11 @@ fn visual_exports_embed_avif_and_report_unsupported_images() -> Result<()> {
         images.remove("swatch");
         let missing = String::from_utf8(render(&images)?.bytes)?;
         assert!(!missing.contains("<img"));
-        for sample in [&avif, &avis] {
+        for (storage, sample) in samples {
             images.insert("swatch".into(), Arc::new(sample.clone()));
-            let html = String::from_utf8(render(&images)?.bytes)?;
+            let output =
+                render(&images).with_context(|| format!("{name} export with {storage}"))?;
+            let html = String::from_utf8(output.bytes)?;
             let (_, tail) = html
                 .split_once(r#"<img alt="" width="16" height="16" src="data:image/avif;base64,"#)
                 .context("Uncaptioned AVIF image")?;
@@ -339,8 +353,8 @@ fn visual_exports_embed_avif_and_report_unsupported_images() -> Result<()> {
             vector_image.as_bytes(),
             b"\0\0\0\x0cftypavis",
             b"\0\0\0\x0dftypavif\0",
-            &avif[..31],
-            &avif[..32],
+            &mdat[..27],
+            &mdat[..28],
         ] {
             images.insert("swatch".into(), Arc::new(unsupported.to_vec()));
             let Err(error) = render(&images) else {
