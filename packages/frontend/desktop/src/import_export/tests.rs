@@ -6,10 +6,10 @@ use ui_tokens::ThemeMode;
 use super::*;
 use crate::{DesktopAppState, StoredWorkspaces, doc_store::SessionWriter};
 
-const TIME: i64 = 1_764_500_000_000;
-const TODAY: &str = "2026-12-02";
+pub(super) const TIME: i64 = 1_764_500_000_000;
+pub(super) const TODAY: &str = "2026-12-02";
 
-fn file(name: &str, text: &str) -> SourceFile {
+pub(super) fn file(name: &str, text: &str) -> SourceFile {
     SourceFile {
         name: name.into(),
         bytes: text.as_bytes().to_vec(),
@@ -243,6 +243,116 @@ fn visual_exports_embed_uncaptioned_images_with_the_original_pixels() -> Result<
 }
 
 #[test]
+fn visual_exports_embed_avif_and_report_unsupported_images() -> Result<()> {
+    let mut store = DesktopDocStore::seed_showcase(TODAY);
+    let id = ImportedDoc::read(
+        ImportFormat::Markdown,
+        file("Palette.md", "# Palette"),
+        TIME,
+    )?
+    .install(&mut store, TIME)?;
+    let entry = store.get_doc(&id).context("Document")?;
+    let mut edit = PageDocSession::new(&id, 285)?;
+    edit.apply_remote_update_v1(&entry.session.encode_update_v1()?)?;
+    edit.add_block(
+        "swatch",
+        BlockSpec::Image {
+            source_id: "swatch".into(),
+            caption: String::new(),
+            width: 16.0,
+            height: 16.0,
+            xywh: None,
+        },
+        Some(&entry.note_id),
+        None,
+        TIME as u64,
+    )?;
+    assert!(store.apply_remote_doc_update(&id, &edit.encode_update_v1()?));
+    let entry = store.get_doc(&id).context("Document with a swatch")?;
+    let space = &store.active_workspace().id;
+
+    // A 16 by 16 red AVIF image.
+    let avif = base64::decode(concat!(
+        "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAAAAAvaGRscg",
+        "AAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAAAAAB",
+        "AAAAHmlsb2MAAAAARAAAAQABAAAAAQAAASEAAAAdAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQ",
+        "IAAAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAQAAAA",
+        "EAAAABBwaXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2",
+        "lwbWEAAAAAAAAAAQABBAECgwQAAAAlbWRhdAoGGAz/2wCAMhMYAAAAUAAAAACpjmy2qrHGtoVA",
+    ))?;
+    // A 16 by 16 AVIF sequence with two frames.
+    let avis = base64::decode(concat!(
+        "AAAALGZ0eXBhdmlzAAAAAGF2aXNhdmlmbXNmMWlzbzhtaWYxbWlhZk1BMUIAAAD5bWV0YQAAAAAA",
+        "AAAvaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAFBpY3R1cmVIYW5kbGVyAAAAAA5waXRtAAAA",
+        "AAABAAAAHmlsb2MAAAAARAAAAQABAAAAAQAAA+gAAAAiAAAAKGlpbmYAAAAAAAEAAAAaaW5mZQIA",
+        "AAAAAQAAYXYwMUNvbG9yAAAAAGppcHJwAAAAS2lwY28AAAAUaXNwZQAAAAAAAAAQAAAAEAAAABBw",
+        "aXhpAAAAAAMICAgAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAgACAAIAAAAAF2lwbWEAAAAAAAAA",
+        "AQABBAECgwQAAAK7bW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAA",
+        "AAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAgAAAkd0cmFrAAAAaHRraGQBAAADAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAf///",
+        "//////8AAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAA",
+        "ABAAAAAQAAAAAAAkZWR0cwAAABxlbHN0AAAAAQAAAAEAAAPoAAAAAAABAAAAAAGzbWRpYQAAACBt",
+        "ZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAAL2hkbHIAAAAAAAAAAHBpY3QAAAAAAAAAAAAA",
+        "AABQaWN0dXJlSGFuZGxlcgAAAAFcbWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAc",
+        "ZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABHHN0YmwAAACcc3RzZAAAAAAAAAABAAAAjGF2MDEA",
+        "AAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAEAAQAEgAAABIAAAAAAAAAAEYTGF2YzYxLjE5LjEwMSBs",
+        "aWJhb20tYXYxAAAAAAAAAAAY//8AAAAMYXYxQ4EADAAAAAAKZmllbAEAAAAAEHBhc3AAAAABAAAA",
+        "AQAAABBjY3N0AAAAAHwAAAAAAAAYc3R0cwAAAAAAAAABAAAAAgAAIAAAAAAUc3RzcwAAAAAAAAAB",
+        "AAAAAQAAABxzdHNjAAAAAAAAAAEAAAABAAAAAgAAAAEAAAAcc3RzegAAAAAAAAAAAAAAAgAAACIA",
+        "AAAUAAAAFHN0Y28AAAAAAAAAAQAAA+gAAAA+bWRhdAoKAAAAAZ/5tfMAgDIUEADAAAACgAAAAKmO",
+        "bLaqsca2hUAyEjADwIAAAAbAAAACgAAAgAB2kA==",
+    ))?;
+    let mut images = playground::room_client::BlobMap::default();
+    let vector_image = concat!("<", "svg xmlns='http://www.w3.org/2000/svg'/>");
+    for format in [
+        ExportFormat::Html,
+        ExportFormat::Png,
+        ExportFormat::Print,
+        ExportFormat::Pdf,
+    ] {
+        let render = |images: &playground::room_client::BlobMap| {
+            export(
+                entry,
+                format,
+                &store,
+                "https://app.affine.pro",
+                space,
+                Some(images),
+            )
+        };
+        images.remove("swatch");
+        let missing = String::from_utf8(render(&images)?.bytes)?;
+        assert!(!missing.contains("<img"));
+        for sample in [&avif, &avis] {
+            images.insert("swatch".into(), Arc::new(sample.clone()));
+            let html = String::from_utf8(render(&images)?.bytes)?;
+            let (_, tail) = html
+                .split_once(r#"<img alt="" width="16" height="16" src="data:image/avif;base64,"#)
+                .context("Uncaptioned AVIF image")?;
+            let (data, _) = tail.split_once('"').context("End of image source")?;
+            assert_eq!(base64::decode(data)?, *sample);
+            assert!(!html.contains("<figcaption>"));
+        }
+
+        for unsupported in [
+            b"unknown format".as_slice(),
+            vector_image.as_bytes(),
+            b"\0\0\0\x0cftypavis",
+            b"\0\0\0\x0dftypavif\0",
+            &avif[..31],
+            &avif[..32],
+        ] {
+            images.insert("swatch".into(), Arc::new(unsupported.to_vec()));
+            let Err(error) = render(&images) else {
+                bail!("Visual export accepted an unsupported image format.");
+            };
+            assert!(error.to_string().contains("unsupported image format"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_payload_reads_base64_and_legacy_arrays_under_the_file_limit() -> Result<()> {
     let snapshot = Snapshot {
         version: 1,
@@ -411,9 +521,9 @@ fn markdown_roundtrip_keeps_punctuation_emphasis_and_link_targets() -> Result<()
 }
 
 #[test]
-fn markdown_roundtrip_keeps_nested_lists_and_long_code_fences() -> Result<()> {
+fn markdown_roundtrip_keeps_list_continuations_children_and_long_code_fences() -> Result<()> {
     let mut store = DesktopDocStore::seed_showcase(TODAY);
-    let original = "# Notes\n\n- Parent\n    1. Child\n        - [x] Grandchild\n- Sibling\n\n````markdown\nExample:\n```rust\nfn main() {}\n```\n````\n\n~~~text\nTilde fence\n~~~\n";
+    let original = "# Notes\n\n- Parent  \n  \\# continuation\n    1. Child\n        - [x] Grandchild\n- Sibling\n\n````markdown\nExample:\n```rust\nfn main() {}\n```\n````\n\n~~~text\nTilde fence\n~~~\n";
     let first = ImportedDoc::read(ImportFormat::Markdown, file("Notes.md", original), TIME)?
         .install(&mut store, TIME)?;
     let entry = store.get_doc(&first).context("First import")?;
@@ -426,7 +536,7 @@ fn markdown_roundtrip_keeps_nested_lists_and_long_code_fences() -> Result<()> {
         None,
     )?;
     let text = std::str::from_utf8(&md.bytes)?;
-    assert!(text.contains("- Parent\n  1. Child\n     - [x] Grandchild"));
+    assert!(text.contains("- Parent  \n  \\# continuation\n  1. Child\n     - [x] Grandchild"));
     assert!(text.contains("````markdown\nExample:\n```rust\nfn main() {}\n```\n````"));
     let second = ImportedDoc::read(
         ImportFormat::Markdown,
@@ -440,9 +550,11 @@ fn markdown_roundtrip_keeps_nested_lists_and_long_code_fences() -> Result<()> {
     for id in [first, second] {
         let entry = store.get_doc(&id).context("Imported entry")?;
         let root = entry.snapshot.root.as_ref().context("Root")?;
-        let parent = root.walk().find(|block| matches!(&block.content, BlockContent::List { text, .. } if text.plain == "Parent")).context("Parent")?;
+        let parent = root.walk().find(|block| matches!(&block.content, BlockContent::List { text, .. } if text.plain == "Parent\n# continuation")).context("Parent")?;
         let child = parent.children.first().context("Child")?;
         let grandchild = child.children.first().context("Grandchild")?;
+        assert_eq!(parent.children.len(), 1);
+        assert_eq!(child.children.len(), 1);
         use blocksuite_playground_doc::schema::ListType;
         assert!(
             matches!(&child.content, BlockContent::List { kind: ListType::Numbered, text, .. } if text.plain == "Child")
