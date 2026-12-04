@@ -3,6 +3,7 @@ mod html;
 mod html_entities;
 pub mod markdown;
 pub mod sanitize;
+mod table_html;
 
 use std::collections::BTreeMap;
 
@@ -109,6 +110,13 @@ pub(super) fn callout_slice_block(
         props,
         children,
     }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn text_value(delta: &[TextDeltaOp]) -> Value {
@@ -604,7 +612,7 @@ pub fn read_table_area(item: &ClipboardItem) -> Option<Vec<Vec<String>>> {
     let html_text = item
         .metadata()
         .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
-        .and_then(|metadata| html::first_html_table_rows(metadata["text/html"].as_str()?))
+        .and_then(|metadata| table_html::first_html_table_rows(metadata["text/html"].as_str()?))
         .map(|rows| table_area_tsv(&rows));
     let text = html_text.or_else(|| item.text())?;
     let rows: Vec<Vec<_>> = text
@@ -628,7 +636,7 @@ fn table_area_tsv(rows: &[Vec<String>]) -> String {
 
 pub fn write_table_area(rows: &[Vec<String>], _cx: &mut ui::App) {
     let plain = table_area_tsv(rows);
-    let html = html::table_area_html(rows);
+    let html = table_html::table_area_html(rows);
     #[cfg(target_family = "wasm")]
     browser::write_table_area(&plain, &html);
     #[cfg(not(target_family = "wasm"))]
@@ -692,6 +700,37 @@ pub fn read_slice(item: &ClipboardItem) -> Option<(Slice, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn textarea_paste_normalizes_line_feeds_in_table_rows() {
+        let cases = [
+            (
+                "<table><tr><td>before<textarea>&#10;note</textarea>after</td><td>last</table>",
+                vec![vec!["beforenoteafter", "last"]],
+            ),
+            (
+                concat!(
+                    "<table><tr><td>outer<table><tr><td>before<textarea>&#10;note</textarea>",
+                    "after</td></tr></table>end</td><td>last</table>",
+                ),
+                vec![
+                    vec!["outerbeforenoteafterend", "beforenoteafter", "last"],
+                    vec!["beforenoteafter"],
+                ],
+            ),
+            (
+                "<table><tr><td>before<textarea>\r\nX\r\nY\rZ</textarea>after</td><td>last</table>",
+                vec![vec!["beforeX"], vec!["Y"], vec!["Zafter", "last"]],
+            ),
+        ];
+        for (html, expected) in cases {
+            let item = ClipboardItem::new_string_with_json_metadata(
+                String::new(),
+                json!({"text/html": html}),
+            );
+            assert_eq!(read_table_area(&item).expect("table area"), expected);
+        }
+    }
 
     #[test]
     fn html_only_clipboard_restores_inline_page_reference_and_label() {

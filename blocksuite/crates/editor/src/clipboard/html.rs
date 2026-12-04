@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write};
 
 use serde_json::json;
 use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use super::{
-    BlockSpec, ListType, ParagraphType, Slice, SliceBlock,
+    BlockSpec, ListType, ParagraphType, Slice, SliceBlock, escape,
     sanitize::{decode_html_entities, sanitize_url, split_html_tag, strip_dangerous_html},
+    table_html::TableBlock,
     text_value,
 };
 
@@ -61,21 +62,14 @@ pub(super) fn blocks_html(blocks: &[SliceBlock]) -> String {
     let mut i = 0;
     while i < blocks.len() {
         if let Some(tag) = list_container_tag(&blocks[i]) {
-            out.push('<');
-            out.push_str(tag);
-            out.push('>');
+            let _ = write!(out, "<{tag}>");
             while i < blocks.len() && list_container_tag(&blocks[i]) == Some(tag) {
                 let inner = inline_delta_html(&blocks[i]);
                 let children = blocks_html(&blocks[i].children);
-                out.push_str("<li>");
-                out.push_str(&inner);
-                out.push_str(&children);
-                out.push_str("</li>");
+                let _ = write!(out, "<li>{inner}{children}</li>");
                 i += 1;
             }
-            out.push_str("</");
-            out.push_str(tag);
-            out.push('>');
+            let _ = write!(out, "</{tag}>");
             continue;
         }
         let block = &blocks[i];
@@ -100,83 +94,6 @@ pub(super) fn blocks_html(blocks: &[SliceBlock]) -> String {
         i += 1;
     }
     out
-}
-
-pub(super) fn table_area_html(rows: &[Vec<String>]) -> String {
-    let mut html = String::from("<table style=\"border-collapse: collapse;\"><tbody>");
-    for row in rows {
-        html.push_str("<tr>");
-        for cell in row {
-            html.push_str(concat!(
-                "<td style=\"border: 1px solid var(--affine-border-color); ",
-                "padding: 8px 12px; min-width: 120px; min-height: 22px;\">"
-            ));
-            html.push_str(&escape(cell));
-            html.push_str("</td>");
-        }
-        html.push_str("</tr>");
-    }
-    html.push_str("</tbody></table>");
-    html
-}
-
-pub(super) fn first_html_table_rows(raw_html: &str) -> Option<Vec<Vec<String>>> {
-    let cleaned = strip_dangerous_html(raw_html);
-    let mut html = cleaned.as_str();
-    let mut inside = false;
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut cell: Option<String> = None;
-    while !html.is_empty() {
-        if let Some((head, rest)) = html.strip_prefix('<').and_then(split_html_tag) {
-            html = rest;
-            let close = head.starts_with('/');
-            let name = head.trim_start_matches('/').trim().trim_end_matches('/');
-            let name = name.split_whitespace().next().unwrap_or_default();
-            let name = name.to_ascii_lowercase();
-            if !inside {
-                inside = name == "table" && !close;
-                continue;
-            }
-            if matches!(name.as_str(), "td" | "th" | "tr" | "table")
-                && let Some(text) = cell.take()
-            {
-                row.push(text.trim().to_owned());
-            }
-            match name.as_str() {
-                "td" | "th" if !close => cell = Some(String::new()),
-                "tr" | "table" if !row.is_empty() => rows.push(std::mem::take(&mut row)),
-                _ => {}
-            }
-            if name == "table" && close {
-                break;
-            }
-        } else {
-            let len = html.find('<').filter(|&n| n > 0).unwrap_or_else(|| {
-                html.strip_prefix('<')
-                    .and_then(|tail| tail.find('<'))
-                    .map_or(html.len(), |n| n + 1)
-            });
-            if let Some(text) = cell.as_mut() {
-                text.push_str(&decode_html_entities(&html[..len]));
-            }
-            html = &html[len..];
-        }
-    }
-    if let Some(text) = cell.take() {
-        row.push(text.trim().to_owned());
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    (!rows.is_empty()).then_some(rows)
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn unescape(s: &str) -> String {
@@ -369,10 +286,7 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
     let mut marks: Vec<(String, Any)> = Vec::new();
     let mut lists = Vec::new();
     let mut pre = false;
-    let mut in_table = false;
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_cell: Option<String> = None;
+    let mut table = TableBlock::default();
     let finalize_current = |current: &mut Option<SliceBlock>, delta: &mut Vec<TextDeltaOp>| {
         let block = current.take().map(|mut b| {
             if !matches!(
@@ -403,12 +317,11 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
         }
     };
     while !html.is_empty() {
-        if !html.starts_with('<') {
-            let len = html.find('<').unwrap_or(html.len());
-            let raw = &html[..len];
-            html = &html[len..];
-            if let Some(cell) = current_cell.as_mut() {
-                cell.push_str(&decode_html_entities(raw));
+        let Some((head, rest)) = html.strip_prefix('<').and_then(split_html_tag) else {
+            let len = html.find('<').unwrap_or(html.len()).max(1);
+            let (raw, rest) = html.split_at(len);
+            html = rest;
+            if table.push_text(raw) {
                 continue;
             }
             if raw.trim().is_empty()
@@ -426,83 +339,23 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                     .then(|| marks.iter().cloned().collect::<TextAttributes>()),
             });
             continue;
-        }
-        let Some((head, rest)) = split_html_tag(&html[1..]) else {
-            html = &html[1..];
-            if let Some(cell) = current_cell.as_mut() {
-                cell.push('<');
-            } else {
-                current.get_or_insert_with(|| SliceBlock::plain_block("", blocks.len()));
-                delta.push(TextDeltaOp::Insert {
-                    insert: TextInsert::Text("<".into()),
-                    format: (!marks.is_empty())
-                        .then(|| marks.iter().cloned().collect::<TextAttributes>()),
-                });
-            }
-            continue;
         };
         html = rest;
         let close = head.starts_with('/');
         let head = head.trim_start_matches('/').trim().trim_end_matches('/');
         let (tag, attrs) = head.split_once(char::is_whitespace).unwrap_or((head, ""));
         let tag = tag.to_ascii_lowercase();
+        if tag == "table" {
+            flush(&mut current, &mut delta, &mut li_stack, &mut blocks);
+            if let Some(block) = table.boundary(close, blocks.len()) {
+                push_finished(block, &mut li_stack, &mut blocks);
+            }
+            continue;
+        }
+        if table.read_tag(&tag, close) {
+            continue;
+        }
         match tag.as_str() {
-            "table" => {
-                flush(&mut current, &mut delta, &mut li_stack, &mut blocks);
-                if close {
-                    in_table = false;
-                    if !table_rows.is_empty() {
-                        let rows = table_rows
-                            .drain(..)
-                            .map(|row| {
-                                row.into_iter()
-                                    .map(|cell| {
-                                        vec![TextDeltaOp::Insert {
-                                            insert: TextInsert::Text(cell.trim().to_string()),
-                                            format: None,
-                                        }]
-                                    })
-                                    .collect()
-                            })
-                            .collect();
-                        push_finished(
-                            super::table_slice_block(rows, blocks.len()),
-                            &mut li_stack,
-                            &mut blocks,
-                        );
-                    }
-                } else {
-                    in_table = true;
-                    table_rows.clear();
-                }
-            }
-            "tr" if in_table => {
-                if close {
-                    if !current_row.is_empty() {
-                        table_rows.push(std::mem::take(&mut current_row));
-                    }
-                } else {
-                    current_row.clear();
-                }
-            }
-            "td" | "th" if in_table => {
-                if close {
-                    if let Some(cell) = current_cell.take() {
-                        current_row.push(cell);
-                    }
-                } else {
-                    current_cell = Some(String::new());
-                }
-            }
-            "p" | "div" | "br" if in_table && current_cell.is_some() => {
-                if (tag == "br" || close)
-                    && let Some(cell) = current_cell.as_mut()
-                    && !cell.is_empty()
-                    && !cell.ends_with(' ')
-                {
-                    cell.push(' ');
-                }
-            }
             "input" if !close => {
                 if let Some(cur) = current.as_mut()
                     && cur.flavour == "affine:list"
@@ -526,43 +379,38 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                 }
                 if current.is_some() {
                     if lists.len() > li_stack.len() + 1 {
-                        if let Some(parent_li) = finalize_current(&mut current, &mut delta) {
-                            li_stack.push(parent_li);
-                        }
+                        li_stack.extend(finalize_current(&mut current, &mut delta));
                     } else {
                         flush(&mut current, &mut delta, &mut li_stack, &mut blocks);
                     }
                 }
                 let mut b = SliceBlock::plain_block("", blocks.len());
                 b.flavour = "affine:list".into();
-                b.props.insert(
-                    "type".into(),
-                    json!(if lists.last() == Some(&true) {
-                        "numbered"
-                    } else {
-                        "bulleted"
-                    }),
-                );
+                let list_type = if lists.last() == Some(&true) {
+                    "numbered"
+                } else {
+                    "bulleted"
+                };
+                b.props.insert("type".into(), json!(list_type));
                 current = Some(b);
             }
             "p" | "div" | "aside" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre"
             | "blockquote" | "hr" => {
-                if tag == "p" {
-                    if close && in_li_p {
-                        in_li_p = false;
+                if tag == "p" && close && in_li_p {
+                    in_li_p = false;
+                    continue;
+                }
+                if tag == "p"
+                    && !close
+                    && current.as_ref().is_some_and(|b| b.flavour == "affine:list")
+                {
+                    if !li_has_p && delta_is_whitespace_only(&delta) {
+                        delta.clear();
+                        li_has_p = true;
+                        in_li_p = true;
                         continue;
                     }
-                    if !close && current.as_ref().is_some_and(|b| b.flavour == "affine:list") {
-                        if !li_has_p && delta_is_whitespace_only(&delta) {
-                            delta.clear();
-                            li_has_p = true;
-                            in_li_p = true;
-                            continue;
-                        }
-                        if let Some(parent_li) = finalize_current(&mut current, &mut delta) {
-                            li_stack.push(parent_li);
-                        }
-                    }
+                    li_stack.extend(finalize_current(&mut current, &mut delta));
                 }
                 if tag == "div"
                     && !close
@@ -600,13 +448,7 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                     }
                     "hr" => b.flavour = "affine:divider".into(),
                     "aside" => {
-                        b = super::callout_slice_block(
-                            "\u{1F4A1}",
-                            "grey",
-                            &[],
-                            Vec::new(),
-                            blocks.len(),
-                        );
+                        b = super::callout_slice_block("💡", "grey", &[], Vec::new(), blocks.len())
                     }
                     "blockquote" => {
                         b.props.insert("type".into(), json!("quote"));
@@ -619,8 +461,12 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                 current = Some(b);
             }
             "ol" | "ul" => {
-                if close {
+                if !close && current.as_ref().is_some_and(|b| b.flavour == "affine:list") {
+                    li_stack.extend(finalize_current(&mut current, &mut delta));
+                } else {
                     flush(&mut current, &mut delta, &mut li_stack, &mut blocks);
+                }
+                if close {
                     lists.pop();
                     while li_stack.len() > lists.len() {
                         if let Some(done_li) = li_stack.pop() {
@@ -628,13 +474,6 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                         }
                     }
                 } else {
-                    if current.as_ref().is_some_and(|b| b.flavour == "affine:list") {
-                        if let Some(parent_li) = finalize_current(&mut current, &mut delta) {
-                            li_stack.push(parent_li);
-                        }
-                    } else {
-                        flush(&mut current, &mut delta, &mut li_stack, &mut blocks);
-                    }
                     lists.push(tag == "ol");
                 }
             }
