@@ -673,6 +673,16 @@ impl SqliteDocStorage {
             .collect()
     }
 
+    /// List every document ID present in `snapshots`, `updates`, or `clocks`.
+    pub async fn list_doc_ids(&self) -> StoreResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT doc_id FROM snapshots UNION SELECT doc_id FROM updates UNION SELECT doc_id FROM clocks ORDER BY doc_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|r| Ok(r.try_get("doc_id")?)).collect()
+    }
+
     /// Fetch the clock row for a single document.
     pub async fn get_doc_clock(&self, doc_id: &str) -> StoreResult<Option<DocClock>> {
         let row = sqlx::query("SELECT doc_id, timestamp FROM clocks WHERE doc_id = ?")

@@ -1413,3 +1413,58 @@ void test('desktop group URLs round-trip with one target and drop document selec
     );
   }
 });
+
+void test('openDesktopStore rejects unregistered workspaces while lazily opening registered workspaces with env', async t => {
+  const indexedDB = createMemoryIdbFactory();
+  const storageMap = new Map();
+  const openedNames = [];
+  const trackedIdb = {
+    open(name, version) {
+      openedNames.push(name);
+      return indexedDB.open(name, version);
+    },
+  };
+  const errors = [];
+  t.mock.method(console, 'error', (_msg, err) => {
+    errors.push(err?.message ?? String(_msg));
+  });
+  const env = {
+    indexedDB: trackedIdb,
+    BroadcastChannel: createBroadcastBus(),
+    localStorage: {
+      getItem: key => storageMap.get(key) ?? null,
+      setItem: (key, value) => storageMap.set(key, value),
+    },
+  };
+  const store = await openDesktopStore(['ws-initial'], env);
+
+  store.pushUpdate('ws-unregistered', 'doc-1', Uint8Array.of(9));
+  await store.flush();
+  await store.seeded;
+  assert.ok(
+    errors.some(msg =>
+      msg.includes('Unknown desktop workspace ws-unregistered')
+    )
+  );
+  assert.ok(!openedNames.includes('local:workspace:ws-unregistered'));
+
+  storageMap.set(
+    'affine.desktop.workspaceRegistry',
+    JSON.stringify([{ id: 'ws-registry', name: 'Registry', cloud: false }])
+  );
+  store.pushUpdate('ws-registry', 'root', Uint8Array.of(1, 2));
+  store.registerWorkspace('ws-explicit');
+  store.pushUpdate('ws-explicit', 'root', Uint8Array.of(3, 4));
+  await store.flush();
+
+  const cold = await openDesktopStore(
+    ['ws-initial', 'ws-registry', 'ws-explicit'],
+    { indexedDB }
+  );
+  assert.deepEqual(cold.docFrames('ws-registry', 'root'), [
+    Uint8Array.of(1, 2),
+  ]);
+  assert.deepEqual(cold.docFrames('ws-explicit', 'root'), [
+    Uint8Array.of(3, 4),
+  ]);
+});

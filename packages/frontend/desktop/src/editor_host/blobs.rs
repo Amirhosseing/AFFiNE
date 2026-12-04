@@ -39,6 +39,24 @@ impl WorkspaceBlobs {
 }
 
 impl DesktopEditorHost {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn workspace_blobs_snapshot(&self, workspace_id: &str) -> BTreeMap<String, Vec<u8>> {
+        self.workspace_blobs
+            .get(workspace_id)
+            .map(|blobs| {
+                blobs
+                    .entries
+                    .values()
+                    .map(|(source, bytes)| (source.clone(), bytes.as_ref().clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear_workspace_blobs(&mut self, workspace_id: &str) {
+        self.workspace_blobs.remove(workspace_id);
+    }
+
     pub(crate) fn seed_workspace_blobs(&mut self, workspace_id: &str, blobs: &StoredBlobs) {
         if blobs.is_empty() {
             return;

@@ -327,6 +327,12 @@ mod web_store {
 
         #[wasm_bindgen(method, js_name = reportError)]
         pub fn report_error(this: &WebDesktopStore, message: &str);
+
+        #[wasm_bindgen(method, catch, js_name = deleteWorkspace)]
+        fn delete_workspace(
+            this: &WebDesktopStore,
+            workspace_id: &str,
+        ) -> Result<(), wasm_bindgen::JsValue>;
     }
 
     thread_local! {
@@ -349,10 +355,12 @@ mod web_store {
         });
     }
 
+    const WORKSPACE_REGISTRY_KEY: &str = "affine.desktop.workspaceRegistry";
+
     impl WebDesktopStore {
         /// The update frames that the store held at startup for each of `workspace_ids`.
         pub fn stored_workspaces(&self, workspace_ids: &[String]) -> StoredWorkspaces {
-            workspace_ids
+            let mut stored: StoredWorkspaces = workspace_ids
                 .iter()
                 .map(|ws| {
                     let docs = self
@@ -369,17 +377,39 @@ mod web_store {
                         .collect();
                     (ws.clone(), docs)
                 })
-                .collect()
+                .collect();
+            if let Some(raw) = super::web_local_storage_get(WORKSPACE_REGISTRY_KEY) {
+                stored.insert(
+                    crate::workbench::LOCAL_REGISTRY_WORKSPACE_ID.to_owned(),
+                    std::collections::BTreeMap::from([(
+                        "workspaces".to_owned(),
+                        vec![raw.into_bytes()],
+                    )]),
+                );
+            }
+            stored
         }
     }
 
     impl LocalDocStore for WebDesktopStore {
         fn push_update(&self, workspace_id: &str, doc_id: &str, update: Vec<u8>) {
+            if workspace_id == crate::workbench::LOCAL_REGISTRY_WORKSPACE_ID
+                && doc_id == "workspaces"
+            {
+                if let Ok(json) = std::str::from_utf8(&update) {
+                    super::web_local_storage_set(WORKSPACE_REGISTRY_KEY, json);
+                }
+                return;
+            }
             WebDesktopStore::push_update(self, workspace_id, doc_id, update);
         }
 
         fn delete_doc(&self, workspace_id: &str, doc_id: &str) {
             WebDesktopStore::delete_doc(self, workspace_id, doc_id);
+        }
+
+        fn clear_workspace_blobs(&self, workspace_id: &str) {
+            let _ = WebDesktopStore::delete_workspace(self, workspace_id);
         }
 
         fn load_blobs(
@@ -535,6 +565,18 @@ fn system_theme(dark: bool) -> ThemeMode {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn web_desktop_workspace_ids() -> Vec<String> {
+    if let Some(raw) = web_local_storage_get("affine.desktop.workspaceRegistry")
+        && let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+    {
+        let ids: Vec<String> = entries
+            .into_iter()
+            .filter_map(|v| v.get("id")?.as_str().map(str::to_owned))
+            .filter(|id| !id.is_empty())
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
     crate::showcase::SHOWCASE_WORKSPACE_IDS
         .map(str::to_owned)
         .to_vec()

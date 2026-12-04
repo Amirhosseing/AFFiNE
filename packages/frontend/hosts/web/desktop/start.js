@@ -60,13 +60,34 @@ async function fetchFont(url) {
  * `retryBlobWrites()`, or a `flush()` writes all of them in one transaction.
  *
  * @param {string[]} workspaceIds
- * @param {{ indexedDB?: IDBFactory, location?: Location, history?: History }} [env]
+ * @param {{
+ *   indexedDB?: IDBFactory,
+ *   location?: Location,
+ *   history?: History,
+ *   localStorage?: Storage,
+ *   BroadcastChannel?: typeof BroadcastChannel,
+ *   now?: () => number,
+ *   setTimeout?: typeof setTimeout,
+ *   clearTimeout?: typeof clearTimeout,
+ * }} [env]
  */
 export async function openDesktopStore(workspaceIds, env = globalThis) {
   const indexedDB = env.indexedDB;
   if (!indexedDB || typeof indexedDB.open !== 'function') return null;
   /** @type {() => void} */
   let markSeeded = () => {};
+  const createWorkspaceStorage = id =>
+    createIdbWorkspaceStorage({
+      flavour: 'local',
+      type: 'workspace',
+      id,
+      indexedDB,
+      BroadcastChannelImpl: env.BroadcastChannel,
+      now: env.now,
+      setTimeout: env.setTimeout,
+      clearTimeout: env.clearTimeout,
+      onDocWriteFailure: () => markSeeded(),
+    });
   /** @type {Map<string, ReturnType<typeof createIdbWorkspaceStorage>>} */
   const storages = new Map();
   /** @type {Map<string, Map<string, Uint8Array[]>>} */
@@ -75,13 +96,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
   const initialBlobs = new Map();
   try {
     for (const id of workspaceIds) {
-      const storage = createIdbWorkspaceStorage({
-        flavour: 'local',
-        type: 'workspace',
-        id,
-        indexedDB,
-        onDocWriteFailure: () => markSeeded(),
-      });
+      const storage = createWorkspaceStorage(id);
       storages.set(id, storage);
       await storage.open();
       const docs = await storage.getAllDocsRaw();
@@ -150,6 +165,21 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     changed(workspaceId);
   };
 
+  /** @type {Set<string>} */
+  const explicitlyRegistered = new Set(workspaceIds);
+  const isRegisteredWorkspace = id => {
+    if (explicitlyRegistered.has(id)) return true;
+    try {
+      const raw = env.localStorage?.getItem('affine.desktop.workspaceRegistry');
+      if (!raw) return false;
+      const entries = JSON.parse(raw);
+      return Array.isArray(entries) && entries.some(entry => entry?.id === id);
+    } catch {
+      return false;
+    }
+  };
+  /** @type {Map<string, Promise<ReturnType<typeof createIdbWorkspaceStorage>>>} */
+  const opening = new Map();
   /**
    * Starts one transaction per workspace with its queued media and document
    * changes. With `retry`, it also writes the changes that a workspace keeps
@@ -170,18 +200,41 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
       ];
       pendingBlobs.delete(id);
       queued.delete(id);
-      const storage = storages.get(id);
-      if (!storage) {
-        writeFailed(new Error(`Unknown desktop workspace ${id}`));
-        continue;
-      }
-      let write;
-      try {
-        const sent = ops.length ? storage.writeDocOpsNow(ops) : null;
-        const replay = retry ? storage.retryPausedWrites() : null;
+      const openAndWrite = target => {
+        const sent = ops.length ? target.writeDocOpsNow(ops) : null;
+        const replay = retry ? target.retryPausedWrites() : null;
         // A paused workspace keeps `sent` for the replay and rejects it at once.
         if (replay && sent) void sent.catch(() => {});
-        write = replay ?? sent;
+        return replay ?? sent;
+      };
+      const storage = storages.get(id);
+      let write;
+      try {
+        if (!storage) {
+          if (!isRegisteredWorkspace(id)) {
+            writeFailed(new Error(`Unknown desktop workspace ${id}`));
+            continue;
+          }
+          let pendingOpen = opening.get(id);
+          if (!pendingOpen) {
+            const opened = createWorkspaceStorage(id);
+            pendingOpen = opened.open().then(
+              () => {
+                storages.set(id, opened);
+                opening.delete(id);
+                return opened;
+              },
+              error => {
+                opening.delete(id);
+                throw error;
+              }
+            );
+            opening.set(id, pendingOpen);
+          }
+          write = pendingOpen.then(opened => openAndWrite(opened));
+        } else {
+          write = openAndWrite(storage);
+        }
       } catch (error) {
         write = Promise.reject(error);
       }
@@ -225,6 +278,47 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     releaseInitialFrames() {
       frames.clear();
       initialBlobs.clear();
+    },
+    registerWorkspace(workspaceId) {
+      if (typeof workspaceId === 'string' && workspaceId) {
+        explicitlyRegistered.add(workspaceId);
+      }
+    },
+    deleteWorkspace(workspaceId) {
+      if (typeof workspaceId !== 'string' || !workspaceId) return;
+      explicitlyRegistered.delete(workspaceId);
+      ready.delete(workspaceId);
+      pendingBlobs.delete(workspaceId);
+      queued.delete(workspaceId);
+      frames.delete(workspaceId);
+      initialBlobs.delete(workspaceId);
+      unseeded.delete(workspaceId);
+      const active = storages.get(workspaceId);
+      if (active) {
+        storages.delete(workspaceId);
+        active.close();
+      }
+      const inflightOpen = opening.get(workspaceId);
+      if (inflightOpen) {
+        opening.delete(workspaceId);
+        void inflightOpen.then(
+          opened => opened.close(),
+          () => {}
+        );
+      }
+      try {
+        env.localStorage?.removeItem(`affine.desktop.tabs.${workspaceId}`);
+        env.localStorage?.removeItem(
+          `affine.desktop.explorerPrefs.${workspaceId}`
+        );
+      } catch {
+        // Ignore unavailable localStorage when clearing deleted workspace state.
+      }
+      try {
+        indexedDB.deleteDatabase?.(`local:workspace:${workspaceId}`);
+      } catch {
+        // Ignore IDB implementations without deleteDatabase.
+      }
     },
     putBlob(workspaceId, blobId, bytes) {
       const blobs = pendingBlobs.get(workspaceId) ?? new Map();
@@ -336,7 +430,7 @@ export async function startDesktop(
   search,
   prefersDark,
   preview,
-  openStore = openDesktopStore,
+  openStoreWithEnv = openDesktopStore,
   locks = globalThis.navigator?.locks,
   env = globalThis
 ) {
@@ -350,6 +444,7 @@ export async function startDesktop(
   }
   const params = new URLSearchParams(search);
   const split = params.get('split');
+  const openStore = ids => openStoreWithEnv(ids, env);
   // Tabs of one origin read the stores and seed the empty workspaces one at a
   // time: a tab holds the lock until its seed writes commit or a write fails.
   // Later tabs can read any seed that committed. Without
