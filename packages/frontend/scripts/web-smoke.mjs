@@ -419,12 +419,11 @@ async function checkLinkField(cdp) {
       `Unable to select in the second showcase block: ${JSON.stringify(paragraph)}`
     );
   }
-  // A selection in one paragraph shows the full desktop toolbar with `Create Table`:
-  // 490 px wide and 37 px tall, centered on the selection 10 px above the selected line.
-  // Its `Link` button (center 299 px from the left edge, 18 px from the top) opens the
-  // dual-field Text+URL editor with keyboard/IME focus starting in the empty URL field.
+  // A selection in one paragraph shows a 462 px toolbar without Create Table.
+  // It sits 10 px above the selected line and is 37 px tall.
+  // The Link button center is 299 px from the left edge and 18 px from the top.
   const midX = (from[0] + to[0]) / 2;
-  const link = [midX - 245 + 299, 243 - 10 - 37 + 18];
+  const link = [midX - 462 / 2 + 299, 243 - 10 - 37 + 18];
   await mouse('mouseMoved', link, 0);
   await mouse('mousePressed', link, 1);
   await mouse('mouseReleased', link, 0);

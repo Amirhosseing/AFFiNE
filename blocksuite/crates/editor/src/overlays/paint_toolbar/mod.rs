@@ -21,6 +21,11 @@ use dropdowns::{
 use link_fields::{render_toolbar_link_row, render_toolbar_text_row};
 
 impl Overlays {
+    /// Return the host's new-tab, split-view, and center-peek capabilities.
+    pub fn open_doc_destinations(&self, scene: &OverlayScene<'_>) -> (bool, bool, bool) {
+        super::link_popup::desktop_open_items_available(self, scene)
+    }
+
     pub(super) fn render_toolbar<V: OverlayHost>(
         &mut self,
         scene: &OverlayScene<'_>,

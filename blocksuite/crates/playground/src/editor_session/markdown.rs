@@ -220,6 +220,83 @@ fn match_inline_markdown(line: &str) -> Option<InlineMatch> {
     None
 }
 
+fn match_bare_url(line: &str, delta: &[TextDeltaOp]) -> Option<InlineMatch> {
+    let candidate = line.rsplit(' ').next()?;
+    let (scheme, rest) = candidate.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.is_empty()
+        || rest.starts_with(['/', '?', '#'])
+        || candidate.chars().any(char::is_whitespace)
+        || candidate.contains(['\\', '<', '>', '"'])
+    {
+        return None;
+    }
+    crate::clipboard::sanitize::sanitize_url(candidate)?;
+    let host = {
+        #[cfg(target_family = "wasm")]
+        {
+            web_sys::Url::new(candidate).ok()?.hostname()
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            url::Url::parse(candidate).ok()?.host_str()?.to_owned()
+        }
+    };
+    let tld = host.rsplit('.').next()?;
+    if !matches!(
+        tld,
+        "cat"
+            | "co"
+            | "com"
+            | "de"
+            | "dev"
+            | "edu"
+            | "eu"
+            | "gov"
+            | "info"
+            | "io"
+            | "jp"
+            | "me"
+            | "mil"
+            | "moe"
+            | "net"
+            | "org"
+            | "pro"
+            | "ru"
+            | "top"
+            | "uk"
+            | "xyz"
+    ) {
+        return None;
+    }
+
+    let start_byte = line.len() - candidate.len();
+    let start = line[..start_byte].encode_utf16().count() as u64;
+    let length = candidate.encode_utf16().count() as u64;
+    let (_, tail) = blocksuite_playground_doc::session::split_delta(delta, start).ok()?;
+    let (target, _) = blocksuite_playground_doc::session::split_delta(&tail, length).ok()?;
+    if target.iter().any(|op| match op {
+        TextDeltaOp::Insert {
+            insert: TextInsert::Text(_),
+            format,
+        } => format.as_ref().is_some_and(|marks| {
+            marks.get("code") == Some(&Any::True)
+                || matches!(marks.get("link"), Some(Any::String(_)))
+        }),
+        _ => true,
+    }) {
+        return None;
+    }
+    Some(InlineMatch {
+        start_byte,
+        open_bytes: 0,
+        target_bytes: candidate.len(),
+        close_bytes: 0,
+        attrs: TextAttributes::from([("link".into(), Any::String(candidate.into()))]),
+        replace_with_embed_space: false,
+    })
+}
+
 impl PlaygroundView {
     pub(super) fn apply_markdown(
         &mut self,
@@ -438,7 +515,13 @@ impl PlaygroundView {
             return Ok(true);
         }
 
-        let Some(matched) = match_inline_markdown(line) else {
+        let Some(matched) = match_inline_markdown(line).or_else(|| {
+            if typed == " " && line_start_byte == 0 {
+                match_bare_url(line, &rich.delta)
+            } else {
+                None
+            }
+        }) else {
             return Ok(false);
         };
         let match_start_byte = line_start_byte + matched.start_byte;
@@ -512,14 +595,18 @@ impl PlaygroundView {
             });
             match_start_utf16 + 1 + u64::from(!is_enter)
         } else {
-            delta.push(TextDeltaOp::Delete { delete: open_utf16 });
+            if open_utf16 > 0 {
+                delta.push(TextDeltaOp::Delete { delete: open_utf16 });
+            }
             delta.push(TextDeltaOp::Retain {
                 retain: target_utf16,
                 format: Some(matched.attrs.clone()),
             });
-            delta.push(TextDeltaOp::Delete {
-                delete: close_utf16,
-            });
+            if close_utf16 > 0 {
+                delta.push(TextDeltaOp::Delete {
+                    delete: close_utf16,
+                });
+            }
             match_start_utf16 + target_utf16 + u64::from(!is_enter)
         };
 
@@ -555,5 +642,37 @@ impl PlaygroundView {
         }
         self.did_edit(commit, Some(id), w, cx);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_url_matches_only_unmarked_http_text_with_a_common_tld() {
+        for (text, mark, expected) in [
+            ("https://example.com/docs", None, Some(0)),
+            ("😀 https://example.org?q=one", None, Some("😀 ".len())),
+            ("http://[invalid", None, None),
+            ("https://localhost", None, None),
+            ("example.com", None, None),
+            ("https://example.com", Some(("code", Any::True)), None),
+            (
+                "https://example.com",
+                Some(("link", Any::String("https://elsewhere.com".into()))),
+                None,
+            ),
+        ] {
+            let delta = [TextDeltaOp::Insert {
+                insert: TextInsert::Text(text.into()),
+                format: mark.map(|(name, value)| TextAttributes::from([(name.into(), value)])),
+            }];
+            assert_eq!(
+                match_bare_url(text, &delta).map(|matched| matched.start_byte),
+                expected,
+                "{text}"
+            );
+        }
     }
 }

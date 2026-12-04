@@ -41,14 +41,15 @@ pub use canvas::{
 pub use canvas_paint::{build_edgeless_layer, build_edgeless_layer_prepared, canvas_tool_cursor};
 pub use element_toolbar::{
     AlignOp, BRUSH_LINE_WIDTHS, DEFAULT_HIGHLIGHTER_LINE_WIDTH, DEFAULT_PALETTES,
-    EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu,
-    ElementToolbarSummary, FONT_SIZE_LIST, HIGHLIGHTER_LINE_WIDTHS, MindmapToolbarSummary,
-    NOTE_BACKGROUND_PALETTES, NOTE_BORDER_SIZES, NOTE_CORNER_RADII, NOTE_SCALE_PRESETS,
-    NOTE_SHADOW_PRESETS, PaletteSwatch, SHAPE_TEXT_PALETTES, SurfaceBlockKind,
-    SurfaceBlockToolbarSummary, adjust_color_alpha, build_edgeless_element_toolbar,
-    color_value_matches_swatch, is_neutral_shape_text_color, is_transparent_color,
-    json_to_color_value, measure_surface_text_xywh, palette_for_slot, parse_custom_hex_color,
-    shape_text_color_for_fill, summarize_element_toolbar, sync_selection_from_snapshot,
+    EdgelessDocOpenMode, EdgelessElementAction, EdgelessElementToolbarHost, EdgelessMoreDocActions,
+    ElementColorSlot, ElementSubMenu, ElementToolbarSummary, FONT_SIZE_LIST,
+    HIGHLIGHTER_LINE_WIDTHS, MindmapToolbarSummary, NOTE_BACKGROUND_PALETTES, NOTE_BORDER_SIZES,
+    NOTE_CORNER_RADII, NOTE_SCALE_PRESETS, NOTE_SHADOW_PRESETS, PaletteSwatch, SHAPE_TEXT_PALETTES,
+    SurfaceBlockKind, SurfaceBlockToolbarSummary, adjust_color_alpha,
+    build_edgeless_element_toolbar, color_value_matches_swatch, is_neutral_shape_text_color,
+    is_transparent_color, json_to_color_value, measure_surface_text_xywh, palette_for_slot,
+    parse_custom_hex_color, shape_text_color_for_fill, summarize_element_toolbar,
+    sync_selection_from_snapshot,
 };
 pub use frame_membership::{
     compute_frame_membership_updates, find_frame_containing_point, hovered_frame_for_drag,

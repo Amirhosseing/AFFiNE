@@ -15,6 +15,7 @@ mod summary;
 mod typography;
 mod widgets;
 
+pub use more_menu::EdgelessMoreDocActions;
 pub use palettes::{
     BRUSH_LINE_WIDTHS, DEFAULT_HIGHLIGHTER_LINE_WIDTH, DEFAULT_PALETTES, FONT_SIZE_LIST,
     HIGHLIGHTER_LINE_WIDTHS, NOTE_BACKGROUND_PALETTES, PaletteSwatch, SHAPE_TEXT_PALETTES,
@@ -134,6 +135,15 @@ pub struct SurfaceBlockToolbarSummary {
     pub rotate_deg: f32,
 }
 
+/// Destination for a linked document opened from an Edgeless card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgelessDocOpenMode {
+    ActiveView,
+    SplitView,
+    NewTab,
+    CenterPeek,
+}
+
 /// Property mutation, sub-picker toggle, or common element action dispatched from
 /// `chrome.edgeless_element_toolbar`.
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +204,7 @@ pub enum EdgelessElementAction {
     Copy,
     CopyElementLink,
     CopyAsMarkdown,
+    OpenLinkedDoc(EdgelessDocOpenMode),
     GroupSection,
     Duplicate,
     Delete,

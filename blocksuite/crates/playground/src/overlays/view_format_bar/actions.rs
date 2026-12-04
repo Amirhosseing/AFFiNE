@@ -16,50 +16,6 @@ use crate::{
 };
 
 impl PlaygroundView {
-    /// Insert a 2 × 2 table below the text selection or the last selected block, and focus its
-    /// first cell.
-    pub(crate) fn run_create_table_from_selection(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> DocResult {
-        let Some(anchor) = self
-            .editor
-            .selection
-            .as_ref()
-            .map(|s| s.focus.block_id.clone())
-            .or_else(|| self.editor.block_selection.last().cloned())
-        else {
-            return Ok(());
-        };
-        let empty_row = vec![String::new(), String::new()];
-        let spec = BlockSpec::Table {
-            rows: vec![empty_row.clone(), empty_row],
-        };
-        let Some(table_id) =
-            self.insert_sibling_after_block(&anchor, spec, false, true, window, cx)?
-        else {
-            return Ok(());
-        };
-        let first_cell = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.block(&table_id))
-            .and_then(|n| match &n.content {
-                blocksuite_playground_doc::read::BlockContent::Table(t) => Some((
-                    t.rows.first()?.row_id.clone(),
-                    t.columns.first()?.column_id.clone(),
-                )),
-                _ => None,
-            });
-        if let Some((row_id, column_id)) = first_cell {
-            self.editor.selection = None;
-            self.clear_block_selection_fields();
-            self.focus_table_cell(table_id, row_id, column_id, None, window, cx);
-        }
-        Ok(())
-    }
-
     /// Apply dual-field `Text` + `Link` edit: replaces display text (if modified on a single-block
     /// selection) and sets the `link` mark in one atomic undo step.
     pub(crate) fn apply_link_with_display_text(
@@ -359,7 +315,11 @@ impl PlaygroundView {
             .collect()
     }
 
-    fn format_text_block_ids(&self, snapshot: &PageSnapshot, layout: &FlowLayout) -> Vec<String> {
+    pub(super) fn format_text_block_ids(
+        &self,
+        snapshot: &PageSnapshot,
+        layout: &FlowLayout,
+    ) -> Vec<String> {
         let Some((start, end, _, _, _)) = self
             .editor
             .selection

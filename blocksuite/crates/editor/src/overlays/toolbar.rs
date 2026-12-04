@@ -322,7 +322,7 @@ pub struct SelectionFormat {
     pub selected_text: Option<ui::SharedString>,
     /// Slash item id of the primary selected block (for `Turn into ▾` icon and selected row).
     pub current_turn_into_id: Option<&'static str>,
-    /// Whether `Create Table` is eligible (single-block text selection or paragraph/list block selection).
+    /// Whether the selected paragraph and list blocks can become database rows.
     pub can_create_table: bool,
 }
 
@@ -685,11 +685,13 @@ impl Overlays {
                 };
                 toolbar.submenu = (toolbar.submenu != Some(target)).then_some(target);
             }
-            FormatAction::CreateTable => {
+            FormatAction::CreateTable if toolbar.selection.can_create_table => {
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;
+                self.hovered_tooltip = None;
                 effects.edits.push(DocEdit::CreateTableFromSelection);
             }
+            FormatAction::CreateTable => {}
             FormatAction::InlineEquation => {
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;

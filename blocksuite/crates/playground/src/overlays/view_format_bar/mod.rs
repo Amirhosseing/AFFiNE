@@ -2,6 +2,7 @@
 //! `Text`+`Link` editing, `InlineEquation`, `CreateLinkedDoc`, `CreateTable`, and `More`).
 
 mod actions;
+mod convert;
 #[cfg(test)]
 mod tests;
 
@@ -145,7 +146,13 @@ impl PlaygroundView {
             align,
             selected_text,
             current_turn_into_id,
-            can_create_table: single_block,
+            can_create_table: !single_block
+                && self.page_snapshot().is_some_and(|snapshot| {
+                    self.can_convert_to_database(
+                        snapshot,
+                        &self.format_text_block_ids(snapshot, layout),
+                    )
+                }),
         })
     }
 
@@ -272,7 +279,9 @@ impl PlaygroundView {
             align,
             selected_text: None,
             current_turn_into_id,
-            can_create_table: true,
+            can_create_table: self.page_snapshot().is_some_and(|snapshot| {
+                self.can_convert_to_database(snapshot, &self.editor.block_selection)
+            }),
         })
     }
 }

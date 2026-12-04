@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    DragItemInitial, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot,
-    ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
+    DragItemInitial, EdgelessDocOpenMode, EdgelessElementAction, EdgelessElementToolbarHost,
+    ElementColorSlot, ShapePreset, SpatialItemKind, element_toolbar_color::apply_color_to_element,
     parse_custom_hex_color,
 };
 
@@ -107,6 +107,10 @@ impl EdgelessElementToolbarHost for PlaygroundView {
             }
             return;
         }
+        if let EdgelessElementAction::OpenLinkedDoc(mode) = action {
+            self.open_edgeless_linked_doc(mode, window, cx);
+            return;
+        }
         if matches!(
             action,
             EdgelessElementAction::MediaCaption | EdgelessElementAction::MediaOpenLink
@@ -143,8 +147,10 @@ impl PlaygroundView {
         {
             return None;
         }
+        let snapshot = self.snapshot.as_ref()?;
+        let more_doc_actions = self.edgeless_more_doc_actions(snapshot, window);
         super::build_edgeless_element_toolbar(
-            self.snapshot.as_ref()?,
+            snapshot,
             &self.edgeless.authoring,
             self.edgeless.camera,
             f32::from(viewport.width),
@@ -153,9 +159,39 @@ impl PlaygroundView {
             palette,
             self.theme,
             |source_id| self.can_download_blob(source_id),
+            more_doc_actions,
             window,
             cx,
         )
+    }
+
+    fn open_edgeless_linked_doc(
+        &mut self,
+        mode: EdgelessDocOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::overlays::{ReferenceOpenMode, open_doc_request_from_json_params};
+        use EdgelessDocOpenMode::{ActiveView, CenterPeek, NewTab, SplitView};
+
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let Some((page_id, params)) = self.edgeless_linked_doc_target(snapshot) else {
+            return;
+        };
+        let caps = self.edgeless_more_doc_actions(snapshot, window);
+        let open_mode = match mode {
+            ActiveView if !caps.same_doc => ReferenceOpenMode::ActiveView,
+            SplitView if caps.split_view => ReferenceOpenMode::SplitView,
+            NewTab if caps.new_tab => ReferenceOpenMode::NewTab,
+            CenterPeek if caps.center_peek => ReferenceOpenMode::CenterPeek,
+            _ => return,
+        };
+        let request = open_doc_request_from_json_params(page_id.into(), open_mode, params);
+        self.dismiss_edgeless_element_popovers();
+        self.dispatch_open_doc_request(request, window, cx);
+        cx.notify();
     }
 
     fn sync_element_panel(&mut self, viewport: ui::Size<ui::Pixels>) {

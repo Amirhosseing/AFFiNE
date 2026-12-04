@@ -1743,7 +1743,12 @@ mod tests {
         assert_eq!(toolbar.bounds.bottom() + TOOLBAR_CHROME_OFFSET, selection.y);
         assert!((center(toolbar.bounds).0 - center(selection).0).abs() <= 1.0);
         for action in FormatAction::ALL {
-            let button = element(&frame, &format!("overlay.format_toolbar.{}", action.id()));
+            let id = format!("overlay.format_toolbar.{}", action.id());
+            if action == FormatAction::CreateTable {
+                assert!(!frame.elements.contains_key(&id));
+                continue;
+            }
+            let button = element(&frame, &id);
             assert!(button.interactive, "{action:?}");
             assert!(
                 button.bounds.width >= TOOLBAR_CHROME_BTN
@@ -1916,6 +1921,18 @@ mod tests {
                 .elements
                 .contains_key("overlay.format_toolbar")
         );
+
+        session.update(|view, window, cx| {
+            view.select_document_range(
+                DocumentSelection {
+                    anchor: DocPoint::new("showcase-h2", 0),
+                    focus: DocPoint::new("showcase-quote", 5),
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(element(&session.settle(), "overlay.format_toolbar.create_table").interactive);
     }
 
     #[test]

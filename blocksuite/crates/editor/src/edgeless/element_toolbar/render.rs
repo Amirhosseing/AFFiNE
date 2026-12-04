@@ -11,7 +11,8 @@ use crate::{
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessCamera, EdgelessElementAction,
-    EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu, SpatialItemKind,
+    EdgelessElementToolbarHost, EdgelessMoreDocActions, ElementColorSlot, ElementSubMenu,
+    SpatialItemKind,
     bar_items::append_per_type_items,
     color_popover::build_color_picker_pill,
     popovers::{build_sub_menu_pill, place_toolbar_rect},
@@ -82,6 +83,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
     palette: &Palette,
     theme: PlaygroundTheme,
     can_download_blob: impl Fn(&str) -> bool,
+    more_doc_actions: EdgelessMoreDocActions,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Option<(AnyElement, Vec<FlowRect>)> {
@@ -474,6 +476,7 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         && let Some((sub_el, sub_rect)) = build_sub_menu_pill(
             menu,
             &summary,
+            more_doc_actions,
             trigger,
             viewport_width,
             viewport_height,

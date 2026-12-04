@@ -888,37 +888,463 @@ mod tests {
     }
 
     #[test]
-    fn create_table_from_block_selection_inserts_below_and_focuses_first_cell() {
+    fn create_table_converts_selected_blocks_in_place_and_undo_restores_the_selection() {
+        use crate::editor_session::{DocPoint, DocumentSelection};
+
+        for (theme, tag) in [
+            (PlaygroundTheme::Light, "light"),
+            (PlaygroundTheme::Dark, "dark"),
+        ] {
+            for is_text_range in [false, true] {
+                let session = open_page(
+                    800,
+                    PlaygroundOptions {
+                        theme,
+                        ..Default::default()
+                    },
+                    |state| {
+                        let page = home(state);
+                        add(page, "p1", paragraph("Roadmap"));
+                        add(page, "p2", paragraph("Research"));
+                        add(page, "p3", paragraph("Shipping"));
+                    },
+                );
+                if is_text_range {
+                    session.app.update(|cx| {
+                        session
+                            .window
+                            .update(cx, |view, window, cx| {
+                                view.change_selection(
+                                    DocumentSelection {
+                                        anchor: DocPoint::new("p1", 3),
+                                        focus: DocPoint::new("p2", 3),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .unwrap()
+                    });
+                } else {
+                    session.overlay(OverlayEvent::SelectBlock("p1".into()));
+                }
+                let frame = session.settle();
+                if is_text_range {
+                    save_editor_interaction_evidence(&session, &format!("{tag}-table-before.png"));
+                }
+                session.click(&frame, "overlay.format_toolbar.create_table");
+                let converted = session.settle();
+                assert!(!converted.elements.contains_key("overlay.toolbar_tooltip"));
+                if is_text_range {
+                    save_editor_interaction_evidence(&session, &format!("{tag}-table-after.png"));
+                }
+                let children = session.node("n").unwrap().children;
+                let BlockContent::Database(data) = &children[0].content else {
+                    panic!("the database should replace the selection in place");
+                };
+                assert_eq!(data.views[0].mode.as_str(), "table");
+                let titles: Vec<_> = data
+                    .rows
+                    .iter()
+                    .map(|row| row.title.plain.as_str())
+                    .collect();
+                assert_eq!(
+                    titles,
+                    if is_text_range {
+                        vec!["Roadmap", "Research"]
+                    } else {
+                        vec!["Roadmap"]
+                    }
+                );
+                assert_eq!(children.last().unwrap().id, "p3");
+                assert!(session.view(|v, _| v.editor.block_selection.is_empty()));
+
+                session.undo();
+                let restored = session.node("n").unwrap().children;
+                assert_eq!(
+                    restored.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+                    ["p1", "p2", "p3"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_table_moves_whole_block_subtree_as_rows_and_undo_restores_nesting() {
+        for (theme, tag) in [
+            (PlaygroundTheme::Light, "light"),
+            (PlaygroundTheme::Dark, "dark"),
+        ] {
+            let session = open_page(
+                800,
+                PlaygroundOptions {
+                    theme,
+                    ..Default::default()
+                },
+                |state| {
+                    let page = home(state);
+                    add(page, "parent", paragraph("Roadmap"));
+                    page.add_block("child", paragraph("Research"), Some("parent"), None, 1)
+                        .unwrap();
+                    page.add_block("grandchild", paragraph("Shipping"), Some("child"), None, 1)
+                        .unwrap();
+                    add(page, "sibling", paragraph("Outside selection"));
+                },
+            );
+            session.overlay(OverlayEvent::SelectBlock("parent".into()));
+            let frame = session.settle();
+            save_editor_interaction_evidence(&session, &format!("{tag}-nested-table-before.png"));
+            session.click(&frame, "overlay.format_toolbar.create_table");
+            let _ = session.settle();
+            save_editor_interaction_evidence(&session, &format!("{tag}-nested-table-after.png"));
+
+            let note = session.node("n").unwrap();
+            let [database, sibling] = &note.children[..] else {
+                panic!("expected the database and the unselected sibling");
+            };
+            let BlockContent::Database(data) = &database.content else {
+                panic!("expected a database");
+            };
+            let titles: Vec<_> = data
+                .rows
+                .iter()
+                .map(|row| row.title.plain.as_str())
+                .collect();
+            assert_eq!(titles, ["Roadmap", "Research", "Shipping"]);
+            let row_ids: Vec<_> = database
+                .children
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect();
+            assert_eq!(row_ids, ["parent", "child", "grandchild"]);
+            assert_eq!(sibling.id, "sibling");
+
+            session.undo();
+            let restored = session.node("n").unwrap();
+            assert_eq!(restored.children.len(), 2);
+            assert_eq!(restored.children[0].id, "parent");
+            assert_eq!(restored.children[0].children[0].id, "child");
+            assert_eq!(
+                restored.children[0].children[0].children[0].id,
+                "grandchild"
+            );
+            assert_eq!(restored.children[1].id, "sibling");
+        }
+    }
+
+    #[test]
+    fn create_table_rejects_dividers_in_block_subtrees_and_text_ranges() {
+        use crate::editor_session::{DocPoint, DocumentSelection};
+
         let session = open_page(800, PlaygroundOptions::default(), |state| {
             let page = home(state);
-            add(page, "p1", paragraph("Hello"));
-            add(page, "p2", paragraph("World"));
+            add(page, "parent", paragraph("Roadmap"));
+            page.add_block("divider", BlockSpec::Divider, Some("parent"), None, 1)
+                .unwrap();
+            add(page, "sibling", paragraph("Shipping"));
         });
-        session.overlay(OverlayEvent::SelectBlock("p1".into()));
-        let frame = session.settle();
-        session.click(&frame, "overlay.format_toolbar.create_table");
-        let _ = session.settle();
-        let children = session.node("n").unwrap().children;
-        assert_eq!(children.len(), 3);
-        assert_eq!(children[0].id, "p1");
-        assert_eq!(children[2].id, "p2");
-        let BlockContent::Table(data) = &children[1].content else {
-            panic!("a table goes right below the selected block");
+        let original = session.node("n").unwrap();
+        for text_range in [false, true] {
+            if text_range {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |view, window, cx| {
+                            view.change_selection(
+                                DocumentSelection {
+                                    anchor: DocPoint::new("parent", 3),
+                                    focus: DocPoint::new("sibling", 3),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                });
+            } else {
+                session.overlay(OverlayEvent::SelectBlock("parent".into()));
+            }
+            let frame = session.settle();
+            assert!(frame.elements.contains_key("overlay.format_toolbar"));
+            assert!(
+                !frame
+                    .elements
+                    .contains_key("overlay.format_toolbar.create_table")
+            );
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |view, window, cx| {
+                        view.run_create_table_from_selection(window, cx).unwrap();
+                    })
+                    .unwrap();
+            });
+            assert_eq!(session.node("n").unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn create_table_rejects_blocks_with_a_database_ancestor() {
+        use blocksuite_playground_doc::schema::DatabaseSpec;
+
+        let session = open_page(800, PlaygroundOptions::default(), |state| {
+            let page = home(state);
+            add(
+                page,
+                "database",
+                BlockSpec::Database(DatabaseSpec::default()),
+            );
+            page.add_block("row", paragraph("Roadmap"), Some("database"), None, 1)
+                .unwrap();
+            page.add_block("child", paragraph("Research"), Some("row"), None, 1)
+                .unwrap();
+        });
+        let original = session.node("database").unwrap();
+        for id in ["row", "child"] {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |view, window, cx| {
+                        view.editor.selection = None;
+                        view.editor.block_selection = vec![id.into()];
+                        view.run_create_table_from_selection(window, cx).unwrap();
+                    })
+                    .unwrap();
+            });
+            assert_eq!(session.node("database").unwrap(), original);
+        }
+    }
+
+    fn save_editor_interaction_evidence(session: &Session, filename: &str) {
+        let Ok(dir) = std::env::var("EDITOR_INTERACTION_EVIDENCE_DIR") else {
+            return;
         };
-        let focus = session.view(|v, _| {
-            v.table_cell
-                .as_ref()
-                .map(|c| (c.block_id.clone(), c.row_id.clone(), c.column_id.clone()))
-        });
-        assert_eq!(
-            focus,
-            Some((
-                children[1].id.clone(),
-                data.rows[0].row_id.clone(),
-                data.columns[0].column_id.clone()
-            ))
-        );
-        assert!(session.view(|v, _| v.editor.block_selection.is_empty()));
+        std::fs::create_dir_all(&dir).expect("evidence directory");
+        let frame = session
+            .app
+            .update(|cx| {
+                session
+                    .window
+                    .update(cx, |_, window, _| window.render_to_image())
+                    .expect("window")
+            })
+            .expect("render evidence");
+        frame
+            .save(std::path::Path::new(&dir).join(filename))
+            .expect("save evidence");
+    }
+
+    #[test]
+    fn edgeless_more_opens_linked_and_synced_cards_with_host_modes() {
+        use crate::PlaygroundMode;
+
+        for (theme, tag, synced, width, same_doc) in [
+            (PlaygroundTheme::Light, "light-linked", false, 1280, false),
+            (PlaygroundTheme::Dark, "dark-linked", false, 1280, false),
+            (PlaygroundTheme::Light, "light-synced", true, 1280, false),
+            (PlaygroundTheme::Dark, "dark-synced", true, 1280, false),
+            (PlaygroundTheme::Light, "narrow", false, 639, true),
+        ] {
+            let target = if same_doc { HOME_PAGE_ID } else { "doc:target" };
+            let options = PlaygroundOptions {
+                theme,
+                mode: PlaygroundMode::Edgeless,
+                ..Default::default()
+            };
+            let session = open_at(width, 760, options, |state| {
+                if !same_doc {
+                    state
+                        .workspace
+                        .create_page(target, "Release roadmap", 1)
+                        .unwrap();
+                    let linked = state.workspace.page_mut(target).unwrap();
+                    linked
+                        .add_block(
+                            "target-root",
+                            BlockSpec::Page {
+                                title: "Release roadmap".into(),
+                            },
+                            None,
+                            None,
+                            1,
+                        )
+                        .unwrap();
+                    linked
+                        .add_block(
+                            "target-note",
+                            BlockSpec::Note { xywh: None },
+                            Some("target-root"),
+                            None,
+                            2,
+                        )
+                        .unwrap();
+                    linked
+                        .add_block(
+                            "target-body",
+                            paragraph("Review the release milestones."),
+                            Some("target-note"),
+                            None,
+                            3,
+                        )
+                        .unwrap();
+                }
+                let page = home(state);
+                add(page, "plan", paragraph("Release planning"));
+                page.add_block("surface", BlockSpec::Surface, Some("page-root"), None, 3)
+                    .unwrap();
+                let spec = if synced {
+                    BlockSpec::EmbedSyncedDoc {
+                        page_id: target.into(),
+                        caption: String::new(),
+                    }
+                } else {
+                    BlockSpec::EmbedLinkedDoc {
+                        page_id: target.into(),
+                        style: "horizontal".into(),
+                        caption: String::new(),
+                    }
+                };
+                page.add_block("card", spec, Some("surface"), None, 4)
+                    .unwrap();
+                page.set_block_prop(
+                    "card",
+                    "prop:xywh",
+                    SessionValue::Any(Any::String("[960,150,300,140]".into())),
+                    5,
+                )
+                .unwrap();
+            });
+            let requests = Rc::new(RefCell::new(Vec::<OpenDocRequest>::new()));
+            session.view(|v, cx| {
+                let received = requests.clone();
+                v.set_open_doc_handler(move |request, _, _| received.borrow_mut().push(request));
+                v.edgeless.authoring.selection.insert("card".into());
+                cx.notify();
+            });
+            let toolbar = session.settle();
+            session.click(&toolbar, "chrome.edgeless_element_toolbar.more");
+            let frame = session.settle();
+            let item = |suffix: &str| format!("chrome.edgeless_element_toolbar.more.{suffix}");
+            assert_eq!(
+                frame.elements.contains_key(&item("open_split_view")),
+                width >= 640
+            );
+            if !same_doc {
+                save_editor_interaction_evidence(&session, &format!("{tag}-edgeless-open.png"));
+            }
+            for (suffix, mode) in [
+                ("open_this_doc", ReferenceOpenMode::ActiveView),
+                ("open_split_view", ReferenceOpenMode::SplitView),
+                ("open_new_tab", ReferenceOpenMode::NewTab),
+                ("open_center_peek", ReferenceOpenMode::CenterPeek),
+            ] {
+                if mode == ReferenceOpenMode::SplitView && width < 640 {
+                    continue;
+                }
+                let frame = session.settle();
+                let frame = if frame.elements.contains_key(&item(suffix)) {
+                    frame
+                } else {
+                    session.click(&frame, "chrome.edgeless_element_toolbar.more");
+                    session.settle()
+                };
+                let before = requests.borrow().len();
+                session.click(&frame, &item(suffix));
+                let requests = requests.borrow();
+                if same_doc && mode == ReferenceOpenMode::ActiveView {
+                    assert_eq!(requests.len(), before);
+                } else {
+                    assert_eq!(requests.len(), before + 1);
+                    assert_eq!(requests[before].doc_id, target);
+                    assert_eq!(requests[before].open_mode, mode);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bare_url_space_preserves_the_raw_link_through_markdown_copy_and_two_undos() {
+        for (theme, tag, url) in [
+            (
+                PlaygroundTheme::Light,
+                "light",
+                "https://example.com/roadmap",
+            ),
+            (PlaygroundTheme::Dark, "dark", "https://example.com/roadmap"),
+            (
+                PlaygroundTheme::Light,
+                "light-uppercase",
+                "HTTPS://EXAMPLE.COM/Roadmap",
+            ),
+            (
+                PlaygroundTheme::Dark,
+                "dark-uppercase",
+                "HTTP://EXAMPLE.ORG",
+            ),
+            (
+                PlaygroundTheme::Light,
+                "light-unicode",
+                "https://example.org/東京",
+            ),
+        ] {
+            let session = open_page(
+                800,
+                PlaygroundOptions {
+                    theme,
+                    ..Default::default()
+                },
+                |state| {
+                    add(home(state), "url", paragraph(url));
+                },
+            );
+            let url_utf16 = url.encode_utf16().count();
+            session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection {
+                block_id: "url".into(),
+                start_utf16: url_utf16,
+                end_utf16: url_utf16,
+            })));
+            let _ = session.settle();
+            save_editor_interaction_evidence(&session, &format!("{tag}-url-before.png"));
+            session.type_text(" ");
+            let _ = session.settle();
+            save_editor_interaction_evidence(&session, &format!("{tag}-url-after.png"));
+            let text = session.text("url");
+            assert_eq!(text.plain, format!("{url} "));
+            assert!(matches!(&text.delta[..], [
+                TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text(value), format: Some(marks),
+                },
+                TextDeltaOp::Insert {
+                    insert: y_octo::TextInsert::Text(space), format: None,
+                },
+            ] if value == url && marks.get("link") == Some(&Any::String(url.into())) && space == " "));
+
+            session.select("url", url);
+            let frame = session.settle();
+            session.click(&frame, "overlay.format_toolbar.more");
+            let frame = session.settle();
+            session.click(&frame, "overlay.format_toolbar.more.copy_markdown");
+            let markdown = session
+                .view(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .expect("copied Markdown");
+            assert_eq!(markdown, format!("[{url}]({url})"));
+
+            session.undo();
+            let text = session.text("url");
+            assert_eq!(text.plain, format!("{url} "));
+            assert!(
+                text.delta
+                    .iter()
+                    .all(|op| matches!(op, TextDeltaOp::Insert { format: None, .. }))
+            );
+            session.undo();
+            let text = session.text("url");
+            assert_eq!(text.plain, url);
+            assert!(matches!(
+                &text.delta[..],
+                [TextDeltaOp::Insert { format: None, .. }]
+            ));
+        }
     }
 
     fn table_data(session: &Session) -> TableData {

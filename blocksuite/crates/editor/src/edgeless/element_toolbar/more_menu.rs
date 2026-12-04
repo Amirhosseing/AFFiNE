@@ -14,10 +14,19 @@ use crate::{
 };
 
 use super::{
-    EDGELESS_VIEWPORT_ID, EdgelessElementAction, EdgelessElementToolbarHost, ElementToolbarSummary,
-    SurfaceBlockKind,
+    EDGELESS_VIEWPORT_ID, EdgelessDocOpenMode, EdgelessElementAction, EdgelessElementToolbarHost,
+    ElementToolbarSummary, SurfaceBlockKind,
     widgets::{isolate_floating_chrome, paint_group_action_icon, toolbar_chrome_tokens},
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EdgelessMoreDocActions {
+    pub can_open: bool,
+    pub same_doc: bool,
+    pub split_view: bool,
+    pub new_tab: bool,
+    pub center_peek: bool,
+}
 
 const MENU_MIN_W: f32 = 220.0;
 const ROW_H: f32 = 30.0;
@@ -62,6 +71,7 @@ fn menu_separator(border_col: Hsla) -> ui::Div {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
     summary: &ElementToolbarSummary,
+    docs: EdgelessMoreDocActions,
     trigger_rect: FlowRect,
     viewport_width: f32,
     viewport_height: f32,
@@ -240,6 +250,54 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
     }
     sections.push(clip_section);
 
+    if docs.can_open {
+        use EdgelessDocOpenMode::{ActiveView, CenterPeek, NewTab, SplitView};
+
+        sections.push(
+            [
+                (
+                    true,
+                    "open_this_doc",
+                    "Open this doc",
+                    "ExpandFullIcon",
+                    ActiveView,
+                ),
+                (
+                    docs.split_view,
+                    "open_split_view",
+                    "Open in split view",
+                    "SplitViewIcon",
+                    SplitView,
+                ),
+                (
+                    docs.new_tab,
+                    "open_new_tab",
+                    "Open in new tab",
+                    "OpenInNewIcon",
+                    NewTab,
+                ),
+                (
+                    docs.center_peek,
+                    "open_center_peek",
+                    "Open in center peek",
+                    "CenterPeekIcon",
+                    CenterPeek,
+                ),
+            ]
+            .into_iter()
+            .filter(|(show, ..)| *show)
+            .map(|(_, id, label, icon, mode)| MoreMenuItem {
+                id,
+                label,
+                icon,
+                shortcut: None,
+                action: EdgelessElementAction::OpenLinkedDoc(mode),
+                destructive: false,
+            })
+            .collect(),
+        );
+    }
+
     sections.push(vec![MoreMenuItem {
         id: "delete",
         label: "Delete",
@@ -304,6 +362,8 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             let icon_col = palette.icon;
             let text_col = palette.text_primary;
             let action = item.action.clone();
+            let enabled = !(docs.same_doc
+                && action == EdgelessElementAction::OpenLinkedDoc(EdgelessDocOpenMode::ActiveView));
             let icon_name = item.icon;
             let destructive = item.destructive;
             let mut row = div()
@@ -319,12 +379,16 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
                 .text_size(px(TYPOGRAPHY.font_xs_px))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_col)
-                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.edgeless_element_action(action.clone(), window, cx);
-                }))
+                .when(enabled, |row| {
+                    row.cursor_pointer().on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.edgeless_element_action(action.clone(), window, cx);
+                        },
+                    ))
+                })
+                .when(!enabled, |row| row.opacity(0.45))
                 .snapshot(
                     format_args!("chrome.edgeless_element_toolbar.more.{}", item.id),
                     Some("chrome.edgeless_element_toolbar.more_menu"),
@@ -354,7 +418,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
                 });
             if destructive {
                 row = row.hover(move |s| s.bg(danger_bg).text_color(danger_fg));
-            } else {
+            } else if enabled {
                 row = row.hover(move |s| s.bg(hover_bg));
             }
             menu = menu.child(row);

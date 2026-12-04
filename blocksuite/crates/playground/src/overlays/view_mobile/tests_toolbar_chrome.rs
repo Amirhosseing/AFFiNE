@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use blocksuite_playground_doc::{
-    read::{BlockContent, TextAlign},
+    read::TextAlign,
     schema::{BlockSpec, ParagraphType},
 };
 use ui::{
@@ -96,7 +96,7 @@ fn move_to(s: &MobileSession, x: f32, y: f32, pressed: bool) {
 }
 
 #[test]
-fn format_toolbar_highlight_vertical_list_and_create_table() {
+fn format_toolbar_highlight_vertical_list_and_table_selection_gate() {
     let s = MobileSession::open(1280, 800, PlaygroundTheme::Light);
     let mut state = DocState::new("fmt-chrome", 11).expect("doc");
     state
@@ -149,7 +149,7 @@ fn format_toolbar_highlight_vertical_list_and_create_table() {
     let f = s.frame();
     assert!(by_id(&f, "overlay.format_toolbar").is_some());
     assert!(by_id(&f, "overlay.format_toolbar.align").is_some());
-    assert!(by_id(&f, "overlay.format_toolbar.create_table").is_some());
+    assert!(by_id(&f, "overlay.format_toolbar.create_table").is_none());
     assert!(by_id(&f, "overlay.format_toolbar.more").is_some());
 
     // Open Highlight vertical dual-section labelled list.
@@ -163,24 +163,10 @@ fn format_toolbar_highlight_vertical_list_and_create_table() {
     assert!(by_id(&f_hl, "overlay.format_toolbar.highlight.color.default").is_some());
     assert!(by_id(&f_hl, "overlay.format_toolbar.highlight.background.blue").is_some());
 
-    // Click Create Table -> inserts an affine:table block into the document.
-    s.overlay(OverlayEvent::Format(FormatAction::CreateTable));
-    let _ = s.frame();
-    let has_table = s.view(|v| {
-        v.page_snapshot()
-            .and_then(|snap| snap.root.as_ref())
-            .is_some_and(|root| {
-                root.children.iter().any(|note| {
-                    note.children
-                        .iter()
-                        .any(|b| matches!(b.content, BlockContent::Table(_)))
-                })
-            })
-    });
-    assert!(
-        has_table,
-        "Create Table should insert an affine:table block"
-    );
+    s.overlay(OverlayEvent::SelectBlock("p1".into()));
+    s.platform.advance_clock(Duration::from_millis(200));
+    s.platform.run_until_parked();
+    assert!(by_id(&s.frame(), "overlay.format_toolbar.create_table").is_some());
 }
 
 #[test]
