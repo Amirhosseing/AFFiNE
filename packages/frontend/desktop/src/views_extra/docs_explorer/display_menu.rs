@@ -15,9 +15,9 @@ use ui_tokens::ThemeMode;
 use super::{
     Controls,
     display_sections::{
-        BUILTIN_PROPERTIES, StopSlot, accordion_header, menu_divider, property_pill,
-        render_grouping_list, render_ordering_list, render_quick_actions_list, render_view_row,
-        section_label, toggle_section_handler,
+        StopSlot, accordion_header, menu_divider, property_pill, render_grouping_list,
+        render_ordering_list, render_quick_actions_list, render_view_row, section_label,
+        toggle_section_handler,
     },
 };
 use crate::{
@@ -120,7 +120,39 @@ pub(super) fn render_display_menu(
         )
     };
 
-    let mut stop_count = 2 + 1 + 1 + BUILTIN_PROPERTIES.len() + custom_defs.len() + 1;
+    let builtin_properties = [
+        (
+            "system:createdAt",
+            "Created",
+            ui::snap_id!("desktop.explorer.display.prop.system:createdAt"),
+        ),
+        (
+            "system:updatedAt",
+            "Updated",
+            ui::snap_id!("desktop.explorer.display.prop.system:updatedAt"),
+        ),
+        (
+            "system:tags",
+            "Tags",
+            ui::snap_id!("desktop.explorer.display.prop.system:tags"),
+        ),
+        (
+            "system:docPrimaryMode",
+            "Doc mode",
+            ui::snap_id!("desktop.explorer.display.prop.system:docPrimaryMode"),
+        ),
+        (
+            "system:pageWidth",
+            "Page width",
+            ui::snap_id!("desktop.explorer.display.prop.system:pageWidth"),
+        ),
+        (
+            "system:journal",
+            "Journal",
+            ui::snap_id!("desktop.explorer.display.prop.system:journal"),
+        ),
+    ];
+    let mut stop_count = 2 + 1 + 1 + builtin_properties.len() + custom_defs.len() + 1;
     stop_count += if view == ExplorerViewMode::List { 2 } else { 1 };
     if grouping_open {
         stop_count += 8 + custom_defs.len();
@@ -250,12 +282,12 @@ pub(super) fn render_display_menu(
         .gap(px(4.0))
         .px(px(6.0))
         .pb(px(4.0));
-    for (key, label) in BUILTIN_PROPERTIES {
+    for (index, (key, label, snapshot)) in builtin_properties.into_iter().enumerate() {
         let active = prefs.has_property(key);
         let controls = controls.clone();
         prop_wrap = prop_wrap.child(property_pill(
-            SharedString::from(format!("desktop.explorer.display.prop.{key}")),
-            label.to_owned(),
+            (("explorer_display_prop", index).into(), snapshot),
+            label.into(),
             active,
             palette,
             next_stop(),
@@ -273,24 +305,26 @@ pub(super) fn render_display_menu(
             .px(px(6.0))
             .pb(px(4.0));
         for def in custom_defs {
-            let key = format!("property:{}", def.id);
             let label = def
                 .name
                 .as_deref()
                 .filter(|n| !n.is_empty())
-                .unwrap_or("Property")
-                .to_owned();
-            let active = prefs.has_property(&key);
+                .map(SharedString::from)
+                .unwrap_or_else(|| "Property".into());
+            let active = prefs.has_custom_property(&def.id);
+            let id = SharedString::from(def.id.as_str());
             let controls = controls.clone();
             custom_wrap = custom_wrap.child(property_pill(
-                SharedString::from(format!("desktop.explorer.display.prop.{key}")),
+                (
+                    ("explorer_display_custom", ui::hash(&id)).into(),
+                    ui::snap_id!("desktop.explorer.display.prop.property:{id}"),
+                ),
                 label,
                 active,
                 palette,
                 next_stop(),
                 move |app| {
-                    let key = key.clone();
-                    controls.update_display_prefs(scope, app, move |p| p.toggle_property(&key));
+                    controls.update_display_prefs(scope, app, |p| p.toggle_custom_property(&id));
                 },
             ));
         }
@@ -309,7 +343,10 @@ pub(super) fn render_display_menu(
                     .px(px(6.0))
                     .pb(px(4.0))
                     .child(property_pill(
-                        "desktop.explorer.display.icon".into(),
+                        (
+                            "explorer_display_icon".into(),
+                            ui::snap_id!("desktop.explorer.display.icon"),
+                        ),
                         "Icon".into(),
                         prefs.show_doc_icon,
                         palette,
@@ -324,7 +361,10 @@ pub(super) fn render_display_menu(
                         },
                     ))
                     .child(property_pill(
-                        "desktop.explorer.display.body".into(),
+                        (
+                            "explorer_display_body".into(),
+                            ui::snap_id!("desktop.explorer.display.body"),
+                        ),
                         "Body".into(),
                         prefs.show_doc_preview,
                         palette,
@@ -350,7 +390,10 @@ pub(super) fn render_display_menu(
                     .px(px(6.0))
                     .pb(px(4.0))
                     .child(property_pill(
-                        "desktop.explorer.display.body".into(),
+                        (
+                            "explorer_display_body".into(),
+                            ui::snap_id!("desktop.explorer.display.body"),
+                        ),
                         "Body".into(),
                         prefs.show_doc_preview,
                         palette,

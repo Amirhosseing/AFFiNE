@@ -165,7 +165,7 @@ pub(super) fn group_docs(
                 tagged.push(ExplorerGroup {
                     key: String::new(),
                     label: "Untagged".into(),
-                    icon: GroupHeaderIcon::TagDot(0x94a3b8),
+                    icon: GroupHeaderIcon::None,
                     doc_ids: untagged,
                 });
             }

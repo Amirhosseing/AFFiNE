@@ -600,8 +600,7 @@ fn render_display_badges(
     }
 
     for def in &props.custom_defs {
-        let key = format!("property:{}", def.id);
-        if !prefs.has_property(&key) {
+        if !prefs.has_custom_property(&def.id) {
             continue;
         }
         let name = def

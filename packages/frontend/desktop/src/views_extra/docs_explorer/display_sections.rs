@@ -5,9 +5,9 @@ use std::{cell::Cell, rc::Rc};
 
 use affine_store::workspace_db::DocCustomPropertyInfoRow;
 use ui::{
-    App, Bounds, ClickEvent, Div, Entity, FocusHandle, FontWeight, InteractiveElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, canvas, div,
-    prelude::FluentBuilder as _, px, svg,
+    App, Bounds, ClickEvent, Div, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement,
+    ParentElement, SharedString, SnapshotId, Stateful, StatefulInteractiveElement, Styled, canvas,
+    div, prelude::FluentBuilder as _, px, svg,
 };
 use ui_tokens::icons;
 
@@ -18,15 +18,6 @@ use crate::{
         DisplayPreference, ExplorerGroupBy, ExplorerOrder, ExplorerRouteScope, ExplorerViewMode,
     },
 };
-
-pub(super) const BUILTIN_PROPERTIES: [(&str, &str); 6] = [
-    ("system:createdAt", "Created"),
-    ("system:updatedAt", "Updated"),
-    ("system:tags", "Tags"),
-    ("system:docPrimaryMode", "Doc mode"),
-    ("system:pageWidth", "Page width"),
-    ("system:journal", "Journal"),
-];
 
 pub(super) type StopSlot = (FocusHandle, Rc<Cell<Option<Bounds<Pixels>>>>);
 
@@ -135,16 +126,16 @@ pub(super) fn accordion_header(
 }
 
 pub(super) fn property_pill(
-    id: SharedString,
-    label: String,
+    (id, snapshot): (ElementId, SnapshotId),
+    label: SharedString,
     active: bool,
     palette: DesktopPalette,
     stop: StopSlot,
     toggle: impl Fn(&mut App) + 'static,
 ) -> Stateful<Div> {
     let pill = div()
-        .id(id.clone())
-        .snapshot(id, Some("desktop.explorer.menu"))
+        .id(id)
+        .snapshot(snapshot, Some("desktop.explorer.menu"))
         .h(px(24.0))
         .px(px(8.0))
         .rounded(px(6.0))

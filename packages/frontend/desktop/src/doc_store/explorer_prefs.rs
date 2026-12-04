@@ -150,6 +150,24 @@ impl DisplayPreference {
         }
     }
 
+    pub(crate) fn has_custom_property(&self, id: &str) -> bool {
+        self.display_properties
+            .iter()
+            .any(|existing| existing.strip_prefix("property:") == Some(id))
+    }
+
+    pub(crate) fn toggle_custom_property(&mut self, id: &str) {
+        if let Some(index) = self
+            .display_properties
+            .iter()
+            .position(|existing| existing.strip_prefix("property:") == Some(id))
+        {
+            self.display_properties.remove(index);
+        } else {
+            self.display_properties.push(format!("property:{id}"));
+        }
+    }
+
     /// Hash of fields that alter document row layout or rendered content.
     pub(crate) fn row_layout_hash(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
