@@ -232,18 +232,24 @@ pub trait WorkspaceDocDirectory {
 /// Lowercase query shared by all fields in one search.
 pub struct PreparedQuery {
     lower: String,
-    units: Vec<u16>,
     scalar_count: usize,
+}
+
+/// Reusable buffers for [`PreparedQuery`] matching, so a scan over many fields allocates
+/// only while the buffers grow.
+#[derive(Debug, Default)]
+pub struct QueryScratch {
+    lower: String,
+    /// Source UTF-16 range of the scalar that produced each byte of `lower`.
+    byte_ranges: Vec<(usize, usize)>,
 }
 
 impl PreparedQuery {
     pub fn new(query: &str) -> Self {
         let lower = query.to_lowercase();
-        let units = lower.encode_utf16().collect();
         let scalar_count = lower.chars().count();
         Self {
             lower,
-            units,
             scalar_count,
         }
     }
@@ -264,80 +270,138 @@ pub fn match_exact_substring_utf16(
 
 impl PreparedQuery {
     pub fn match_utf16(&self, title: &str) -> Option<(f64, Vec<Utf16HighlightSpan>)> {
+        self.match_utf16_with_scratch(title, &mut QueryScratch::default())
+    }
+
+    /// Returns the score of [`Self::match_utf16`] without building highlight spans.
+    pub fn score_with_scratch(&self, text: &str, scratch: &mut QueryScratch) -> Option<f64> {
+        if self.lower.is_empty() {
+            return Some(0.0);
+        }
+        if text.is_ascii() {
+            // ASCII lowercase equals `str::to_lowercase()` here, and every byte is one
+            // scalar and one UTF-16 unit, so each match lies on scalar boundaries.
+            fill_ascii_lower(text, scratch);
+            return scratch
+                .lower
+                .contains(self.lower.as_str())
+                .then(|| self.score(text.len(), text.len()));
+        }
+        if !fill_unicode_lower(text, scratch, self.lower.as_str()) {
+            return None;
+        }
+        self.next_boundary_match(scratch, 0)?;
+        Some(self.score_unicode(scratch))
+    }
+
+    /// Same result as [`Self::match_utf16`], reusing `scratch` buffers.
+    pub fn match_utf16_with_scratch(
+        &self,
+        text: &str,
+        scratch: &mut QueryScratch,
+    ) -> Option<(f64, Vec<Utf16HighlightSpan>)> {
         if self.lower.is_empty() {
             return Some((0.0, Vec::new()));
         }
-
-        let lower_title = title.to_lowercase();
-        if !lower_title.contains(self.lower.as_str()) {
+        let n = self.lower.len();
+        let mut spans: Vec<Utf16HighlightSpan> = Vec::new();
+        if text.is_ascii() {
+            fill_ascii_lower(text, scratch);
+            // `contains` rejects a miss faster than the `match_indices` searcher.
+            if !scratch.lower.contains(self.lower.as_str()) {
+                return None;
+            }
+            for (start, _) in scratch.lower.match_indices(self.lower.as_str()) {
+                push_span(&mut spans, start, start + n);
+            }
+            return (!spans.is_empty()).then(|| (self.score(text.len(), text.len()), spans));
+        }
+        if !fill_unicode_lower(text, scratch, self.lower.as_str()) {
             return None;
         }
-
-        // Full-string `str::to_lowercase()` applies Unicode SpecialCasing context rules
-        // (including Greek `Final_Sigma`: `"ΟΣ" -> "ος"` vs `"ΟΣΑ" -> "οσα"`). Every scalar
-        // produces the same number of chars as `ch.to_lowercase().count()` (`'Σ'` always
-        // maps to 1 char, either `'σ'` or `'ς'`), letting us track exact UTF-16 ranges.
-        let mut lower_iter = lower_title.chars();
-        let hay_units: Vec<u16> = lower_title.encode_utf16().collect();
-        let mut hay_utf16_ranges: Vec<(usize, usize)> = Vec::with_capacity(hay_units.len());
-        let mut utf16_cursor = 0usize;
-        let mut scalar_count = 0;
-        for ch in title.chars() {
-            let ch_utf16_len = ch.len_utf16();
-            let start_u16 = utf16_cursor;
-            let end_u16 = utf16_cursor + ch_utf16_len;
-            let folded_count = ch.to_lowercase().count();
-            for _ in 0..folded_count {
-                if let Some(lower) = lower_iter.next() {
-                    scalar_count += 1;
-                    hay_utf16_ranges
-                        .extend(std::iter::repeat_n((start_u16, end_u16), lower.len_utf16()));
-                }
-            }
-            utf16_cursor = end_u16;
+        let mut from = 0;
+        while let Some(start) = self.next_boundary_match(scratch, from) {
+            let ranges = &scratch.byte_ranges;
+            push_span(&mut spans, ranges[start].0, ranges[start + n - 1].1);
+            from = start + n;
         }
+        (!spans.is_empty()).then(|| (self.score_unicode(scratch), spans))
+    }
 
-        let n = self.units.len();
-        let h = hay_units.len();
-
-        let mut spans = Vec::new();
-        let mut i = 0usize;
-        while i + n <= h {
-            let at_start_boundary = i == 0 || hay_utf16_ranges[i - 1] != hay_utf16_ranges[i];
-            let at_end_boundary =
-                i + n == h || hay_utf16_ranges[i + n - 1] != hay_utf16_ranges[i + n];
-            if at_start_boundary && at_end_boundary && hay_units[i..i + n] == self.units[..] {
-                let start = hay_utf16_ranges[i].0;
-                let end = hay_utf16_ranges[i + n - 1].1;
-                if let Some(last) = spans.last_mut() {
-                    let last: &mut Utf16HighlightSpan = last;
-                    if start <= last.end {
-                        last.end = last.end.max(end);
-                    } else {
-                        spans.push(Utf16HighlightSpan { start, end });
-                    }
-                } else {
-                    spans.push(Utf16HighlightSpan { start, end });
-                }
-                i += n;
-            } else {
-                i += 1;
-            }
-        }
-
-        if spans.is_empty() {
-            return None;
-        }
-
-        // Exact full-title match has score 0.0; partial contiguous substring matches rank
-        // monotonically by coverage ratio (position-independent).
-        let score = if n == h {
+    /// Exact full-text match has score 0.0; partial contiguous substring matches rank
+    /// monotonically by coverage ratio (position-independent).
+    fn score(&self, hay_len: usize, hay_scalars: usize) -> f64 {
+        if hay_len == self.lower.len() {
             0.0
         } else {
-            let ratio = self.scalar_count as f64 / scalar_count as f64;
+            let ratio = self.scalar_count as f64 / hay_scalars as f64;
             ((1.0 - ratio) * 0.5).clamp(1e-6, 0.5)
-        };
-        Some((score, spans))
+        }
+    }
+
+    fn score_unicode(&self, scratch: &QueryScratch) -> f64 {
+        self.score(scratch.lower.len(), scratch.lower.chars().count())
+    }
+
+    /// Finds the first match at or after byte `from` of `scratch.lower` that starts and
+    /// ends on source scalar boundaries.
+    fn next_boundary_match(&self, scratch: &QueryScratch, mut from: usize) -> Option<usize> {
+        let hay = scratch.lower.as_str();
+        let ranges = &scratch.byte_ranges;
+        let n = self.lower.len();
+        while let Some(offset) = hay.get(from..)?.find(self.lower.as_str()) {
+            let start = from + offset;
+            let end = start + n;
+            let at_start_boundary = start == 0 || ranges[start - 1] != ranges[start];
+            let at_end_boundary = end == hay.len() || ranges[end - 1] != ranges[end];
+            if at_start_boundary && at_end_boundary {
+                return Some(start);
+            }
+            from = start + hay[start..].chars().next()?.len_utf8();
+        }
+        None
+    }
+}
+
+fn fill_ascii_lower(text: &str, scratch: &mut QueryScratch) {
+    scratch.lower.clear();
+    scratch.lower.push_str(text);
+    scratch.lower.make_ascii_lowercase();
+}
+
+/// Lowercases `text` into `scratch` and returns `false` early when `needle` cannot occur.
+/// On a possible match, also maps each lowercase byte to its source UTF-16 range.
+fn fill_unicode_lower(text: &str, scratch: &mut QueryScratch, needle: &str) -> bool {
+    // `str::to_lowercase()` applies context rules such as Greek `Final_Sigma`
+    // (`"ΟΣ" -> "ος"` vs `"ΟΣΑ" -> "οσα"`) and lowercases ASCII runs in bulk.
+    scratch.lower = text.to_lowercase();
+    if !scratch.lower.contains(needle) {
+        return false;
+    }
+    // Each scalar yields `ch.to_lowercase().count()` chars in both forms (`'Σ'` always
+    // yields one char), so the source ranges line up with the lowercase chars.
+    scratch.byte_ranges.clear();
+    let mut lower_chars = scratch.lower.chars();
+    let mut utf16_cursor = 0usize;
+    for ch in text.chars() {
+        let range = (utf16_cursor, utf16_cursor + ch.len_utf16());
+        for _ in 0..ch.to_lowercase().count() {
+            if let Some(lower) = lower_chars.next() {
+                scratch
+                    .byte_ranges
+                    .extend(std::iter::repeat_n(range, lower.len_utf8()));
+            }
+        }
+        utf16_cursor = range.1;
+    }
+    true
+}
+
+/// Appends a highlight span, merging it into the previous span when they touch or overlap.
+fn push_span(spans: &mut Vec<Utf16HighlightSpan>, start: usize, end: usize) {
+    match spans.last_mut() {
+        Some(last) if start <= last.end => last.end = last.end.max(end),
+        _ => spans.push(Utf16HighlightSpan { start, end }),
     }
 }
 
@@ -491,6 +555,7 @@ impl WorkspaceDocDirectory for InMemoryDocDirectory {
         };
 
         let prepared = PreparedQuery::new(&req.query);
+        let mut scratch = QueryScratch::default();
         let mut matches = Vec::new();
         for doc in self.docs.values() {
             if req.cancel.is_cancelled() {
@@ -500,7 +565,9 @@ impl WorkspaceDocDirectory for InMemoryDocDirectory {
                     cancelled: true,
                 });
             }
-            if let Some((score, title_highlights)) = prepared.match_utf16(&doc.title) {
+            if let Some((score, title_highlights)) =
+                prepared.match_utf16_with_scratch(&doc.title, &mut scratch)
+            {
                 matches.push(MatchedDocSummary {
                     doc: doc.clone(),
                     score,
@@ -738,6 +805,143 @@ mod tests {
                 }
                 (actual, expected) => assert_eq!(actual, expected),
             }
+        }
+    }
+
+    /// Allocates a lowercase copy and UTF-16 tables for every text, as the matcher did
+    /// before it reused buffers. The scratch matcher must give the same results.
+    fn reference_match(text: &str, query: &str) -> Option<(f64, Vec<Utf16HighlightSpan>)> {
+        let query_lower = query.to_lowercase();
+        if query_lower.is_empty() {
+            return Some((0.0, Vec::new()));
+        }
+        let units: Vec<u16> = query_lower.encode_utf16().collect();
+        let lower = text.to_lowercase();
+        let hay: Vec<u16> = lower.encode_utf16().collect();
+        let mut ranges = Vec::new();
+        let mut lower_chars = lower.chars();
+        let mut cursor = 0;
+        let mut hay_scalars = 0;
+        for ch in text.chars() {
+            let range = (cursor, cursor + ch.len_utf16());
+            for _ in 0..ch.to_lowercase().count() {
+                if let Some(c) = lower_chars.next() {
+                    hay_scalars += 1;
+                    ranges.extend(std::iter::repeat_n(range, c.len_utf16()));
+                }
+            }
+            cursor = range.1;
+        }
+        let (n, h) = (units.len(), hay.len());
+        let mut spans: Vec<Utf16HighlightSpan> = Vec::new();
+        let mut i = 0;
+        while i + n <= h {
+            let at_start = i == 0 || ranges[i - 1] != ranges[i];
+            let at_end = i + n == h || ranges[i + n - 1] != ranges[i + n];
+            if at_start && at_end && hay[i..i + n] == units[..] {
+                push_span(&mut spans, ranges[i].0, ranges[i + n - 1].1);
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        let score = if n == h {
+            0.0
+        } else {
+            let ratio = query_lower.chars().count() as f64 / hay_scalars as f64;
+            ((1.0 - ratio) * 0.5).clamp(1e-6, 0.5)
+        };
+        Some((score, spans))
+    }
+
+    #[test]
+    fn scratch_matcher_and_scorer_equal_reference_matcher() {
+        let texts = [
+            "",
+            "abab",
+            "aaaa",
+            "Spec Document",
+            "documentation estimated",
+            "00042 00420 04200",
+            "İstanbul",
+            "İx İi i\u{307}",
+            "\u{212A}elvin ΟΣ",
+            "ΟΣΑ ΟΔΟΣ Τέλος",
+            "Straße ﬁle",
+            "前🚀猫后🚀猫",
+            "👨‍👩‍👧‍👦 Family",
+            "مرحبا بالعالم Spec",
+            "שלום עולם spec",
+            "Überblick & Änderung",
+        ];
+        let queries = [
+            "",
+            "ab",
+            "a",
+            "aa",
+            "spec",
+            "SPEC",
+            "e",
+            "documentation",
+            "estimated",
+            "00042",
+            "0",
+            "missing",
+            "i",
+            "İ",
+            "i\u{307}",
+            "İstanbul",
+            "k",
+            "ος",
+            "οσ",
+            "σ",
+            "ΟΣ",
+            "ss",
+            "ß",
+            "fi",
+            "猫",
+            "🚀猫",
+            "😀",
+            "family",
+            " ",
+            "بالعالم",
+            "עולם",
+            "änder",
+        ];
+        let mut scratch = QueryScratch::default();
+        for query in queries {
+            let prepared = PreparedQuery::new(query);
+            for text in texts {
+                let expected = reference_match(text, query);
+                let label = format!("text={text:?} query={query:?}");
+                assert_eq!(
+                    prepared.match_utf16_with_scratch(text, &mut scratch),
+                    expected,
+                    "{label}"
+                );
+                assert_eq!(
+                    prepared.score_with_scratch(text, &mut scratch),
+                    expected.as_ref().map(|(score, _)| *score),
+                    "{label}"
+                );
+                assert_eq!(prepared.match_utf16(text), expected, "{label}");
+            }
+        }
+        let cases: [(&str, &str, Option<&[(usize, usize)]>); 5] = [
+            ("abab", "ab", Some(&[(0, 4)])),
+            ("İstanbul", "i", None),
+            ("İstanbul", "İ", Some(&[(0, 1)])),
+            ("ΟΣ", "ος", Some(&[(0, 2)])),
+            ("ΟΣΑ", "ος", None),
+        ];
+        for (text, query, expected) in cases {
+            let spans = PreparedQuery::new(query)
+                .match_utf16_with_scratch(text, &mut scratch)
+                .map(|(_, spans)| spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>());
+            assert_eq!(spans.as_deref(), expected, "text={text:?} query={query:?}");
         }
     }
 

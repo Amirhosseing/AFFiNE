@@ -1,6 +1,11 @@
 //! `threshold: 0` exact substring weighted search engine with UTF-16 highlight spans.
 
-use blocksuite_editor::{Utf16HighlightSpan, directory::PreparedQuery};
+use std::{cmp::Ordering, collections::BinaryHeap};
+
+use blocksuite_editor::{
+    Utf16HighlightSpan,
+    directory::{PreparedQuery, QueryScratch},
+};
 use serde::{Deserialize, Serialize};
 
 /// Field weights applied when combining exact substring match scores.
@@ -89,84 +94,175 @@ impl WeightedSearchEngine {
     }
 
     /// Ranks borrowed documents by the same rules as [`Self::search`].
+    ///
+    /// With a `limit`, the first pass only scores the documents without allocations, and a
+    /// bounded heap keeps the best `limit` of them. Highlights, matched tags, and owned
+    /// strings are built for those documents only. Without a limit, each document is matched
+    /// once.
     pub fn search_refs<'a>(
         &self,
         docs: impl IntoIterator<Item = SearchDocumentRef<'a>>,
         query: &str,
         limit: usize,
     ) -> Vec<SearchHit> {
-        let mut hits = Vec::new();
         let prepared = PreparedQuery::new(query);
+        let mut scratch = QueryScratch::default();
 
-        for doc in docs {
-            if query.is_empty() {
-                hits.push(SearchHit {
-                    doc_id: doc.id.to_owned(),
-                    title: doc.title.to_owned(),
-                    score: 0.0,
-                    title_highlights: Vec::new(),
-                    matched_tags: Vec::new(),
-                    body_highlights: Vec::new(),
-                    updated_at_ms: doc.updated_at_ms,
-                });
-                continue;
-            }
-
-            let mut total_score = 0.0;
-            let mut matched = false;
-
-            let title_highlights = if let Some((dist, spans)) = prepared.match_utf16(doc.title) {
-                matched = true;
-                total_score += self.weights.title * (1.0 - dist);
-                spans
+        if limit == 0 {
+            let mut hits: Vec<SearchHit> = if query.is_empty() {
+                docs.into_iter().map(|doc| empty_hit(doc, 0.0)).collect()
             } else {
-                Vec::new()
+                docs.into_iter()
+                    .filter_map(|doc| self.matched_hit(&prepared, doc, &mut scratch))
+                    .collect()
             };
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+            });
+            return hits;
+        }
 
-            let mut matched_tags = Vec::new();
-            for tag in doc.tags {
-                if let Some((dist, _)) = prepared.match_utf16(tag) {
-                    matched = true;
-                    total_score += self.weights.tags * (1.0 - dist);
-                    matched_tags.push(tag.clone());
-                }
+        let mut heap = BinaryHeap::with_capacity(limit.min(256));
+        for (seq, doc) in docs.into_iter().enumerate() {
+            let Some(score) = self.score(&prepared, query, doc, &mut scratch) else {
+                continue;
+            };
+            let candidate = Candidate { score, seq, doc };
+            if heap.len() < limit {
+                heap.push(candidate);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
             }
-
-            let body_highlights =
-                if let Some((dist, spans)) = prepared.match_utf16(doc.body_preview) {
-                    matched = true;
-                    total_score += self.weights.body * (1.0 - dist);
-                    spans
+        }
+        heap.into_sorted_vec()
+            .into_iter()
+            .filter_map(|Candidate { score, doc, .. }| {
+                if query.is_empty() {
+                    Some(empty_hit(doc, score))
                 } else {
-                    Vec::new()
-                };
+                    self.matched_hit(&prepared, doc, &mut scratch)
+                }
+            })
+            .collect()
+    }
 
-            if matched {
-                hits.push(SearchHit {
-                    doc_id: doc.id.to_owned(),
-                    title: doc.title.to_owned(),
-                    score: total_score,
-                    title_highlights,
-                    matched_tags,
-                    body_highlights,
-                    updated_at_ms: doc.updated_at_ms,
-                });
+    /// Matches every field of `doc` once against a non-empty query and builds its hit, or
+    /// returns `None` when no field matches.
+    fn matched_hit(
+        &self,
+        prepared: &PreparedQuery,
+        doc: SearchDocumentRef<'_>,
+        scratch: &mut QueryScratch,
+    ) -> Option<SearchHit> {
+        let mut score = 0.0;
+        let mut matched = false;
+        let mut title_highlights = Vec::new();
+        let mut matched_tags = Vec::new();
+        let mut body_highlights = Vec::new();
+        if let Some((dist, spans)) = prepared.match_utf16_with_scratch(doc.title, scratch) {
+            matched = true;
+            score += self.weights.title * (1.0 - dist);
+            title_highlights = spans;
+        }
+        for tag in doc.tags {
+            if let Some(dist) = prepared.score_with_scratch(tag, scratch) {
+                matched = true;
+                score += self.weights.tags * (1.0 - dist);
+                matched_tags.push(tag.clone());
             }
         }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-
-        if limit > 0 && hits.len() > limit {
-            hits.truncate(limit);
+        if let Some((dist, spans)) = prepared.match_utf16_with_scratch(doc.body_preview, scratch) {
+            matched = true;
+            score += self.weights.body * (1.0 - dist);
+            body_highlights = spans;
         }
-        hits
+        matched.then(|| SearchHit {
+            title_highlights,
+            matched_tags,
+            body_highlights,
+            ..empty_hit(doc, score)
+        })
+    }
+
+    /// Returns the weighted score of `doc`, or `None` when no field matches. An empty query
+    /// matches every document with score 0.
+    fn score(
+        &self,
+        prepared: &PreparedQuery,
+        query: &str,
+        doc: SearchDocumentRef<'_>,
+        scratch: &mut QueryScratch,
+    ) -> Option<f64> {
+        if query.is_empty() {
+            return Some(0.0);
+        }
+        let mut total_score = 0.0;
+        let mut matched = false;
+        let mut add = |weight: f64, text: &str, scratch: &mut QueryScratch| {
+            if let Some(dist) = prepared.score_with_scratch(text, scratch) {
+                matched = true;
+                total_score += weight * (1.0 - dist);
+            }
+        };
+        add(self.weights.title, doc.title, scratch);
+        for tag in doc.tags {
+            add(self.weights.tags, tag, scratch);
+        }
+        add(self.weights.body, doc.body_preview, scratch);
+        matched.then_some(total_score)
     }
 }
+
+/// Builds the hit of `doc` with `score` and no highlights or matched tags.
+fn empty_hit(doc: SearchDocumentRef<'_>, score: f64) -> SearchHit {
+    SearchHit {
+        doc_id: doc.id.to_owned(),
+        title: doc.title.to_owned(),
+        score,
+        title_highlights: Vec::new(),
+        matched_tags: Vec::new(),
+        body_highlights: Vec::new(),
+        updated_at_ms: doc.updated_at_ms,
+    }
+}
+
+/// Scored document in rank order: higher score, then newer `updated_at_ms`, then `doc_id`,
+/// then input order, so a bounded heap keeps the same documents as a stable full sort.
+struct Candidate<'a> {
+    score: f64,
+    seq: usize,
+    doc: SearchDocumentRef<'a>,
+}
+
+impl Ord for Candidate<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| other.doc.updated_at_ms.cmp(&self.doc.updated_at_ms))
+            .then_with(|| self.doc.id.cmp(other.doc.id))
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for Candidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Candidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Candidate<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +328,122 @@ mod tests {
                 assert_eq!(
                     top,
                     owned[..limit.min(owned.len())],
+                    "query={query:?} limit={limit}"
+                );
+            }
+        }
+    }
+
+    /// Builds a hit for every matching document and sorts them all, as the engine did
+    /// before it selected the top `limit` from scores only.
+    fn reference_search(docs: &[SearchDocument], query: &str, limit: usize) -> Vec<SearchHit> {
+        let weights = SearchWeights::default();
+        let prepared = PreparedQuery::new(query);
+        let mut hits = Vec::new();
+        for doc in docs {
+            let mut hit = SearchHit {
+                doc_id: doc.id.clone(),
+                title: doc.title.clone(),
+                score: 0.0,
+                title_highlights: Vec::new(),
+                matched_tags: Vec::new(),
+                body_highlights: Vec::new(),
+                updated_at_ms: doc.updated_at_ms,
+            };
+            if !query.is_empty() {
+                let mut matched = false;
+                if let Some((dist, spans)) = prepared.match_utf16(&doc.title) {
+                    matched = true;
+                    hit.score += weights.title * (1.0 - dist);
+                    hit.title_highlights = spans;
+                }
+                for tag in &doc.tags {
+                    if let Some((dist, _)) = prepared.match_utf16(tag) {
+                        matched = true;
+                        hit.score += weights.tags * (1.0 - dist);
+                        hit.matched_tags.push(tag.clone());
+                    }
+                }
+                if let Some((dist, spans)) = prepared.match_utf16(&doc.body_preview) {
+                    matched = true;
+                    hit.score += weights.body * (1.0 - dist);
+                    hit.body_highlights = spans;
+                }
+                if !matched {
+                    continue;
+                }
+            }
+            hits.push(hit);
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        if limit > 0 {
+            hits.truncate(limit);
+        }
+        hits
+    }
+
+    #[test]
+    fn top_k_search_equals_full_sort_for_all_limits_and_ties() {
+        let doc =
+            |id: String, title: &str, tags: &[&str], body: &str, updated_at_ms| SearchDocument {
+                id,
+                title: title.into(),
+                tags: tags.iter().map(|t| (*t).into()).collect(),
+                body_preview: body.into(),
+                updated_at_ms,
+            };
+        // Equal titles and timestamps put many equal ranks around every cut-off, and a
+        // repeated ID keeps the input order among fully equal documents.
+        let mut docs: Vec<SearchDocument> = (0..40)
+            .map(|i| {
+                doc(
+                    format!("d{:02}", (i * 7) % 40),
+                    ["Spec", "Spec notes", "Notes", "abab"][i % 4],
+                    &[["spec"], ["SPEC"], ["猫"], ["ΟΣΑ"]][i % 4],
+                    ["spec spec", "مرحبا Spec", "שלום spec", "前🚀猫后"][i % 3],
+                    (i % 3) as i64,
+                )
+            })
+            .collect();
+        docs.extend([
+            doc("dup".into(), "Spec", &[], "", 1),
+            doc("dup".into(), "Spec", &["x"], "", 1),
+            doc("i".into(), "İstanbul", &["ıi"], "Straße ﬁle", 5),
+            doc("k".into(), "\u{212A}elvin ΟΣ", &["ΟΣΑ"], "猫 spec", 5),
+            doc("e".into(), "😀a", &["🚀"], "👨‍👩‍👧‍👦 Family", 30),
+        ]);
+        let engine = WeightedSearchEngine::default();
+        let n = docs.len();
+        let queries = [
+            "",
+            "spec",
+            "e",
+            "ab",
+            "i",
+            "İ",
+            "ος",
+            "猫",
+            "🚀猫",
+            "مرحبا",
+            "שלום",
+            "missing",
+        ];
+        for query in queries {
+            for limit in [0, 1, 2, 3, 20, n - 1, n, n + 10] {
+                let expected = reference_search(&docs, query, limit);
+                assert_eq!(
+                    engine.search(&docs, query, limit),
+                    expected,
+                    "query={query:?} limit={limit}"
+                );
+                assert_eq!(
+                    engine.search_refs(docs.iter().map(SearchDocumentRef::from), query, limit),
+                    expected,
                     "query={query:?} limit={limit}"
                 );
             }
