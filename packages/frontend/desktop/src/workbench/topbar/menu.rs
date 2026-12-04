@@ -62,6 +62,17 @@ impl HeaderOverlay {
         }
     }
 
+    fn is_current(&self, shell: &DesktopShellView) -> bool {
+        match self.kind {
+            OverlayKind::Info | OverlayKind::Trash => {
+                doc_dialog_target_is_current(&self.target, shell)
+            }
+            OverlayKind::Menu { .. } | OverlayKind::Share { .. } => {
+                self.target.pane_index(shell).is_some()
+            }
+        }
+    }
+
     pub(super) fn share(target: DocTarget) -> Self {
         Self {
             target,
@@ -73,12 +84,48 @@ impl HeaderOverlay {
     }
 }
 
+fn doc_dialog_target_is_current(target: &DocTarget, shell: &DesktopShellView) -> bool {
+    shell.state.store.active_workspace().id == target.workspace
+        && shell.state.is_openable_doc(&target.doc)
+}
+
 impl DesktopShellView {
+    pub(crate) fn show_sidebar_doc_dialog(
+        &mut self,
+        doc: &str,
+        trash: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.is_openable_doc(doc) || (trash && self.state.store.is_readonly_sqlite()) {
+            return;
+        }
+        let pane = self.state.split.active();
+        let target = DocTarget {
+            workspace: self.state.store.active_workspace().id.clone(),
+            pane: pane.id,
+            tab: pane.active_tab().id,
+            doc: doc.to_owned(),
+        };
+        self.show_header_overlay(
+            HeaderOverlay {
+                target,
+                kind: if trash {
+                    OverlayKind::Trash
+                } else {
+                    OverlayKind::Info
+                },
+            },
+            window,
+            cx,
+        );
+    }
+
     pub(in crate::workbench) fn drop_stale_header_controls(&mut self, cx: &mut Context<Self>) {
         if self
             .header_overlay
             .as_ref()
-            .is_some_and(|overlay| overlay.target.pane_index(self).is_none())
+            .is_some_and(|overlay| !overlay.is_current(self))
         {
             self.header_overlay = None;
         }
@@ -253,9 +300,11 @@ pub(in crate::workbench) fn render_header_overlay(
     cx: &mut Context<DesktopShellView>,
 ) -> Option<AnyElement> {
     let overlay = shell.header_overlay.as_ref()?;
+    if !overlay.is_current(shell) {
+        return None;
+    }
     let target = &overlay.target;
     let entry = shell.state.store.get_doc(&target.doc)?;
-    let mode = shell.state.split.panes[target.pane_index(shell)?].active_mode();
     let locked = shell.state.store.is_readonly_sqlite() || entry.meta.trashed;
     let full_width = shell.state.effective_page_full_width(&target.doc);
     let (width, height) = size;
@@ -268,7 +317,8 @@ pub(in crate::workbench) fn render_header_overlay(
         if entry.meta.trashed {
             return None;
         }
-        let is_page = mode == DocViewMode::Page;
+        let is_page =
+            shell.state.split.panes[target.pane_index(shell)?].active_mode() == DocViewMode::Page;
         let is_journal = entry.meta.journal_date.is_some();
         let (mode, view_mode, convert_label, convert_icon) = match entry.meta.default_mode {
             DocMode::Page => (
@@ -523,9 +573,22 @@ pub(in crate::workbench) fn render_header_overlay(
                                 palette.danger.opacity(0.88),
                                 palette,
                                 cx.listener(move |shell, _, window, cx| {
-                                    if target.activate(shell) {
+                                    if doc_dialog_target_is_current(&target, shell)
+                                        && !shell.state.store.is_readonly_sqlite()
+                                    {
                                         shell.sync_editors(cx);
-                                        shell.state.trash_header_doc(&target.doc);
+                                        let pane = target.pane_index(shell).or_else(|| {
+                                            shell.state.split.panes.iter().position(|pane| {
+                                                pane.active_route().doc_id()
+                                                    == Some(target.doc.as_str())
+                                            })
+                                        });
+                                        if let Some(pane) = pane {
+                                            shell.state.split.focus_pane(pane);
+                                            shell.state.trash_header_doc(&target.doc);
+                                        } else {
+                                            shell.state.trash_doc(&target.doc);
+                                        }
                                     }
                                     shell.close_header_overlay(window, cx);
                                 }),
@@ -548,6 +611,7 @@ pub(in crate::workbench) fn render_header_overlay(
             ));
         }
         OverlayKind::Share { choices, copied } => {
+            let mode = shell.state.split.panes[target.pane_index(shell)?].active_mode();
             let default = (mode == DocViewMode::Edgeless).then_some(mode);
             let origin = if shell.state.web_chrome {
                 playground::default_block_link_origin()

@@ -17,6 +17,7 @@ use crate::{
         route_row,
     },
     split_view::DesktopRoute,
+    theme_color, theme_tokens_for,
     workbench::DesktopShellView,
 };
 
@@ -48,20 +49,27 @@ pub(super) fn render_row(
         )
         .into_any_element(),
         SidebarRow::Section(section) => presentation.section(*section).into_any_element(),
-        SidebarRow::Empty(message, depth) => div()
-            .flex()
-            .items_center()
-            .h(px(36.0))
-            .flex_shrink(0.0)
-            .pl(px(indent(*depth)))
-            .when(*depth == 0, |el| el.justify_center())
-            .text_size(px(13.0))
-            .text_color(palette.text_muted)
-            .when(*message == "No tags", |el| {
-                el.gap(px(8.0)).child(icon_view(TAG_ICON_SVG, palette))
-            })
-            .child(*message)
-            .into_any_element(),
+        SidebarRow::Empty(message, depth) => {
+            let theme = presentation.theme();
+            div()
+                .flex()
+                .items_center()
+                .h(px(30.0))
+                .flex_shrink(0.0)
+                .pl(px(indent(*depth) + 28.0))
+                .text_size(px(13.0))
+                .line_height(px(22.0))
+                .text_color(theme_color(
+                    theme,
+                    "--affine-v2-text-disable",
+                    theme.text_secondary,
+                ))
+                .child(*message)
+                .into_any_element()
+        }
+        SidebarRow::EmptySection(section) => {
+            presentation.empty_section(*section).into_any_element()
+        }
         SidebarRow::Favorite(doc_id) => presentation.document(
             SidebarRowKey::Favorite(doc_id.clone()),
             ui::snap_id!("desktop.sidebar.fav.{doc_id}"),
@@ -156,11 +164,7 @@ pub(super) fn render_row(
             let Some(tag) = views.tags.get(*index) else {
                 return div().into_any_element();
             };
-            let theme = if palette.bg_canvas.l < 0.5 {
-                &ui_tokens::DARK_THEME
-            } else {
-                &ui_tokens::LIGHT_THEME
-            };
+            let theme = presentation.theme();
             let id = &tag.definition.id;
             presentation.group(
                 SidebarRowKey::Tag(id.clone()),
@@ -189,6 +193,107 @@ struct RowPresentation<'a, 'b> {
 }
 
 impl RowPresentation<'_, '_> {
+    fn theme(&self) -> &'static ui_tokens::ThemeTokens {
+        theme_tokens_for(if self.palette.bg_canvas.l < 0.5 {
+            ui_tokens::ThemeMode::Dark
+        } else {
+            ui_tokens::ThemeMode::Light
+        })
+    }
+
+    fn empty_section(&self, section: SidebarSection) -> ui::Div {
+        let (message, icon, action) = match section {
+            SidebarSection::Favorites => (
+                "No favorites",
+                ui_tokens::icons::FAVORITE.svg.as_bytes(),
+                None,
+            ),
+            SidebarSection::Folders => (
+                "No folders",
+                FOLDER_ICON_SVG,
+                Some(("desktop.sidebar.empty.new_folder", "New folder")),
+            ),
+            SidebarSection::Collections => (
+                "No collections",
+                COLLECTION_ICON_SVG,
+                Some(("desktop.sidebar.empty.new_collection", "New collection")),
+            ),
+            SidebarSection::Tags => ("No tags", TAG_ICON_SVG, None),
+            SidebarSection::Others => return div(),
+        };
+        let palette = self.palette;
+        let theme = self.theme();
+        let icon_bg = theme_color(
+            theme,
+            "--affine-v2-button-emptyIconBackground",
+            theme.background_secondary,
+        );
+        let icon_color = theme_color(theme, "--affine-v2-icon-secondary", theme.text_secondary);
+        let message_color = theme_color(theme, "--affine-v2-text-tertiary", theme.text_secondary);
+        let button_bg = theme_color(
+            theme,
+            "--affine-v2-button-secondary",
+            theme.background_primary,
+        );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_shrink(0.0)
+            .items_center()
+            .py(px(12.0))
+            .gap(px(4.0))
+            .text_size(px(13.0))
+            .text_color(message_color)
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded(px(18.0))
+                    .bg(icon_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_view(icon, palette).text_color(icon_color)),
+            )
+            .child(div().line_height(px(22.0)).child(message))
+            .children(action.map(|(id, label)| {
+                div()
+                    .id(id)
+                    .snapshot(id, Some("desktop.sidebar"))
+                    .mt(px(8.0))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(button_bg)
+                    .text_color(palette.text_primary)
+                    .child(label)
+                    .when(self.readonly, |button| button.opacity(0.3))
+                    .when(!self.readonly, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(palette.hover_overlay))
+                            .on_click(self.cx.listener(
+                                move |this, event: &ui::ClickEvent, window, cx| {
+                                    this.state.sidebar.dismiss_popups();
+                                    add_doc_or_folder(
+                                        this,
+                                        &TreeTarget::Section(section),
+                                        event.position(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                },
+                            ))
+                    })
+            }))
+    }
+
     fn section(&self, section: SidebarSection) -> ui::Stateful<ui::Div> {
         let (snap_id, parent_id, add_snap_id, label) = match section {
             SidebarSection::Favorites => (
@@ -304,7 +409,8 @@ impl RowPresentation<'_, '_> {
                 close_drawer(&mut this.state.sidebar, window);
                 cx.notify();
             }));
-        self.actions(row, &key, target, false).into_any_element()
+        self.actions(row, &key, target, !self.readonly)
+            .into_any_element()
     }
 
     fn group(
@@ -331,6 +437,7 @@ impl RowPresentation<'_, '_> {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        let add_child = matches!(route, DesktopRoute::Tag(_)) && !self.readonly;
         let target = TreeTarget::Group(route.clone());
         let row = row_shell(
             key.element_id(),
@@ -346,7 +453,8 @@ impl RowPresentation<'_, '_> {
             cx.notify();
         }));
         let row = self.hover_row(row, key.clone());
-        self.actions(row, &key, target, false).into_any_element()
+        self.actions(row, &key, target, add_child)
+            .into_any_element()
     }
 
     fn node(
@@ -427,17 +535,28 @@ impl RowPresentation<'_, '_> {
             self.cx
                 .listener(move |this, event: &ui::MouseDownEvent, _, cx| {
                     this.state.sidebar.dismiss_popups();
-                    this.state.sidebar.popup =
-                        Some(Popup::Tree(TreeMenu::new(menu.clone(), event.position)));
+                    this.state.sidebar.popup = Some(Popup::Tree(TreeMenu::new(
+                        menu.clone(),
+                        event.position,
+                        &this.state,
+                    )));
                     cx.stop_propagation();
                     cx.notify();
                 }),
         )
         .when(self.show_actions(key), |el| {
             el.when(add_child, |el| {
-                el.child(self.action_button("add", target.clone(), true))
+                el.child(
+                    self.action_button("add", target.clone(), true)
+                        .size(px(24.0))
+                        .snapshot("desktop.sidebar.node.add", Some("desktop.sidebar")),
+                )
             })
-            .child(self.action_button("more", target, false))
+            .child(
+                self.action_button("more", target, false)
+                    .size(px(24.0))
+                    .snapshot("desktop.sidebar.node.more", Some("desktop.sidebar")),
+            )
         })
     }
 
@@ -477,6 +596,7 @@ impl RowPresentation<'_, '_> {
                                     this.state.sidebar.popup = Some(Popup::Tree(TreeMenu::new(
                                         target.clone(),
                                         event.position(),
+                                        &this.state,
                                     )));
                                 }
                                 cx.stop_propagation();

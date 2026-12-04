@@ -34,6 +34,7 @@ use crate::{
         merge_pending_updates,
     },
     showcase::SHOWCASE_WORKSPACE_ID,
+    split_view::DesktopRoute,
 };
 
 /// Stored update frames of each document of a workspace, in write order.
@@ -60,6 +61,11 @@ pub trait LocalDocStore {
     fn delete_doc(&self, workspace_id: &str, doc_id: &str);
     /// Remember the active workspace and the document that its active pane shows.
     fn set_route(&self, workspace_id: &str, doc_id: Option<&str>);
+
+    /// Remember the active route on hosts that expose group destinations.
+    fn set_view_route(&self, workspace_id: &str, route: &DesktopRoute) {
+        self.set_route(workspace_id, route.doc_id());
+    }
 
     /// Read the media already stored for this workspace.
     fn load_blobs(&self, _workspace_id: &str) -> StoredBlobs {
@@ -290,9 +296,8 @@ impl LocalWorkspaces {
     }
 }
 
-/// What the shell last wrote: the active workspace, its document list revision, and the
-/// open document.
-type SavedView = (String, u64, Option<String>);
+/// The active workspace, its document list revision, and the route at the last save.
+type SavedView = (String, u64, DesktopRoute);
 
 pub(super) struct LocalBinding {
     workspaces: Rc<LocalWorkspaces>,
@@ -609,30 +614,30 @@ impl DesktopShellView {
         } else {
             local.workspaces.save_queued(false);
         }
-        let doc = self.state.split.active().active_route().doc_id();
-        let view = (active, store.derived.meta_rev, doc.map(str::to_owned));
+        let route = self.state.split.active().active_route();
+        let view = (active, store.derived.meta_rev, route.clone());
         if local
             .saved
             .as_ref()
             .is_none_or(|saved| (&saved.0, &saved.2) != (&view.0, &view.2))
         {
-            local.workspaces.store.set_route(&view.0, doc);
+            local.workspaces.store.set_view_route(&view.0, route);
         }
         local.saved = Some(view);
     }
 
-    /// Save at once when the active workspace, its document list, or the open document
+    /// Save at once when the active workspace, its document list, or the active route
     /// changed since the last save.
     pub(super) fn save_local_workspaces_if_changed(&mut self) {
         let Some(local) = &self.local else {
             return;
         };
         let store = &self.state.store;
-        let doc = self.state.split.active().active_route().doc_id();
-        let unchanged = local.saved.as_ref().is_some_and(|(id, rev, saved_doc)| {
+        let route = self.state.split.active().active_route();
+        let unchanged = local.saved.as_ref().is_some_and(|(id, rev, saved_route)| {
             *id == store.active_workspace().id
                 && *rev == store.derived.meta_rev
-                && saved_doc.as_deref() == doc
+                && saved_route == route
         });
         if !unchanged {
             self.save_local_workspaces();

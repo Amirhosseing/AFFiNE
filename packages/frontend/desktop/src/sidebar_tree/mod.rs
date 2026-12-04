@@ -28,6 +28,7 @@ const TREE_BOTTOM: f32 = 12.0;
 pub(crate) enum SidebarRow {
     Trash,
     Empty(&'static str, usize),
+    EmptySection(SidebarSection),
     Section(SidebarSection),
     Favorite(String),
     Folder {
@@ -107,6 +108,7 @@ impl SidebarRowKey {
 enum RowRef {
     Trash,
     Empty(&'static str, u16),
+    EmptySection(SidebarSection),
     Section(SidebarSection),
     Favorite(u32),
     Folder {
@@ -135,7 +137,8 @@ impl RowRef {
     fn extent(&self) -> f32 {
         let height = match self {
             Self::Section(_) => 24.0,
-            Self::Empty(_, _) => 36.0,
+            Self::EmptySection(SidebarSection::Folders | SidebarSection::Collections) => 128.0,
+            Self::EmptySection(_) => 86.0,
             _ => 30.0,
         };
         height + ROW_GAP
@@ -297,12 +300,12 @@ fn build_row_refs_with_lookup(
     views: &DocViews,
     expanded_groups: Option<&ExpandedGroupsLookup<'_>>,
 ) {
-    for (section, empty) in [
-        (SidebarSection::Favorites, "No favorites"),
-        (SidebarSection::Folders, "Empty"),
-        (SidebarSection::Tags, "No tags"),
-        (SidebarSection::Collections, "No collections"),
-        (SidebarSection::Others, "Empty"),
+    for section in [
+        SidebarSection::Favorites,
+        SidebarSection::Folders,
+        SidebarSection::Tags,
+        SidebarSection::Collections,
+        SidebarSection::Others,
     ] {
         rows.push(RowRef::Section(section));
         if !sidebar.expanded_sections.contains(&section) {
@@ -323,7 +326,7 @@ fn build_row_refs_with_lookup(
                         .is_some_and(|groups| groups.has_tag(&tag.definition.id))
                     {
                         if tag.docs.is_empty() {
-                            rows.push(RowRef::Empty("Empty", 1));
+                            rows.push(RowRef::Empty("No docs", 1));
                         } else {
                             rows.reserve(tag.docs.len());
                             rows.extend((0..tag.docs.len() as u32).map(|doc_idx| RowRef::TagDoc {
@@ -342,7 +345,7 @@ fn build_row_refs_with_lookup(
                         .is_some_and(|groups| groups.has_collection(&collection.id))
                     {
                         if views.collection_counts.get(index) == Some(&0) {
-                            rows.push(RowRef::Empty("Empty", 1));
+                            rows.push(RowRef::Empty("Empty collection", 1));
                         } else {
                             for (visible_idx, doc_id) in views.visible.iter().enumerate() {
                                 if store
@@ -362,7 +365,7 @@ fn build_row_refs_with_lookup(
             SidebarSection::Others => rows.push(RowRef::Trash),
         }
         if start == rows.len() {
-            rows.push(RowRef::Empty(empty, 0));
+            rows.push(RowRef::EmptySection(section));
         }
     }
 }
@@ -383,7 +386,7 @@ fn push_folder_row_refs(rows: &mut Vec<RowRef>, tree: &SidebarFolderTree, sideba
                 if sidebar.expanded_folders.contains(id) {
                     let children = tree.children(Some(id));
                     if children.is_empty() {
-                        rows.push(RowRef::Empty("Empty", depth + 1));
+                        rows.push(RowRef::Empty("Empty folder", depth + 1));
                     } else {
                         rows.reserve(children.len());
                         pending.extend(
@@ -440,6 +443,7 @@ fn materialize_row(
 ) -> Option<SidebarRow> {
     match row_ref {
         RowRef::Trash => Some(SidebarRow::Trash),
+        RowRef::EmptySection(section) => Some(SidebarRow::EmptySection(*section)),
         RowRef::Empty(msg, depth) => Some(SidebarRow::Empty(msg, usize::from(*depth))),
         RowRef::Section(section) => Some(SidebarRow::Section(*section)),
         RowRef::Favorite(idx) => views
@@ -624,7 +628,7 @@ mod tests {
             .collect();
         assert_eq!(
             tag_rows,
-            [&SidebarRow::Tag(0), &SidebarRow::Empty("Empty", 1)]
+            [&SidebarRow::Tag(0), &SidebarRow::Empty("No docs", 1)]
         );
         assert!(store.docs_for_tag("architecture").is_empty());
         assert!(store.search_tag_docs("architecture", 8).is_empty());
@@ -635,6 +639,34 @@ mod tests {
                 .all(|hit| hit.matched_tags.is_empty())
         );
         assert_eq!(store.docs[&docs[0]].meta.tags, ["architecture"]);
+    }
+
+    #[test]
+    fn sidebar_empty_children_use_their_node_labels() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        store.switch_workspace(1);
+        let mut sidebar = SidebarState::default();
+        let folder = store.create_folder("Folder", None);
+        sidebar.expanded_folders.insert(folder);
+        assert!(store.create_collection("Collection"));
+        assert!(store.create_tag("Tag"));
+        sidebar.expanded_groups.extend([
+            TreeGroup::Collection(store.collections[0].id.clone()),
+            TreeGroup::Tag(store.views().tags[0].definition.id.clone()),
+        ]);
+
+        let rows = build_rows(&sidebar, &store);
+        for (node, message) in [
+            (SidebarSection::Folders, "Empty folder"),
+            (SidebarSection::Tags, "No docs"),
+            (SidebarSection::Collections, "Empty collection"),
+        ] {
+            let section = rows
+                .iter()
+                .position(|row| *row == SidebarRow::Section(node))
+                .unwrap();
+            assert_eq!(rows[section + 2], SidebarRow::Empty(message, 1));
+        }
     }
 
     #[test]
@@ -1179,7 +1211,7 @@ mod tests {
         ));
         assert!(matches!(refs[tag0_pos + 2], RowRef::Tag(1)));
         assert!(matches!(refs[tag0_pos + 3], RowRef::Tag(2)));
-        assert!(matches!(refs[tag0_pos + 4], RowRef::Empty("Empty", 1)));
+        assert!(matches!(refs[tag0_pos + 4], RowRef::Empty("No docs", 1)));
 
         // 3. Full expansion (all 1024 tags + all 1024 collections = 2048 expanded groups).
         for i in 0..group_count {

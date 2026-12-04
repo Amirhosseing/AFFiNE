@@ -22,6 +22,8 @@ pub struct WebDesktopMountOptions {
     pub editor_font: EditorFontPreferences,
     pub initial_workspace_id: Option<String>,
     pub initial_doc_id: Option<String>,
+    pub initial_tag_id: Option<String>,
+    pub initial_collection_id: Option<String>,
     pub initial_doc_mode: Option<DocMode>,
     pub initial_block_ids: Vec<String>,
     pub initial_element_ids: Vec<String>,
@@ -38,6 +40,8 @@ impl Default for WebDesktopMountOptions {
             editor_font: EditorFontPreferences::default(),
             initial_workspace_id: None,
             initial_doc_id: None,
+            initial_tag_id: None,
+            initial_collection_id: None,
             initial_doc_mode: None,
             initial_block_ids: Vec::new(),
             initial_element_ids: Vec::new(),
@@ -125,6 +129,18 @@ impl WebDesktopMountOptions {
                 }
                 None => {}
             }
+        } else if let Some(tag_id) = &self.initial_tag_id
+            && state.store.views().tag(tag_id).is_some()
+        {
+            state.navigate_active_pane(DesktopRoute::Tag(tag_id.clone()));
+        } else if let Some(collection_id) = &self.initial_collection_id
+            && state
+                .store
+                .collections
+                .iter()
+                .any(|collection| &collection.id == collection_id)
+        {
+            state.navigate_active_pane(DesktopRoute::Collection(collection_id.clone()));
         }
         if self.split_view {
             let initial_pane = state.split.active_pane;
@@ -202,7 +218,10 @@ mod web_store {
 
     use wasm_bindgen::prelude::wasm_bindgen;
 
-    use crate::workbench::{LocalDocStore, StoredWorkspaces};
+    use crate::{
+        split_view::DesktopRoute,
+        workbench::{LocalDocStore, StoredWorkspaces},
+    };
 
     #[wasm_bindgen]
     extern "C" {
@@ -243,7 +262,13 @@ mod web_store {
         fn retry_blob_writes(this: &WebDesktopStore);
 
         #[wasm_bindgen(method, js_name = setRoute)]
-        fn set_route(this: &WebDesktopStore, workspace_id: &str, doc_id: Option<String>);
+        fn set_route(
+            this: &WebDesktopStore,
+            workspace_id: &str,
+            doc_id: Option<String>,
+            tag_id: Option<String>,
+            collection_id: Option<String>,
+        );
 
         #[wasm_bindgen(method, js_name = reportError)]
         pub fn report_error(this: &WebDesktopStore, message: &str);
@@ -325,7 +350,17 @@ mod web_store {
         }
 
         fn set_route(&self, workspace_id: &str, doc_id: Option<&str>) {
-            WebDesktopStore::set_route(self, workspace_id, doc_id.map(str::to_owned));
+            WebDesktopStore::set_route(self, workspace_id, doc_id.map(str::to_owned), None, None);
+        }
+
+        fn set_view_route(&self, workspace_id: &str, route: &DesktopRoute) {
+            let (doc_id, tag_id, collection_id) = match route {
+                DesktopRoute::Doc(id) => (Some(id.clone()), None, None),
+                DesktopRoute::Tag(id) => (None, Some(id.clone()), None),
+                DesktopRoute::Collection(id) => (None, None, Some(id.clone())),
+                _ => (None, None, None),
+            };
+            WebDesktopStore::set_route(self, workspace_id, doc_id, tag_id, collection_id);
         }
     }
 }
@@ -349,6 +384,12 @@ extern "C" {
 
     #[wasm_bindgen(method, getter, js_name = initialDocMode)]
     fn initial_doc_mode(this: &WebDesktopHost) -> Option<String>;
+
+    #[wasm_bindgen(method, getter, js_name = initialTagId)]
+    fn initial_tag_id(this: &WebDesktopHost) -> Option<String>;
+
+    #[wasm_bindgen(method, getter, js_name = initialCollectionId)]
+    fn initial_collection_id(this: &WebDesktopHost) -> Option<String>;
 
     #[wasm_bindgen(method, getter, js_name = initialBlockIds)]
     fn initial_block_ids(this: &WebDesktopHost) -> Option<js_sys::Array>;
@@ -478,6 +519,10 @@ pub fn wasm_desktop_main(
         },
         initial_workspace_id: workspace_id,
         initial_doc_id: doc_id,
+        initial_tag_id: host.as_ref().and_then(WebDesktopHost::initial_tag_id),
+        initial_collection_id: host
+            .as_ref()
+            .and_then(WebDesktopHost::initial_collection_id),
         initial_block_ids: read_ids(WebDesktopHost::initial_block_ids),
         initial_element_ids: read_ids(WebDesktopHost::initial_element_ids),
         initial_doc_mode: match host
@@ -586,6 +631,53 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cold_desktop_resolves_groups_in_the_requested_workspace_after_valid_docs() {
+        let workspace = crate::showcase::SHOWCASE_WORKSPACE_IDS[0];
+        let initial = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let tag = initial.store.views().tags[0].definition.id.clone();
+        let collection = initial.store.collections[0].id.clone();
+        let doc = initial.split.active().active_route().clone();
+        for (doc_id, tag_id, collection_id, expected) in [
+            (
+                None,
+                Some(tag.clone()),
+                None,
+                DesktopRoute::Tag(tag.clone()),
+            ),
+            (
+                Some("missing-doc".into()),
+                Some("missing-tag".into()),
+                Some(collection.clone()),
+                DesktopRoute::Collection(collection),
+            ),
+            (
+                doc.doc_id().map(str::to_owned),
+                Some(tag),
+                None,
+                doc.clone(),
+            ),
+            (
+                None,
+                Some("missing-tag".into()),
+                Some("missing-collection".into()),
+                doc,
+            ),
+        ] {
+            let (state, _) = WebDesktopMountOptions {
+                initial_workspace_id: Some(workspace.into()),
+                initial_doc_id: doc_id,
+                initial_tag_id: tag_id,
+                initial_collection_id: collection_id,
+                ..Default::default()
+            }
+            .build_state(None, 0)
+            .unwrap();
+            assert_eq!(state.store.active_workspace().id, workspace);
+            assert_eq!(state.split.active().active_route(), &expected);
+        }
+    }
 
     #[test]
     fn cold_block_link_selects_the_ordered_page_targets_in_the_requested_workspace() {

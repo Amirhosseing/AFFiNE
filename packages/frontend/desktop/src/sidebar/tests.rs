@@ -24,12 +24,16 @@ impl TestShell {
     }
 
     fn at_width(width: u32, web_chrome: bool) -> Self {
+        Self::at_size(width, 800, web_chrome)
+    }
+
+    fn at_size(width: u32, height: u32, web_chrome: bool) -> Self {
         let storage = Rc::new(LocalUpdates::default());
         let (mut state, sessions) =
             DesktopAppState::open_local(&storage.0.borrow(), ThemeMode::Light, "2026-12-02", 123)
                 .expect("local workspace");
         state.web_chrome = web_chrome;
-        let platform = HeadlessPlatform::new(width, 800, 1.0);
+        let platform = HeadlessPlatform::new(width, height, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let handle = app.update(|cx| {
             register_desktop_fonts(cx).expect("desktop fonts");
@@ -37,7 +41,7 @@ impl TestShell {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.0), px(0.0)),
-                        size(px(width as f32), px(800.0)),
+                        size(px(width as f32), px(height as f32)),
                     ))),
                     ..WindowOptions::default()
                 },
@@ -410,4 +414,421 @@ fn floating_sidebar_keeps_popups_open_and_yields_to_modals_and_narrow_windows() 
     app.hover(toggle);
     app.move_pointer(point(px(6.0), px(140.0)));
     assert!(!has(floating));
+}
+
+#[cfg(test)]
+mod document_menu {
+    use super::*;
+
+    #[test]
+    fn sidebar_doc_menu_runs_document_commands() {
+        use crate::DesktopRoute;
+
+        for command in [
+            "Remove from favourites",
+            "Open in new tab",
+            "Open in split view",
+            "Duplicate",
+            "Add linked doc",
+        ] {
+            let app = TestShell::new();
+            let (id, tabs, count, refs) = app.shell(|view, _, _| {
+                let state = view.state();
+                let doc = state.store.favorite_docs()[0];
+                (
+                    doc.id.clone(),
+                    state.split.panes[0].tabs.len(),
+                    state.store.docs.len(),
+                    doc.outgoing_refs.clone(),
+                )
+            });
+            let sibling = if command == "Add linked doc" {
+                let sibling = app.shell(|view, _, cx| {
+                    let pane = view.state.split.active().id;
+                    view.state.open_doc_in_split_with_mode(
+                        id.clone(),
+                        crate::split_view::DocViewMode::Page,
+                    );
+                    cx.notify();
+                    pane
+                });
+                app.frame();
+                Some(sibling)
+            } else {
+                None
+            };
+            app.hover(&format!("desktop.sidebar.fav.{id}"));
+            app.click("desktop.sidebar.node.more");
+            app.click(command);
+            let state = app.reopen();
+            let doc = state.store.get_doc(&id).expect("source document");
+            match command {
+                "Remove from favourites" => assert!(!doc.meta.is_favorite),
+                "Duplicate" => {
+                    assert_eq!(state.store.docs.len(), count + 1);
+                    assert!(state.store.docs.values().any(|copy| {
+                        copy.meta.id != id
+                            && copy.meta.title == format!("Copy of {}", doc.meta.title)
+                    }));
+                }
+                "Add linked doc" => {
+                    use blocksuite_playground_doc::read::BlockContent;
+
+                    assert_eq!(state.store.docs.len(), count + 1);
+                    let child = app.shell(|view, _, _| {
+                        view.state
+                            .split
+                            .active()
+                            .active_route()
+                            .doc_id()
+                            .expect("new page is open")
+                            .to_owned()
+                    });
+                    assert_ne!(id, child);
+                    assert!(!refs.contains(&child));
+                    app.shell(|view, _, cx| {
+                        let editor = view
+                            .editor_host()
+                            .pane_entity(sibling.expect("sibling pane"))
+                            .expect("mounted parent editor");
+                        let snapshot = editor.read(cx).page_snapshot().expect("parent snapshot");
+                        assert!(
+                            blocksuite_playground_doc::refs::extract_outbound_doc_refs(snapshot)
+                                .iter()
+                                .any(|edge| edge.target_doc_id == child)
+                        );
+                    });
+                    assert!(
+                        doc.meta.outgoing_refs.contains(&child),
+                        "persisted links: {:?}",
+                        doc.meta.outgoing_refs
+                    );
+                    let page = state.store.get_doc(&child).expect("saved page");
+                    assert!(!page.meta.trashed);
+                    let root = page.snapshot.root.as_ref().expect("page root");
+                    assert!(
+                        matches!(&root.content, BlockContent::Page { title } if title.plain.is_empty())
+                    );
+                }
+                "Open in new tab" => app.shell(|view, _, _| {
+                    let pane = &view.state().split.panes[0];
+                    assert_eq!(pane.tabs.len(), tabs + 1);
+                    assert_eq!(pane.active_route(), &DesktopRoute::Doc(id.clone()));
+                }),
+                "Open in split view" => app.shell(|view, _, _| {
+                    let split = &view.state().split;
+                    assert!(split.is_split());
+                    assert_eq!(
+                        split.active().active_route(),
+                        &DesktopRoute::Doc(id.clone())
+                    );
+                }),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_doc_dialogs_target_a_document_outside_the_active_pane() {
+        let app = TestShell::new();
+        let (id, route) = app.shell(|view, _, _| {
+            let route = view.state.split.active().active_route();
+            let doc = view
+                .state
+                .store
+                .favorite_docs()
+                .into_iter()
+                .find(|doc| route.doc_id() != Some(doc.id.as_str()))
+                .expect("favorite outside the active pane");
+            (doc.id.clone(), route.clone())
+        });
+        let row = format!("desktop.sidebar.fav.{id}");
+        let has =
+            |id: &str| app.shell(|_, window, _| window.frame_snapshot().elements.contains_key(id));
+
+        app.right_click(&row);
+        app.click("View Info");
+        assert!(has("desktop.header.dialog"));
+        assert!(has("desktop.header.info.tag.add"));
+        app.key("escape");
+        assert!(!has("desktop.header.dialog"));
+
+        for action in ["Cancel", "Escape", "Backdrop", "Confirm"] {
+            app.right_click(&row);
+            app.click("Move to trash");
+            assert!(has("desktop.header.dialog"));
+            let trashed = || {
+                app.shell(|view, _, _| {
+                    view.state
+                        .store
+                        .get_doc(&id)
+                        .expect("document")
+                        .meta
+                        .trashed
+                })
+            };
+            assert!(!trashed());
+            match action {
+                "Cancel" => app.click("desktop.header.trash.cancel"),
+                "Escape" => app.key("escape"),
+                "Backdrop" => {
+                    app.window.simulate_click(point(px(40.0), px(96.0)));
+                    app.frame();
+                }
+                "Confirm" => app.click("desktop.header.trash.confirm"),
+                _ => unreachable!(),
+            }
+            assert!(!has("desktop.header.dialog"));
+            assert_eq!(trashed(), action == "Confirm");
+            app.shell(|view, _, _| assert_eq!(view.state.split.active().active_route(), &route));
+        }
+        assert!(
+            app.reopen()
+                .store
+                .get_doc(&id)
+                .expect("saved document")
+                .meta
+                .trashed
+        );
+    }
+
+    #[test]
+    fn sidebar_doc_menu_split_follows_viewport_width() {
+        for (width, split) in [(320, false), (390, false), (639, false), (640, true)] {
+            let app = TestShell::at_width(width, false);
+            if !app.shell(|view, _, _| view.state.sidebar.open) {
+                app.click("desktop.topbar.sidebar_toggle");
+            }
+            let id = app.shell(|view, _, _| view.state().store.favorite_docs()[0].id.clone());
+            app.right_click(&format!("desktop.sidebar.fav.{id}"));
+            app.shell(|_, window, _| {
+                let frame = window.frame_snapshot();
+                assert!(frame.elements.contains_key("Open in new tab"));
+                assert_eq!(frame.elements.contains_key("Open in split view"), split);
+                let menu = frame.elements["desktop.sidebar.tree_menu"].bounds;
+                assert!(menu.x >= 0.0 && menu.x + menu.width <= width as f32);
+            });
+        }
+    }
+}
+
+#[test]
+fn sidebar_tree_menu_flips_up_and_scrolls_in_a_short_viewport() {
+    use super::{Popup, TreeMenu, TreeTarget};
+
+    for height in [220, 340] {
+        let app = TestShell::at_size(1280, height, false);
+        let origin = height as f32 - 8.0;
+        app.shell(|view, _, cx| {
+            let id = view.state.store.favorite_docs()[0].id.clone();
+            let target = TreeTarget::Doc {
+                id,
+                folder_id: Some("folder".into()),
+            };
+            view.state.sidebar.popup = Some(Popup::Tree(TreeMenu::new(
+                target,
+                point(px(180.0), px(origin)),
+                &view.state,
+            )));
+            cx.notify();
+        });
+        app.frame();
+        let menu = app.shell(|_, window, _| {
+            let frame = window.frame_snapshot();
+            let menu = frame.elements["desktop.sidebar.tree_menu"].bounds;
+            assert!(menu.y >= 0.0 && menu.y < origin);
+            assert!(menu.y + menu.height <= height as f32);
+            if height == 340 {
+                assert_eq!(menu.y + menu.height, origin);
+            }
+            menu
+        });
+        if height == 220 {
+            let position = point(px(menu.x + 20.0), px(menu.y + 40.0));
+            app.move_pointer(position);
+            app.window
+                .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+                    position,
+                    delta: ui::ScrollDelta::Pixels(point(px(0.0), px(-500.0))),
+                    ..Default::default()
+                }));
+            app.frame();
+            app.shell(|_, window, _| {
+                let trash = window.frame_snapshot().elements["Move to trash"].bounds;
+                assert!(
+                    trash.y >= menu.y && trash.y + trash.height <= menu.y + menu.height,
+                    "trash {trash:?} must scroll into the menu {menu:?}",
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn sidebar_tag_actions_create_open_and_persist_tagged_pages() {
+    use super::SidebarSection;
+    use crate::sidebar_tree::TreeGroup;
+
+    for action in ["desktop.sidebar.node.add", "New doc"] {
+        let app = TestShell::new();
+        let tag = app.shell(|view, _, cx| {
+            view.state.sidebar.expanded_sections = [SidebarSection::Tags].into();
+            assert!(view.state.store.create_tag("Sidebar test"));
+            cx.notify();
+            view.state
+                .store
+                .views()
+                .tags
+                .iter()
+                .find(|tag| tag.definition.name == "Sidebar test")
+                .expect("new tag")
+                .definition
+                .id
+                .clone()
+        });
+        app.frame();
+        let row = format!("desktop.sidebar.tag.{tag}");
+        app.hover(&row);
+        if action == "New doc" {
+            app.click("desktop.sidebar.node.more");
+        }
+        app.click(action);
+        let id = app.shell(|view, _, _| {
+            assert!(
+                view.state
+                    .sidebar
+                    .expanded_groups
+                    .contains(&TreeGroup::Tag(tag.clone()))
+            );
+            view.state
+                .split
+                .active()
+                .active_route()
+                .doc_id()
+                .expect("open page")
+                .to_owned()
+        });
+        assert_eq!(
+            app.reopen()
+                .store
+                .get_doc(&id)
+                .expect("saved page")
+                .meta
+                .tags,
+            [tag]
+        );
+    }
+}
+
+#[test]
+fn sidebar_empty_section_actions_create_folders_and_collections() {
+    use super::SidebarSection;
+
+    for (section, button) in [
+        (SidebarSection::Folders, "desktop.sidebar.empty.new_folder"),
+        (
+            SidebarSection::Collections,
+            "desktop.sidebar.empty.new_collection",
+        ),
+    ] {
+        let app = TestShell::new();
+        app.shell(|view, _, cx| {
+            view.state.switch_workspace(1);
+            if section == SidebarSection::Collections {
+                let ids: Vec<_> = view
+                    .state
+                    .store
+                    .collections
+                    .iter()
+                    .map(|col| col.id.clone())
+                    .collect();
+                for id in ids {
+                    assert!(view.state.store.delete_collection(&id));
+                }
+            }
+            view.state.sidebar.expanded_sections = [section].into();
+            cx.notify();
+        });
+        app.frame();
+        app.click(button);
+        assert!(app.name_is_open());
+        if section == SidebarSection::Folders {
+            app.shell(|view, _, _| {
+                let folder = view
+                    .state
+                    .store
+                    .folder_rows
+                    .iter()
+                    .find(|row| row.data == "New Folder")
+                    .expect("new folder");
+                assert!(view.state.sidebar.expanded_folders.contains(&folder.id));
+            });
+        }
+        app.input(|handler| handler.replace_text_in_range(None, "Sidebar test"));
+        app.key("enter");
+        app.shell(|view, _, _| {
+            assert!(view.state.sidebar.expanded_sections.contains(&section));
+            match section {
+                SidebarSection::Folders => assert!(
+                    view.state
+                        .store
+                        .folder_rows
+                        .iter()
+                        .any(|row| row.data == "Sidebar test")
+                ),
+                SidebarSection::Collections => assert!(
+                    view.state
+                        .store
+                        .collections
+                        .iter()
+                        .any(|row| row.name == "Sidebar test")
+                ),
+                _ => unreachable!(),
+            }
+        });
+    }
+}
+
+#[test]
+fn sidebar_group_context_menus_open_their_routes() {
+    use super::SidebarSection;
+    use crate::DesktopRoute;
+
+    for (section, command) in [
+        (SidebarSection::Collections, "Open"),
+        (SidebarSection::Collections, "Open in new tab"),
+        (SidebarSection::Collections, "Open in split view"),
+        (SidebarSection::Tags, "Open in new tab"),
+        (SidebarSection::Tags, "Open in split view"),
+    ] {
+        let app = TestShell::new();
+        let (node, route, tabs) = app.shell(|view, _, cx| {
+            view.state.sidebar.expanded_sections = [section].into();
+            cx.notify();
+            let store = &view.state.store;
+            let (node, route) = if section == SidebarSection::Collections {
+                let id = store.collections[0].id.clone();
+                (
+                    format!("desktop.sidebar.col.{id}"),
+                    DesktopRoute::Collection(id),
+                )
+            } else {
+                let id = store.views().tags[0].definition.id.clone();
+                (format!("desktop.sidebar.tag.{id}"), DesktopRoute::Tag(id))
+            };
+            (node, route, view.state.split.panes[0].tabs.len())
+        });
+        app.frame();
+        app.right_click(&node);
+        app.click(command);
+        app.shell(|view, _, _| {
+            let split = &view.state.split;
+            assert_eq!(split.active().active_route(), &route);
+            assert_eq!(split.is_split(), command == "Open in split view");
+            assert_eq!(
+                split.panes[0].tabs.len(),
+                tabs + usize::from(command == "Open in new tab")
+            );
+        });
+    }
 }

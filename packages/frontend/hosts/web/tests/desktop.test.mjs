@@ -1330,3 +1330,86 @@ void test('desktop keeps cold URL targets only for the matching route selected b
     );
   }
 });
+
+void test('desktop group URLs round-trip with one target and drop document selections', async () => {
+  const indexedDB = createMemoryIdbFactory();
+  const ids = ['ws'];
+  const initial = await openDesktopStore(ids, { indexedDB });
+  initial.pushUpdate('ws', 'page', Uint8Array.of(1));
+  await initial.flush();
+
+  for (const [key, id] of [
+    ['tag', 'tag / 文'],
+    ['collection', 'collection ?#&'],
+  ]) {
+    const location = {
+      href: 'https://example.com/desktop/?workspace=ws&doc=page&mode=edgeless&blockIds=note&elementIds=shape&theme=dark',
+    };
+    const history = {
+      replaceState(_state, _title, url) {
+        location.href = url.href;
+      },
+    };
+    const openStore = () =>
+      openDesktopStore(ids, { indexedDB, location, history });
+    const store = await openStore();
+    const setGroup = store =>
+      store.setRoute(
+        'ws',
+        undefined,
+        key === 'tag' ? id : undefined,
+        key === 'collection' ? id : undefined
+      );
+
+    setGroup(store);
+    const expected = new URLSearchParams({
+      workspace: 'ws',
+      theme: 'dark',
+      [key]: id,
+    });
+    assert.deepEqual([...new URL(location.href).searchParams], [...expected]);
+    const wasm = {
+      default() {},
+      web_desktop_workspace_ids: () => ids,
+      wasm_desktop_main(_dark, _split, workspace, doc, cold, _now, host) {
+        assert.equal(workspace, 'ws');
+        assert.equal(doc, undefined);
+        assert.equal(host.initialTagId, key === 'tag' ? id : undefined);
+        assert.equal(
+          host.initialCollectionId,
+          key === 'collection' ? id : undefined
+        );
+        assert.equal(host.initialDocMode, undefined);
+        assert.deepEqual(host.initialBlockIds, []);
+        assert.deepEqual(host.initialElementIds, []);
+        setGroup(cold);
+      },
+    };
+    await startDesktop(
+      wasm,
+      [],
+      new URL(location.href).search,
+      false,
+      {},
+      openStore
+    );
+    assert.deepEqual([...new URL(location.href).searchParams], [...expected]);
+    store.setRoute('ws', 'next-page');
+    assert.deepEqual(
+      [...new URL(location.href).searchParams],
+      [
+        ['workspace', 'ws'],
+        ['theme', 'dark'],
+        ['doc', 'next-page'],
+      ]
+    );
+    store.setRoute('ws');
+    assert.deepEqual(
+      [...new URL(location.href).searchParams],
+      [
+        ['workspace', 'ws'],
+        ['theme', 'dark'],
+      ]
+    );
+  }
+});

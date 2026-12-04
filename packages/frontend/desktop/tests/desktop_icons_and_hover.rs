@@ -49,7 +49,7 @@ fn sidebar_tree_menu_hover_uses_menu_color_only_when_enabled() -> Result<()> {
             let color = (!readonly).then_some(palette_for(theme).hover_color);
             for (trigger, label) in [
                 ("desktop.sidebar.fav.doc-arch", "Rename"),
-                ("desktop.sidebar.folder.f-eng", "New Page"),
+                ("desktop.sidebar.folder.f-eng", "New doc"),
             ] {
                 shell.right_click(trigger)?;
                 shell.bounds("desktop.sidebar.tree_menu")?;

@@ -241,20 +241,25 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     deleteDoc(workspaceId, docId) {
       enqueue(workspaceId, { docId, delete: true });
     },
-    setRoute(workspaceId, docId) {
+    setRoute(workspaceId, docId, tagId, collectionId) {
       if (!env.location || !env.history) return;
       const url = new URL(env.location.href);
       if (
+        !docId ||
         url.searchParams.get('workspace') !== workspaceId ||
-        url.searchParams.get('doc') !== (docId ?? null)
+        url.searchParams.get('doc') !== docId
       ) {
         for (const key of ['mode', 'blockIds', 'elementIds']) {
           url.searchParams.delete(key);
         }
       }
       url.searchParams.set('workspace', workspaceId);
+      for (const key of ['doc', 'tag', 'collection']) {
+        url.searchParams.delete(key);
+      }
       if (docId) url.searchParams.set('doc', docId);
-      else url.searchParams.delete('doc');
+      else if (tagId) url.searchParams.set('tag', tagId);
+      else if (collectionId) url.searchParams.set('collection', collectionId);
       env.history.replaceState(env.history.state, '', url);
     },
     reportError(message) {
@@ -297,6 +302,8 @@ function desktopHost(env, params, media) {
     ),
   ];
   return {
+    initialTagId: params.get('tag') || undefined,
+    initialCollectionId: params.get('collection') || undefined,
     initialBlockIds: ids('blockIds'),
     initialElementIds: ids('elementIds'),
     initialDocMode: mode === 'page' || mode === 'edgeless' ? mode : undefined,
