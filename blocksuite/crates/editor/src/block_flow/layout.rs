@@ -2,16 +2,12 @@ use std::{
     collections::{BTreeSet, HashMap},
     hash::{Hash, Hasher},
     rc::Rc,
-    sync::Arc,
 };
 
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, RichText, TextAlign as BlockAlign};
-use ui::{FontWeight, Hsla, TextAlign, Window};
+use ui::{Hsla, Window};
 
-use crate::{
-    rich_text::{RichParagraph, RichParagraphStyle},
-    theme::Palette,
-};
+use crate::theme::Palette;
 
 use super::*;
 
@@ -679,69 +675,8 @@ impl<'a> FlowPass<'a> {
         width: f32,
         align: BlockAlign,
     ) -> FlowTextLayout {
-        let width = width.max(1.0);
-        let family = self.input.typography.unwrap_or_default().style().family();
-        let has_workspace_index =
-            !self.input.page_titles.is_empty() || self.input.doc_directory.is_some();
-        let paragraph =
-            RichParagraph::from_delta_with_reference_resolver(text.delta.clone(), |page_id| {
-                if let Some(title) = self.input.page_titles.get(page_id) {
-                    crate::rich_text::ReferenceResolution::Found(title.clone())
-                } else if let Some(preview) = self
-                    .input
-                    .doc_directory
-                    .and_then(|dir| dir.doc_preview(&crate::directory::EditorDocId::from(page_id)))
-                {
-                    crate::rich_text::ReferenceResolution::Found(preview.title)
-                } else if has_workspace_index {
-                    crate::rich_text::ReferenceResolution::Deleted
-                } else {
-                    crate::rich_text::ReferenceResolution::Unknown
-                }
-            });
-        match paragraph {
-            Ok(paragraph) => {
-                let mut style = RichParagraphStyle::from_theme(self.input.theme.mode());
-                // Inline code is set 3px below the block's size; its measured box scales
-                // with it.
-                let code_font_size = (spec.font_size - 3.0).max(8.0);
-                let code_scale = code_font_size / style.code_font_size;
-                style.code_font_size = code_font_size;
-                style.code_baseline *= code_scale;
-                style.code_descent *= code_scale;
-                style.font_family = family.into();
-                style.font_size = spec.font_size;
-                style.base_weight = FontWeight(spec.font_weight);
-                style.line_height = spec.line_height;
-                style.baseline_offset = Some(spec.baseline);
-                style.letter_spacing = spec.letter_spacing;
-                style.align = match align {
-                    BlockAlign::Left => TextAlign::Left,
-                    BlockAlign::Center => TextAlign::Center,
-                    BlockAlign::Right => TextAlign::Right,
-                };
-                style.text_color = ink;
-                style.dpr = self.window.scale_factor();
-                FlowTextLayout::Rich(Arc::new(paragraph.layout(
-                    self.window.text_system(),
-                    &style,
-                    width,
-                )))
-            }
-            Err(_) => FlowTextLayout::Plain(Rc::new(layout_inline(
-                &text.plain,
-                &InlineStyle::new(family, spec.font_size, spec.font_weight, ink),
-                width,
-                spec.line_height,
-                InlineBaseline::At(spec.baseline),
-                match align {
-                    BlockAlign::Left => InlineAlign::Left,
-                    BlockAlign::Center => InlineAlign::Center,
-                    BlockAlign::Right => InlineAlign::Right,
-                },
-                self.window,
-            ))),
-        }
+        let prepared = self.prepare_block_text(text, spec, ink, align);
+        self.layout_block_text(prepared.as_ref(), &text.plain, spec, ink, width, align)
     }
 
     fn title_body(&mut self, title: &str) -> BlockBody {

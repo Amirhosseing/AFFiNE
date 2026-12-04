@@ -8,13 +8,19 @@
 //!   `column.background_color ?? row.background_color ?? default`.
 //! - Tables wider than the available container width expose horizontal scrolling via `code_scroll`.
 
-use blocksuite_playground_doc::read::{RichText, TableData, TextAlign as BlockAlign};
+use std::{rc::Rc, sync::Arc};
 
-use crate::theme::TYPOGRAPHY;
+use blocksuite_playground_doc::read::{RichText, TableData, TextAlign as BlockAlign};
+use ui::{FontWeight, Hsla, TextAlign};
+
+use crate::{
+    rich_text::{RichParagraph, RichParagraphStyle},
+    theme::TYPOGRAPHY,
+};
 
 use super::{
-    BlockBody, CARD_BLOCK_MARGIN, CodeScroll, FlowKind, FlowPass, FlowRect, Prim, TextSpec,
-    body::TableCellHit,
+    BlockBody, CARD_BLOCK_MARGIN, CodeScroll, FlowKind, FlowPass, FlowRect, FlowTextLayout,
+    InlineAlign, InlineBaseline, InlineStyle, Prim, TextSpec, body::TableCellHit, layout_inline,
 };
 
 const DEFAULT_COLUMN_WIDTH: f32 = 120.0;
@@ -26,6 +32,42 @@ const TABLE_PAD_LEFT: f32 = 10.0;
 const CELL_PAD_X: f32 = 10.0;
 const CELL_PAD_Y: f32 = 8.0;
 const CELL_LINE_H: f32 = 20.0;
+const CELL_MEASURE_WIDTH: f32 = COLUMN_MAX_WIDTH - 2.0 * CELL_PAD_X;
+
+fn reuse_cell_measurement(
+    measured: &mut FlowTextLayout,
+    short_graphemes: bool,
+    inner_w: f32,
+    align: BlockAlign,
+) -> bool {
+    if inner_w.to_bits() == CELL_MEASURE_WIDTH.to_bits() {
+        return true;
+    }
+    if align != BlockAlign::Left || measured.line_count() > 1 || measured.natural_width() > inner_w
+    {
+        return false;
+    }
+    match measured {
+        FlowTextLayout::Rich(layout) => {
+            // Longer lines can use the prefix search even when their full width fits.
+            short_graphemes
+                && layout
+                    .lines()
+                    .first()
+                    .is_none_or(|line| line.x == ui::Pixels::ZERO)
+        }
+        FlowTextLayout::Plain(layout) => {
+            if let Some(layout) = Rc::get_mut(layout)
+                && layout.line_count == 1
+            {
+                layout.width = inner_w;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
 
 fn resolve_table_bg(raw: Option<&str>, theme: crate::theme::PlaygroundTheme) -> Option<ui::Hsla> {
     let raw = raw?.trim();
@@ -36,13 +78,96 @@ fn resolve_table_bg(raw: Option<&str>, theme: crate::theme::PlaygroundTheme) -> 
 }
 
 impl FlowPass<'_> {
+    pub(super) fn prepare_block_text(
+        &self,
+        text: &RichText,
+        spec: &TextSpec,
+        ink: Hsla,
+        align: BlockAlign,
+    ) -> Option<(RichParagraph, RichParagraphStyle)> {
+        let family = self.input.typography.unwrap_or_default().style().family();
+        let has_workspace_index =
+            !self.input.page_titles.is_empty() || self.input.doc_directory.is_some();
+        let paragraph =
+            RichParagraph::from_delta_with_reference_resolver(text.delta.clone(), |page_id| {
+                if let Some(title) = self.input.page_titles.get(page_id) {
+                    crate::rich_text::ReferenceResolution::Found(title.clone())
+                } else if let Some(preview) = self
+                    .input
+                    .doc_directory
+                    .and_then(|dir| dir.doc_preview(&crate::directory::EditorDocId::from(page_id)))
+                {
+                    crate::rich_text::ReferenceResolution::Found(preview.title)
+                } else if has_workspace_index {
+                    crate::rich_text::ReferenceResolution::Deleted
+                } else {
+                    crate::rich_text::ReferenceResolution::Unknown
+                }
+            })
+            .ok()?;
+        let mut style = RichParagraphStyle::from_theme(self.input.theme.mode());
+        // Inline code is set 3px below the block's size; its measured box scales
+        // with it.
+        let code_font_size = (spec.font_size - 3.0).max(8.0);
+        let code_scale = code_font_size / style.code_font_size;
+        style.code_font_size = code_font_size;
+        style.code_baseline *= code_scale;
+        style.code_descent *= code_scale;
+        style.font_family = family.into();
+        style.font_size = spec.font_size;
+        style.base_weight = FontWeight(spec.font_weight);
+        style.line_height = spec.line_height;
+        style.baseline_offset = Some(spec.baseline);
+        style.letter_spacing = spec.letter_spacing;
+        style.align = match align {
+            BlockAlign::Left => TextAlign::Left,
+            BlockAlign::Center => TextAlign::Center,
+            BlockAlign::Right => TextAlign::Right,
+        };
+        style.text_color = ink;
+        style.dpr = self.window.scale_factor();
+        Some((paragraph, style))
+    }
+
+    pub(super) fn layout_block_text(
+        &self,
+        prepared: Option<&(RichParagraph, RichParagraphStyle)>,
+        plain: &str,
+        spec: &TextSpec,
+        ink: Hsla,
+        width: f32,
+        align: BlockAlign,
+    ) -> FlowTextLayout {
+        let width = width.max(1.0);
+        if let Some((paragraph, style)) = prepared {
+            return FlowTextLayout::Rich(Arc::new(paragraph.layout(
+                self.window.text_system(),
+                style,
+                width,
+            )));
+        }
+        let family = self.input.typography.unwrap_or_default().style().family();
+        FlowTextLayout::Plain(Rc::new(layout_inline(
+            plain,
+            &InlineStyle::new(family, spec.font_size, spec.font_weight, ink),
+            width,
+            spec.line_height,
+            InlineBaseline::At(spec.baseline),
+            match align {
+                BlockAlign::Left => InlineAlign::Left,
+                BlockAlign::Center => InlineAlign::Center,
+                BlockAlign::Right => InlineAlign::Right,
+            },
+            self.window,
+        )))
+    }
+
     pub(super) fn table_body(
         &mut self,
         data: &TableData,
         width: f32,
         is_focused: bool,
     ) -> BlockBody {
-        let row_count = data.rows.len().max(1);
         let axis = crate::database::InlineAxis::new(self.direction, width);
         let ordered_cols = axis.order_indices(data.columns.len());
         let spec = self
@@ -64,73 +189,123 @@ impl FlowPass<'_> {
             ui::Direction::Rtl => BlockAlign::Right,
         };
 
-        // Compute `max-content` column widths: explicit `column.width` (>= 60px), or intrinsic
-        // cell width clamped to `[120.0, 240.0]`.
-        let col_widths: Vec<f32> = ordered_cols
-            .iter()
-            .map(|&c_idx| {
-                let col = &data.columns[c_idx];
-                if let Some(explicit) = col.width {
-                    return (explicit as f32).max(COLUMN_MIN_WIDTH).round();
-                }
+        let ink = self.palette.text_primary;
+        let row_count = data.rows.len();
+        let cell_count = row_count * ordered_cols.len();
+        let mut key = (String::new(), String::new());
+        let mut col_widths = Vec::with_capacity(ordered_cols.len());
+        let mut measured_columns = Vec::with_capacity(ordered_cols.len());
+        let mut plain_len = row_count.saturating_sub(1)
+            + row_count * ordered_cols.len().saturating_sub(1) * " | ".len();
+
+        for &c_idx in &ordered_cols {
+            let col = &data.columns[c_idx];
+            let mut measurements = Vec::new();
+            let col_w = if let Some(explicit) = col.width {
+                (explicit as f32).max(COLUMN_MIN_WIDTH).round()
+            } else {
+                key.1.clear();
+                key.1.push_str(&col.column_id);
                 let mut widest = DEFAULT_COLUMN_WIDTH;
-                for row in &data.rows {
-                    let Some(cell) = data.cells.get(&(row.row_id.clone(), col.column_id.clone()))
-                    else {
+                for (row_idx, row) in data.rows.iter().enumerate() {
+                    key.0.clear();
+                    key.0.push_str(&row.row_id);
+                    let Some(cell) = data.cells.get(&key) else {
                         continue;
                     };
-                    if cell.text.plain.is_empty() {
+                    let rich = &cell.text;
+                    if rich.plain.is_empty() {
                         continue;
                     }
-                    let measured = self.block_text(
-                        &cell.text,
+                    let prepared = self.prepare_block_text(rich, &spec, ink, block_align);
+                    let short_graphemes = prepared
+                        .as_ref()
+                        .is_some_and(|(paragraph, _)| paragraph.index().grapheme_count() <= 256);
+                    let measured = self.layout_block_text(
+                        prepared.as_ref(),
+                        &rich.plain,
                         &spec,
-                        self.palette.text_primary,
-                        COLUMN_MAX_WIDTH - 2.0 * CELL_PAD_X,
+                        ink,
+                        CELL_MEASURE_WIDTH,
                         block_align,
                     );
+                    drop(prepared);
                     let needed = measured.content_width().ceil() + 2.0 * CELL_PAD_X + 2.0;
                     widest = widest.max(needed);
+                    plain_len += rich.plain.len();
+                    measurements.push((row_idx, rich, measured, short_graphemes));
                     if widest >= COLUMN_MAX_WIDTH {
-                        return COLUMN_MAX_WIDTH;
+                        break;
                     }
                 }
                 widest.clamp(DEFAULT_COLUMN_WIDTH, COLUMN_MAX_WIDTH).ceil()
-            })
-            .collect();
+            };
+            col_widths.push(col_w);
+            measured_columns.push(measurements.into_iter());
+        }
 
         let table_content_w: f32 = col_widths.iter().sum::<f32>().max(DEFAULT_COLUMN_WIDTH);
-        let mut prims = Vec::new();
-        let mut table_cells = Vec::new();
+        let mut prims = Vec::with_capacity((2 * cell_count).max(usize::from(row_count == 0)));
+        let mut table_cells = Vec::with_capacity(cell_count);
         let mut y = TABLE_PAD_TOP;
-        let mut plain_rows = Vec::with_capacity(row_count);
+        let mut plain = String::with_capacity(plain_len);
 
-        for row in &data.rows {
+        // Paint in row order and release each column after its last measurement.
+        let mut row_layouts = Vec::with_capacity(ordered_cols.len());
+        for (row_idx, row) in data.rows.iter().enumerate() {
+            if row_idx > 0 {
+                plain.push('\n');
+            }
             let row_bg = resolve_table_bg(row.background_color.as_deref(), self.input.theme);
-            let mut row_layouts = Vec::with_capacity(ordered_cols.len());
             let mut row_h = spec.line_height + 2.0 * CELL_PAD_Y;
-            let mut row_texts = Vec::with_capacity(ordered_cols.len());
-
+            key.0.clear();
+            key.0.push_str(&row.row_id);
             for (visual_col, &c_idx) in ordered_cols.iter().enumerate() {
                 let col = &data.columns[c_idx];
                 let col_w = col_widths[visual_col];
                 let col_bg = resolve_table_bg(col.background_color.as_deref(), self.input.theme);
                 let inner_w = (col_w - 2.0 * CELL_PAD_X).max(1.0);
-                let rich = data
-                    .cells
-                    .get(&(row.row_id.clone(), col.column_id.clone()))
-                    .map(|c| &c.text)
-                    .unwrap_or(&empty_rich);
-                row_texts.push(rich.plain.clone());
-                let layout =
-                    self.block_text(rich, &spec, self.palette.text_primary, inner_w, block_align);
+                let column = &mut measured_columns[visual_col];
+                let measured = column
+                    .as_slice()
+                    .first()
+                    .is_some_and(|cell| cell.0 == row_idx)
+                    .then(|| column.next())
+                    .flatten();
+                let (rich, layout) =
+                    if let Some((_, rich, mut measured, short_graphemes)) = measured {
+                        if column.as_slice().is_empty() {
+                            *column = Vec::new().into_iter();
+                        }
+                        let layout = if reuse_cell_measurement(
+                            &mut measured,
+                            short_graphemes,
+                            inner_w,
+                            block_align,
+                        ) {
+                            measured
+                        } else {
+                            drop(measured);
+                            self.block_text(rich, &spec, ink, inner_w, block_align)
+                        };
+                        (rich, layout)
+                    } else {
+                        key.1.clear();
+                        key.1.push_str(&col.column_id);
+                        let rich = data.cells.get(&key).map_or(&empty_rich, |cell| &cell.text);
+                        let layout = self.block_text(rich, &spec, ink, inner_w, block_align);
+                        (rich, layout)
+                    };
+                if visual_col > 0 {
+                    plain.push_str(" | ");
+                }
+                plain.push_str(&rich.plain);
                 row_h = row_h.max(layout.height() + 2.0 * CELL_PAD_Y);
-                row_layouts.push((col.column_id.clone(), col_w, col_bg.or(row_bg), layout));
+                row_layouts.push((&col.column_id, col_w, col_bg.or(row_bg), layout));
             }
-            plain_rows.push(row_texts.join(" | "));
 
             let mut cell_x = TABLE_PAD_LEFT;
-            for (col_id, col_w, cell_bg, layout) in row_layouts {
+            for (col_id, col_w, cell_bg, layout) in row_layouts.drain(..) {
                 let cell_rect = FlowRect::new(cell_x, y, col_w, row_h);
                 prims.push(Prim::Quad {
                     rect: cell_rect,
@@ -144,7 +319,7 @@ impl FlowPass<'_> {
                 prims.push(layout.prim(text_x, text_y));
                 table_cells.push(TableCellHit {
                     row_id: row.row_id.clone(),
-                    column_id: col_id,
+                    column_id: col_id.clone(),
                     rect: cell_rect,
                     text_origin: (text_x, text_y),
                     text: layout,
@@ -187,13 +362,14 @@ impl FlowPass<'_> {
             initial_x: 0.0,
         });
 
+        plain.shrink_to_fit();
         BlockBody {
             kind: FlowKind::Table,
             width,
             height,
             margin_top: CARD_BLOCK_MARGIN,
             margin_bottom: CARD_BLOCK_MARGIN,
-            plain: plain_rows.join("\n"),
+            plain,
             prims,
             text: None,
             prefix: None,
