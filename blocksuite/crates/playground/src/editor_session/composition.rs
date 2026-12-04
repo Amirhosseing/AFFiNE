@@ -247,38 +247,6 @@ impl PlaygroundView {
         }
         Some(self.editor.selection.as_ref()?.focus.clone())
     }
-    pub(crate) fn reveal_caret(&mut self, height: f32, bottom_margin: f32) {
-        if !std::mem::take(&mut self.editor.reveal) {
-            return;
-        }
-        let margin = bottom_margin.max(0.0);
-        if let Some(focus) = self.visual_focus()
-            && let Some(rect) = self.geometry(&focus)
-        {
-            if rect.y < self.scroll_y {
-                self.scroll_y = rect.y.round();
-            } else if rect.bottom() + margin > self.scroll_y + height {
-                self.scroll_y = (rect.bottom() + margin - height).round();
-            }
-            self.reveal_code_caret(&focus.block_id, rect.x);
-        } else if let Some(cell) = self.table_cell.as_ref()
-            && let Some(layout) = self.flow_layout()
-            && let Some(block) = layout.block(&cell.block_id)
-            && let Some(hit) = block
-                .body
-                .table_cells
-                .iter()
-                .find(|c| c.row_id == cell.row_id && c.column_id == cell.column_id)
-        {
-            let rect = hit.rect.translated(block.x, block.y);
-            if rect.y < self.scroll_y {
-                self.scroll_y = rect.y.round();
-            } else if rect.bottom() + margin > self.scroll_y + height {
-                self.scroll_y = (rect.bottom() + margin - height).round();
-            }
-            self.reveal_table_cell_horizontal();
-        }
-    }
     pub(super) fn world_spans(block: &FlowBlock, r: Range<u64>) -> Vec<FlowRect> {
         overlays::block_text_spans(block, r.start, Some(r.end), None)
     }

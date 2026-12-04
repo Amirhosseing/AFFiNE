@@ -725,8 +725,6 @@ impl PlaygroundView {
                 true
             }
             OverlayEvent::ExternalEmbedInteract { block_id, activate } => {
-                // Real block selection (aligns with Image / Bookmark blocks: clears text caret,
-                // highlights block with the standard selection ring, and Backspace deletes it).
                 self.finish_inline_targets(
                     super::InlineTargetEnd::CommitPreedit,
                     Some(window),
@@ -734,11 +732,17 @@ impl PlaygroundView {
                 );
                 self.set_block_selection(vec![block_id.clone()], false, window, cx);
 
-                if *activate
-                    && let Some(node) = self.snapshot.as_ref().and_then(|s| s.block(block_id))
+                if let Some(node) = self.snapshot.as_ref().and_then(|s| s.block(block_id))
                     && let BlockContent::ExternalEmbed { kind, url, .. } = &node.content
                 {
-                    if *kind == ExternalEmbedKind::Html {
+                    let url = url.trim();
+                    if *kind == ExternalEmbedKind::Iframe
+                        && url.is_empty()
+                        && !self.page_readonly
+                        && (self.mode == crate::PlaygroundMode::Page || !self.edgeless_readonly)
+                    {
+                        self.focus_iframe_url_prompt(block_id.clone(), window, cx);
+                    } else if *activate && *kind == ExternalEmbedKind::Html {
                         #[cfg(target_arch = "wasm32")]
                         {
                             let current = self
@@ -755,12 +759,11 @@ impl PlaygroundView {
                             self.flow.embed_states.insert(block_id.clone(), next);
                             self.env_rev += 1;
                         }
-                    } else {
-                        let trimmed = url.trim();
-                        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                            self.last_opened_link_url = Some(trimmed.to_string());
-                            cx.open_url(trimmed);
-                        }
+                    } else if *activate
+                        && (url.starts_with("https://") || url.starts_with("http://"))
+                    {
+                        self.last_opened_link_url = Some(url.to_string());
+                        cx.open_url(url);
                     }
                 }
                 cx.notify();

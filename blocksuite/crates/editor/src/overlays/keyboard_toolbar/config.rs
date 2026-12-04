@@ -1,12 +1,15 @@
 //! Declarative `0.27.5` `defaultKeyboardToolbarConfig` tables.
 //!
-//! Mirrors `blocksuite/affine/widgets/keyboard-toolbar/src/config.ts` verbatim:
+//! Mirrors `blocksuite/affine/widgets/keyboard-toolbar/src/config.ts`:
 //! top-level items, `moreToolPanel` 8-group layout, `textSubToolbarConfig`,
 //! `textToolPanel` (`Turn into`), and `showWhen` schema gating.
 
 use super::{
-    KeyboardToolbarAction, KeyboardToolbarDateKind, KeyboardToolbarPanel, slash_item_const,
+    KeyboardToolbarAction, KeyboardToolbarDateKind, KeyboardToolbarPanel, SlashSurfaceRef,
+    slash_item_const,
 };
+
+use ui::SharedString;
 
 /// Whether the current native Page editor registers and supports creating `flavour`.
 /// Mirrors `std.store.schema.flavourSchemaMap.has(flavour)` in `0.27.5` `config.ts`.
@@ -24,6 +27,13 @@ pub const fn is_flavour_supported(flavour: &str) -> bool {
             | b"affine:image"
             | b"affine:bookmark"
             | b"affine:attachment"
+            | b"affine:database"
+            | b"affine:embed-iframe"
+            | b"affine:embed-youtube"
+            | b"affine:embed-github"
+            | b"affine:embed-figma"
+            | b"affine:embed-loom"
+            | b"affine:surface-ref"
     )
 }
 
@@ -255,10 +265,10 @@ const CONTENT_MEDIA_ITEMS: [ToolbarActionSpec; 4] = [
         KeyboardToolbarAction::Bookmark,
         Some("affine:bookmark"),
     ),
-    hidden_act(
+    act(
         "attachment",
         "Attachment",
-        "",
+        "AttachmentIcon",
         KeyboardToolbarAction::Attachment,
         Some("affine:attachment"),
     ),
@@ -408,6 +418,60 @@ pub const MORE_TOOL_PANEL_GROUPS: [ToolPanelGroupSpec; 8] = [
         items: &DATABASE_TOOL_ITEMS,
     },
 ];
+
+pub(super) struct ToolPanelTile<'a> {
+    pub id: &'a str,
+    pub name: SharedString,
+    pub icon: &'static str,
+    pub action: KeyboardToolbarAction,
+}
+
+impl<'a> From<&'a ToolbarActionSpec> for ToolPanelTile<'a> {
+    fn from(spec: &'a ToolbarActionSpec) -> Self {
+        Self {
+            id: spec.id,
+            name: spec.name.into(),
+            icon: spec.icon,
+            action: spec.action,
+        }
+    }
+}
+
+impl<'a> From<&'a SlashSurfaceRef> for ToolPanelTile<'a> {
+    fn from(target: &'a SlashSurfaceRef) -> Self {
+        Self {
+            id: &target.row_id,
+            name: target.title.clone().into(),
+            icon: target.icon,
+            action: KeyboardToolbarAction::Slash(target.command()),
+        }
+    }
+}
+
+pub(super) fn more_tool_tiles<'a>(
+    targets: &'a [SlashSurfaceRef],
+    can_pick_images: bool,
+    can_pick_attachments: bool,
+    database_readonly: bool,
+) -> impl Iterator<Item = (ToolPanelGroupSpec, Vec<ToolPanelTile<'a>>)> {
+    MORE_TOOL_PANEL_GROUPS.into_iter().filter_map(move |group| {
+        let tiles: Vec<_> = match group.id {
+            "doc_group_frame" => targets.iter().map(ToolPanelTile::from).collect(),
+            "database" if database_readonly => return None,
+            _ => group
+                .items
+                .iter()
+                .filter(|item| {
+                    item.is_visible_for(can_pick_images)
+                        && (item.action != KeyboardToolbarAction::Attachment
+                            || can_pick_attachments)
+                })
+                .map(ToolPanelTile::from)
+                .collect(),
+        };
+        (!tiles.is_empty()).then_some((group, tiles))
+    })
+}
 
 /// `textSubToolbarConfig.items` (`config.ts:1056-1071`).
 pub const TEXT_SUB_TOOLBAR_ITEMS: [ToolbarItemSpec; 9] = [

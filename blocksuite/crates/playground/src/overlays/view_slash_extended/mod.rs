@@ -24,6 +24,12 @@ mod surface_ref;
 
 use surface_ref::SurfaceRefSlash;
 
+struct EmbedAnchor<'a> {
+    block_id: &'a str,
+    strip: Option<(u64, u64)>,
+    remove_empty_block: bool,
+}
+
 fn kanban_database_spec() -> DatabaseSpec {
     DatabaseSpec {
         title: "Database".to_string(),
@@ -296,6 +302,21 @@ impl PlaygroundView {
                 self.strip_slash_trigger(block_id, strip, window, cx)?;
                 self.format_mark(mark, window, cx)
             }
+            SlashCommand::Embed(SlashEmbedKind::Iframe) => {
+                let iframe_id = self.insert_embed_at(
+                    EmbedAnchor {
+                        block_id,
+                        strip,
+                        remove_empty_block: remaining_empty,
+                    },
+                    SlashEmbedKind::Iframe,
+                    String::new(),
+                    window,
+                    cx,
+                )?;
+                self.focus_iframe_url_prompt(iframe_id, window, cx);
+                Ok(())
+            }
             SlashCommand::Embed(kind) => {
                 self.strip_slash_trigger(block_id, strip, window, cx)?;
                 let now_ms = self.now_ms(cx);
@@ -465,6 +486,27 @@ impl PlaygroundView {
         }
     }
 
+    pub(in crate::overlays) fn focus_iframe_url_prompt(
+        &mut self,
+        block_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlays.bookmark_prompt().is_some_and(|prompt| {
+            prompt.block_id == block_id && matches!(prompt.kind, BookmarkPromptKind::IframeUrl)
+        }) {
+            return;
+        }
+        let now_ms = self.now_ms(cx);
+        self.overlays.open_iframe_url_prompt(block_id, now_ms);
+        self.editor.reveal = true;
+        self.keyboard_toolbar_dismissed = false;
+        self.editor_focus.focus(window, cx);
+        window.request_virtual_keyboard();
+        window.notify_text_input_changed(&self.editor_focus);
+        cx.notify();
+    }
+
     /// Insert a validated external embed block (`iframe`/`youtube`/`github`/`figma`/`loom`)
     /// below `block_id` as one undoable step.
     pub(super) fn insert_embed_after_block(
@@ -481,6 +523,33 @@ impl PlaygroundView {
         {
             return Ok(());
         }
+        self.insert_embed_at(
+            EmbedAnchor {
+                block_id,
+                strip: None,
+                remove_empty_block,
+            },
+            kind,
+            url,
+            window,
+            cx,
+        )?;
+        Ok(())
+    }
+
+    fn insert_embed_at(
+        &mut self,
+        anchor: EmbedAnchor<'_>,
+        kind: SlashEmbedKind,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DocResult<String> {
+        let EmbedAnchor {
+            block_id,
+            strip,
+            remove_empty_block,
+        } = anchor;
         let snapshot = self
             .snapshot
             .clone()
@@ -512,6 +581,8 @@ impl PlaygroundView {
             )?;
             if remove_empty_block {
                 page.delete_block_subtree(parent_id, block_id, now)?;
+            } else if let Some((offset, len)) = strip {
+                page.remove_text(block_id, "prop:text", offset, len, now)?;
             }
             Ok(())
         })?;
@@ -522,9 +593,11 @@ impl PlaygroundView {
         }
         if remove_empty_block {
             self.editor.selection = None;
+        } else if let Some((offset, _)) = strip {
+            self.editor.selection = Some(DocumentSelection::caret(DocPoint::new(block_id, offset)));
         }
         self.editor.last_typing = None;
         self.did_edit(commit, None, window, cx);
-        Ok(())
+        Ok(fresh)
     }
 }

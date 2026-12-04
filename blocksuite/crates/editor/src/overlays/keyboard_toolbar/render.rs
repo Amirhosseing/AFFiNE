@@ -19,8 +19,8 @@ use crate::{
 use super::{
     DEFAULT_KEYBOARD_TOOLBAR_ITEMS, HighlightColor, KEYBOARD_TOOL_PANEL_HEIGHT,
     KEYBOARD_TOOLBAR_BUTTON, KEYBOARD_TOOLBAR_HEIGHT, KeyboardToolbarAction, KeyboardToolbarLevel,
-    KeyboardToolbarPanel, MORE_TOOL_PANEL_GROUPS, TEXT_SUB_TOOLBAR_ITEMS, TURN_INTO_PANEL_ITEMS,
-    ToolbarActionSpec, ToolbarItemSpec,
+    KeyboardToolbarPanel, TEXT_SUB_TOOLBAR_ITEMS, TURN_INTO_PANEL_ITEMS, ToolbarItemSpec,
+    config::ToolPanelTile, more_tool_tiles, slash_surface_refs,
 };
 
 fn image_icon_glyph(color: Hsla) -> AnyElement {
@@ -32,7 +32,6 @@ fn image_icon_glyph(color: Hsla) -> AnyElement {
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
 
-            // Outer rounded-ish frame + mountain ridge + sun dot (20x20).
             let mut frame = ui::PathBuilder::stroke(px(1.5));
             frame.move_to(ui::point(px(x + w * 0.16), px(y + h * 0.20)));
             frame.line_to(ui::point(px(x + w * 0.84), px(y + h * 0.20)));
@@ -121,7 +120,7 @@ impl Overlays {
 
         if let Some(panel_kind) = active_panel {
             let panel_rect = FlowRect::new(0.0, top + KEYBOARD_TOOLBAR_HEIGHT, width, panel_height);
-            let panel = self.render_tool_panel(panel_kind, panel_rect, palette, cx);
+            let panel = self.render_tool_panel(panel_kind, panel_rect, scene, palette, cx);
             let container = place(FlowRect::new(0.0, top, width, total_height))
                 .id("keyboard-toolbar-shell")
                 .flex()
@@ -421,6 +420,7 @@ impl Overlays {
         &self,
         panel: KeyboardToolbarPanel,
         rect: FlowRect,
+        scene: &OverlayScene<'_>,
         palette: &Palette,
         cx: &mut Context<V>,
     ) -> ui::Stateful<ui::Div> {
@@ -440,7 +440,6 @@ impl Overlays {
         let tile_row_h = KEYBOARD_TOOLBAR_BUTTON + 14.0;
         let row_gap = 4.0;
         let group_gap = 8.0;
-
         let mut list = div()
             .relative()
             .flex_none()
@@ -449,7 +448,6 @@ impl Overlays {
             .overflow_hidden();
         let scroll = self.keyboard_toolbar.panel_scroll.max(0.0);
         let mut cursor_y = 0.0_f32;
-
         let push_header = |list: ui::Div, group_id: &'static str, title: &'static str, y: f32| {
             let top = y - scroll;
             if top + header_h <= 0.0 || top >= list_h {
@@ -467,28 +465,28 @@ impl Overlays {
                     .text_size(px(TYPOGRAPHY.font_xs_px))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_secondary)
-                    .snapshot(
-                        format_args!("overlay.keyboard_toolbar.group.{group_id}"),
-                        Some("overlay.keyboard_toolbar.panel"),
-                    )
-                    .snapshot_text(title)
+                    .when(top >= 0.0 && top + header_h <= list_h, |header| {
+                        header
+                            .snapshot(
+                                format_args!("overlay.keyboard_toolbar.group.{group_id}"),
+                                Some("overlay.keyboard_toolbar.panel"),
+                            )
+                            .snapshot_text(title)
+                    })
                     .child(title),
             )
         };
-
         let can_pick_images = self.keyboard_toolbar.capabilities.can_pick_images;
         match panel {
             KeyboardToolbarPanel::More => {
                 let mut first = true;
-                for group in MORE_TOOL_PANEL_GROUPS {
-                    let visible: Vec<&ToolbarActionSpec> = group
-                        .items
-                        .iter()
-                        .filter(|i| i.is_visible_for(can_pick_images))
-                        .collect();
-                    if visible.is_empty() {
-                        continue;
-                    }
+                let targets = slash_surface_refs(scene.snapshot);
+                for (group, visible) in more_tool_tiles(
+                    &targets,
+                    can_pick_images,
+                    self.keyboard_toolbar.capabilities.can_pick_attachments,
+                    self.database_readonly,
+                ) {
                     if !first {
                         cursor_y += group_gap;
                     }
@@ -499,8 +497,14 @@ impl Overlays {
                         let top = cursor_y - scroll;
                         if top + tile_row_h > 0.0 && top < list_h {
                             list = list.child(self.render_action_row(
-                                group.id, chunk, top, inner_w, tile_w, tile_row_h, col_gap,
-                                palette, cx,
+                                group.id,
+                                chunk,
+                                FlowRect::new(0.0, top, inner_w, tile_row_h),
+                                tile_w,
+                                col_gap,
+                                top >= 0.0 && top + tile_row_h <= list_h,
+                                palette,
+                                cx,
                             ));
                         }
                         cursor_y += tile_row_h + row_gap;
@@ -508,9 +512,10 @@ impl Overlays {
                 }
             }
             KeyboardToolbarPanel::TurnInto => {
-                let visible: Vec<&ToolbarActionSpec> = TURN_INTO_PANEL_ITEMS
+                let visible: Vec<_> = TURN_INTO_PANEL_ITEMS
                     .iter()
                     .filter(|i| i.is_visible_for(can_pick_images))
+                    .map(ToolPanelTile::from)
                     .collect();
                 list = push_header(list, "turn_into", "Turn into", cursor_y);
                 cursor_y += header_h + row_gap;
@@ -520,11 +525,10 @@ impl Overlays {
                         list = list.child(self.render_action_row(
                             "turn_into",
                             chunk,
-                            top,
-                            inner_w,
+                            FlowRect::new(0.0, top, inner_w, tile_row_h),
                             tile_w,
-                            tile_row_h,
                             col_gap,
+                            top >= 0.0 && top + tile_row_h <= list_h,
                             palette,
                             cx,
                         ));
@@ -549,8 +553,15 @@ impl Overlays {
                         let top = cursor_y - scroll;
                         if top + tile_row_h > 0.0 && top < list_h {
                             list = list.child(self.render_highlight_row(
-                                group_id, is_bg, chunk, top, inner_w, tile_w, tile_row_h, col_gap,
-                                palette, cx,
+                                group_id,
+                                is_bg,
+                                chunk,
+                                FlowRect::new(0.0, top, inner_w, tile_row_h),
+                                tile_w,
+                                col_gap,
+                                top >= 0.0 && top + tile_row_h <= list_h,
+                                palette,
+                                cx,
                             ));
                         }
                         cursor_y += tile_row_h + row_gap;
@@ -558,7 +569,6 @@ impl Overlays {
                 }
             }
         }
-
         if cursor_y > list_h {
             let thumb_h = (list_h * list_h / cursor_y).max(24.0).round();
             let max_scroll = (cursor_y - list_h).max(1.0);
@@ -600,22 +610,21 @@ impl Overlays {
     fn render_action_row<V: OverlayHost>(
         &self,
         group_id: &'static str,
-        chunk: &[&ToolbarActionSpec],
-        top: f32,
-        inner_w: f32,
+        chunk: &[ToolPanelTile<'_>],
+        rect: FlowRect,
         tile_w: f32,
-        row_h: f32,
         col_gap: f32,
+        record_snapshot: bool,
         palette: &Palette,
         cx: &mut Context<V>,
     ) -> ui::Div {
         let hover = palette.hover;
         let mut row = div()
             .absolute()
-            .left(px(0.0))
-            .top(px(top))
-            .w(px(inner_w))
-            .h(px(row_h))
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.w))
+            .h(px(rect.h))
             .flex()
             .gap(px(col_gap));
         for spec in chunk {
@@ -635,14 +644,14 @@ impl Overlays {
                 _ => div()
                     .text_size(px(12.0))
                     .text_color(palette.icon)
-                    .child(spec.name)
+                    .child(spec.name.clone())
                     .into_any_element(),
             };
             let tile = div()
                 .id(SharedString::from(tile_id))
                 .flex_none()
                 .w(px(tile_w))
-                .h(px(row_h))
+                .h(px(rect.h))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -651,11 +660,13 @@ impl Overlays {
                 .on_click(emit(cx, move |_: &ClickEvent| {
                     OverlayEvent::KeyboardToolbar(action)
                 }))
-                .snapshot(
-                    format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", spec.id),
-                    Some("overlay.keyboard_toolbar.panel"),
-                )
-                .snapshot_text(spec.name)
+                .when(record_snapshot, |tile| {
+                    tile.snapshot(
+                        format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", spec.id),
+                        Some("overlay.keyboard_toolbar.panel"),
+                    )
+                    .snapshot_text(spec.name.clone())
+                })
                 .child(
                     div()
                         .w(px(tile_w))
@@ -679,7 +690,7 @@ impl Overlays {
                         .text_color(palette.text_secondary)
                         .flex()
                         .justify_center()
-                        .child(spec.name),
+                        .child(div().min_w(px(0.0)).truncate().child(spec.name.clone())),
                 );
             row = row.child(tile);
         }
@@ -692,21 +703,20 @@ impl Overlays {
         group_id: &'static str,
         is_bg: bool,
         chunk: &[HighlightColor],
-        top: f32,
-        inner_w: f32,
+        rect: FlowRect,
         tile_w: f32,
-        row_h: f32,
         col_gap: f32,
+        record_snapshot: bool,
         palette: &Palette,
         cx: &mut Context<V>,
     ) -> ui::Div {
         let hover = palette.hover;
         let mut row = div()
             .absolute()
-            .left(px(0.0))
-            .top(px(top))
-            .w(px(inner_w))
-            .h(px(row_h))
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.w))
+            .h(px(rect.h))
             .flex()
             .gap(px(col_gap));
         for &color in chunk {
@@ -736,7 +746,7 @@ impl Overlays {
                 .id(SharedString::from(tile_id))
                 .flex_none()
                 .w(px(tile_w))
-                .h(px(row_h))
+                .h(px(rect.h))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -745,11 +755,13 @@ impl Overlays {
                 .on_click(emit(cx, move |_: &ClickEvent| {
                     OverlayEvent::KeyboardToolbar(action)
                 }))
-                .snapshot(
-                    format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", color.id()),
-                    Some("overlay.keyboard_toolbar.panel"),
-                )
-                .snapshot_text(color.label())
+                .when(record_snapshot, |tile| {
+                    tile.snapshot(
+                        format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", color.id()),
+                        Some("overlay.keyboard_toolbar.panel"),
+                    )
+                    .snapshot_text(color.label())
+                })
                 .child(
                     div()
                         .w(px(tile_w))

@@ -550,13 +550,25 @@ impl PlaygroundView {
                     label_ed = label_ed.with_shape_style(style);
                 }
                 self.edgeless.authoring.inline_edit = Some(EdgelessInlineEdit::Label(label_ed));
+                if info.kind == SpatialItemKind::SurfaceText
+                    && let Some((wx, wy)) = world_pos
+                {
+                    let (origin, _) = self.canvas_rect(window);
+                    let p = self
+                        .edgeless
+                        .camera
+                        .world_to_screen(point(px(wx), px(wy)), origin);
+                    if let Some((offset, _)) =
+                        self.hit_label_editor_at(p.x.into(), p.y.into(), window)
+                        && let Some(editor) = self.edgeless.authoring.label_editor_mut()
+                    {
+                        editor.select(offset..offset);
+                    }
+                }
                 if let Ok(page) = self.page_mut() {
                     let _ = page.stop_capturing();
                 }
-                self.edgeless_update_label_anchors();
-                self.editor_focus.focus(window, cx);
-                window.notify_text_input_changed(&self.editor_focus);
-                cx.notify();
+                self.focus_edgeless_label_editor(window, cx);
                 true
             }
             SpatialItemKind::SurfaceBlock => {
@@ -629,14 +641,20 @@ impl PlaygroundView {
                 if let Ok(page) = self.page_mut() {
                     let _ = page.stop_capturing();
                 }
-                self.edgeless_update_label_anchors();
-                self.editor_focus.focus(window, cx);
-                window.notify_text_input_changed(&self.editor_focus);
-                cx.notify();
+                self.focus_edgeless_label_editor(window, cx);
                 true
             }
             _ => false,
         }
+    }
+
+    fn focus_edgeless_label_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edgeless_update_label_anchors();
+        self.keyboard_toolbar_dismissed = false;
+        self.editor_focus.focus(window, cx);
+        window.request_virtual_keyboard();
+        window.notify_text_input_changed(&self.editor_focus);
+        cx.notify();
     }
 
     /// Map a local caret `FlowRect` inside an actively edited Edgeless Note or EdgelessText

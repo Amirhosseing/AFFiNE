@@ -4,6 +4,7 @@ mod block_selection;
 mod clipboard_ops;
 mod commands;
 mod composition;
+mod composition_reveal;
 mod edit_ops;
 mod escape;
 mod input_handler;

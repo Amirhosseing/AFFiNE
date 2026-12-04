@@ -16,7 +16,8 @@ pub use config::{
     is_flavour_supported,
 };
 
-use super::{Overlays, SlashCommand, slash_item_const};
+use super::{Overlays, SlashCommand, SlashSurfaceRef, slash_item_const, slash_surface_refs};
+use config::more_tool_tiles;
 
 /// Minimum touch target dimension for every mobile keyboard toolbar button (44x44 pt).
 pub const KEYBOARD_TOOLBAR_BUTTON: f32 = 44.0;
@@ -198,15 +199,15 @@ pub enum KeyboardToolbarAction {
     Image,
     /// Insert a bookmark card block.
     Bookmark,
-    /// Declared for `0.27.5` parity (`showWhen: () => false`).
+    /// Open the host attachment picker.
     Attachment,
-    /// Schema-gated embeds (`showWhen` hidden when flavour unsupported).
+    /// Open the URL prompt for an external embed.
     EmbedIframe,
     EmbedYoutube,
     EmbedGithub,
     EmbedFigma,
     EmbedLoom,
-    /// Schema-gated database views (`showWhen` hidden before S4 `affine:database`).
+    /// Insert a database with a table or Kanban view.
     DatabaseTableView,
     DatabaseKanbanView,
     /// Insert formatted date/time text using the deterministic scheduler clock.
@@ -652,15 +653,14 @@ impl Overlays {
         match panel {
             KeyboardToolbarPanel::More => {
                 let mut first = true;
-                for group in MORE_TOOL_PANEL_GROUPS {
-                    let count = group
-                        .items
-                        .iter()
-                        .filter(|i| i.is_visible_for(can_pick_images))
-                        .count();
-                    if count == 0 {
-                        continue;
-                    }
+                let targets = slash_surface_refs(scene.snapshot);
+                for (_, tiles) in more_tool_tiles(
+                    &targets,
+                    can_pick_images,
+                    self.keyboard_toolbar.capabilities.can_pick_attachments,
+                    self.database_readonly,
+                ) {
+                    let count = tiles.len();
                     if !first {
                         cursor_y += group_gap;
                     }
@@ -775,21 +775,59 @@ mod tests {
             ]
         );
 
-        // Attachment is declared in both top-level and Content & Media with showWhen == false.
+        // The main strip keeps Attachment hidden.
         let top_att = DEFAULT_KEYBOARD_TOOLBAR_ITEMS
             .iter()
             .find(|i| i.id() == "attachment")
             .expect("Attachment declared");
         assert!(!top_att.is_visible());
 
-        // Database views stay schema-gated while mobile database editing is read-only.
+        // The native schema supports both database views.
         let db = MORE_TOOL_PANEL_GROUPS
             .iter()
             .find(|g| g.name == "Database")
             .expect("Database group declared");
         assert_eq!(db.items.len(), 2);
-        assert!(db.items.iter().all(|item| !item.is_visible()));
-        assert!(!is_flavour_supported("affine:database"));
+        assert!(db.items.iter().all(ToolbarActionSpec::is_visible));
+    }
+
+    #[test]
+    fn more_panel_filters_missing_targets_and_unavailable_insertions() {
+        let target = SlashSurfaceRef {
+            row_id: "group_demo".into(),
+            title: "Group: Demo".into(),
+            icon: "GroupingIcon",
+            reference: "demo".into(),
+            ref_flavour: "group",
+        };
+        let visible =
+            more_tool_tiles(std::slice::from_ref(&target), true, true, false).collect::<Vec<_>>();
+        let group = |id| visible.iter().find(|(group, _)| group.id == id).unwrap();
+        assert_eq!(group("embeds").1.len(), 6);
+        assert_eq!(group("database").1.len(), 2);
+        assert_eq!(
+            group("doc_group_frame").1[0].action,
+            KeyboardToolbarAction::Slash(target.command()),
+        );
+        assert!(
+            group("content_media")
+                .1
+                .iter()
+                .any(|tile| tile.id == "attachment")
+        );
+
+        let restricted = more_tool_tiles(&[], false, false, true).collect::<Vec<_>>();
+        assert!(
+            !restricted
+                .iter()
+                .any(|(group, _)| matches!(group.id, "database" | "doc_group_frame"))
+        );
+        assert!(
+            !restricted
+                .iter()
+                .flat_map(|(_, tiles)| tiles)
+                .any(|tile| matches!(tile.id, "image" | "attachment"))
+        );
     }
 
     #[test]

@@ -25,6 +25,8 @@ mod tests_edgeless_layers;
 #[cfg(test)]
 mod tests_edgeless_parity;
 #[cfg(test)]
+mod tests_keyboard_ime;
+#[cfg(test)]
 mod tests_mindmap_and_embed;
 #[cfg(test)]
 mod tests_parity;
@@ -64,6 +66,7 @@ impl PlaygroundView {
             has_body_selection: self.editor.selection.is_some(),
             has_non_collapsed_selection: self.editor.selection.as_ref().is_some_and(|s| !s.empty()),
         };
+        self.overlays.set_database_readonly(self.database_readonly);
         self.overlays.set_keyboard_toolbar_capabilities(caps);
     }
 
@@ -130,7 +133,9 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
+        if (self.mode == crate::PlaygroundMode::Page && self.page_readonly)
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
+        {
             return;
         }
         if action.requires_body_selection() && self.editor.selection.is_none() {
@@ -209,7 +214,11 @@ impl PlaygroundView {
                     return;
                 };
                 self.overlays.close_keyboard_toolbar_panel();
-                let _ = self.run_slash_command(&id, cmd, false, window, cx);
+                if cmd.is_extended() {
+                    let _ = self.run_extended_slash_command(&id, cmd, false, window, cx);
+                } else {
+                    let _ = self.run_slash_command(&id, cmd, false, window, cx);
+                }
             }
             KeyboardToolbarAction::EquationBlock => {
                 self.overlays.close_keyboard_toolbar_panel();
@@ -260,14 +269,41 @@ impl PlaygroundView {
             KeyboardToolbarAction::Delete => {
                 let _ = self.delete_current_block(window, cx);
             }
-            KeyboardToolbarAction::Attachment
-            | KeyboardToolbarAction::EmbedIframe
+            KeyboardToolbarAction::Attachment | KeyboardToolbarAction::DatabaseTableView => {
+                let Some(id) = block_id else { return };
+                let command = if action == KeyboardToolbarAction::Attachment {
+                    SlashCommand::Attachment
+                } else {
+                    SlashCommand::Database
+                };
+                self.overlays.close_keyboard_toolbar_panel();
+                let _ = self.run_slash_command(&id, command, false, window, cx);
+            }
+            KeyboardToolbarAction::EmbedIframe
             | KeyboardToolbarAction::EmbedYoutube
             | KeyboardToolbarAction::EmbedGithub
             | KeyboardToolbarAction::EmbedFigma
             | KeyboardToolbarAction::EmbedLoom
-            | KeyboardToolbarAction::DatabaseTableView
-            | KeyboardToolbarAction::DatabaseKanbanView => {}
+            | KeyboardToolbarAction::DatabaseKanbanView => {
+                let Some(id) = block_id else { return };
+                let command = match action {
+                    KeyboardToolbarAction::EmbedIframe => {
+                        SlashCommand::Embed(SlashEmbedKind::Iframe)
+                    }
+                    KeyboardToolbarAction::EmbedYoutube => {
+                        SlashCommand::Embed(SlashEmbedKind::Youtube)
+                    }
+                    KeyboardToolbarAction::EmbedGithub => {
+                        SlashCommand::Embed(SlashEmbedKind::Github)
+                    }
+                    KeyboardToolbarAction::EmbedFigma => SlashCommand::Embed(SlashEmbedKind::Figma),
+                    KeyboardToolbarAction::EmbedLoom => SlashCommand::Embed(SlashEmbedKind::Loom),
+                    KeyboardToolbarAction::DatabaseKanbanView => SlashCommand::DatabaseKanban,
+                    _ => unreachable!(),
+                };
+                self.overlays.close_keyboard_toolbar_panel();
+                let _ = self.run_extended_slash_command(&id, command, false, window, cx);
+            }
             KeyboardToolbarAction::Dismiss => {
                 self.keyboard_toolbar_dismissed = true;
                 self.overlays.set_keyboard_toolbar_visible(false);
@@ -297,6 +333,7 @@ impl PlaygroundView {
             crate::PlaygroundMode::Edgeless => {
                 !self.edgeless_readonly
                     && (self.edgeless.authoring.editing_spatial_block().is_some()
+                        || self.edgeless.authoring.label_editor().is_some()
                         || self.caption_editor.is_some()
                         || self.overlays.active_text_field().is_some())
             }

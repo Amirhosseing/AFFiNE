@@ -635,6 +635,16 @@ impl EntityInputHandler for PlaygroundView {
         if self.database_input.is_some() {
             return self.database_inline_character_index_for_point(p, w);
         }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.label_editor().is_some()
+        {
+            let (x, y) = (f32::from(p.x), f32::from(p.y));
+            return self
+                .edgeless_point_in_label_editor(x, y, w)
+                .then(|| self.hit_label_editor_at(x, y, w))
+                .flatten()
+                .map(|(offset, _)| offset);
+        }
         let p = self.input_point(p, w)?;
         (self.editor.selection.as_ref()?.focus.block_id == p.block_id)
             .then_some(p.offset() as usize)
@@ -655,6 +665,7 @@ impl EntityInputHandler for PlaygroundView {
         };
         if self.table_cell.is_some()
             || self.caption_editor.is_some()
+            || self.database_input.is_some()
             || self.edgeless.authoring.label_editor().is_some()
         {
             return prose;
@@ -674,6 +685,7 @@ impl PlaygroundView {
         if self.overlays.active_text_field().is_some()
             || self.table_cell.is_some()
             || self.caption_editor.is_some()
+            || self.database_input.is_some()
             || self.edgeless.authoring.label_editor().is_some()
         {
             return false;

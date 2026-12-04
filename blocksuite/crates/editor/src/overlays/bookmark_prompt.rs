@@ -1,3 +1,4 @@
+use blocksuite_playground_doc::read::ExternalEmbedKind;
 use ui::{
     AnyElement, ClickEvent, Context, FontWeight, MouseDownEvent, Window, div, prelude::*, px,
 };
@@ -14,6 +15,15 @@ const BOOKMARK_APPLY_WIDTH: f32 = 56.0;
 const BOOKMARK_CANCEL_WIDTH: f32 = 56.0;
 const BOOKMARK_PAD: f32 = 6.0;
 const BOOKMARK_GAP: f32 = 4.0;
+const BOOKMARK_LINK_PLACEHOLDER: &str = "Paste or type a bookmark link";
+
+fn prompt_http_url(raw: &str) -> Option<String> {
+    if raw.trim().starts_with('/') {
+        return None;
+    }
+    let url = normalize_url(raw);
+    (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+}
 
 /// Mode of the single-line block prompt (`Bookmark` URL creation/edit, `Embed` URL, or `@reference` alias).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,15 +33,17 @@ pub enum BookmarkPromptKind {
     BookmarkUrl {
         remove_empty_block: bool,
     },
-    /// Insert an external embed block (`iframe`/`youtube`/`github`/`figma`/`loom`) after `block_id`.
+    /// Insert a link card based on the submitted URL.
     EmbedUrl {
         kind: SlashEmbedKind,
         remove_empty_block: bool,
     },
-    /// Update `prop:url` on an existing `affine:bookmark` block.
+    /// Update `prop:url` on an existing bookmark.
     BookmarkEdit {
         initial_url: String,
     },
+    /// Set the link on a newly inserted iframe.
+    IframeUrl,
     AttachmentName {
         initial: String,
     },
@@ -100,6 +112,16 @@ impl Overlays {
                 kind,
                 remove_empty_block,
             },
+            String::new(),
+            now_ms,
+        );
+    }
+
+    /// Open the URL field on a newly inserted iframe block.
+    pub fn open_iframe_url_prompt(&mut self, block_id: String, now_ms: f64) {
+        self.open_single_line_prompt(
+            block_id,
+            BookmarkPromptKind::IframeUrl,
             String::new(),
             now_ms,
         );
@@ -205,32 +227,37 @@ impl Overlays {
         let block_id = prompt.block_id.clone();
         match &prompt.kind {
             BookmarkPromptKind::BookmarkUrl { remove_empty_block } => {
-                let remove_empty_block = *remove_empty_block;
-                let url = if raw.trim().starts_with('/') {
-                    String::new()
-                } else {
-                    normalize_url(&raw)
-                };
-                if url.starts_with("http://") || url.starts_with("https://") {
+                if let Some(url) = prompt_http_url(&raw) {
                     effects.edits.push(DocEdit::Bookmark {
                         block_id,
                         url,
-                        remove_empty_block,
+                        remove_empty_block: *remove_empty_block,
                     });
                 }
             }
             BookmarkPromptKind::EmbedUrl {
-                kind,
-                remove_empty_block,
+                remove_empty_block, ..
             } => {
-                let (kind, remove_empty_block) = (*kind, *remove_empty_block);
-                let url = if raw.trim().starts_with('/') {
-                    String::new()
-                } else {
-                    normalize_url(&raw)
-                };
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    effects.embed_insert = Some((block_id, kind, url, remove_empty_block));
+                if let Some(url) = prompt_http_url(&raw) {
+                    let remove_empty_block = *remove_empty_block;
+                    let kind = match card_embed_kind_for_url(&url)
+                        .or_else(|| embed_view_kind_for_url(&url))
+                    {
+                        Some(ExternalEmbedKind::Github) => Some(SlashEmbedKind::Github),
+                        Some(ExternalEmbedKind::Youtube) => Some(SlashEmbedKind::Youtube),
+                        Some(ExternalEmbedKind::Figma) => Some(SlashEmbedKind::Figma),
+                        Some(ExternalEmbedKind::Loom) => Some(SlashEmbedKind::Loom),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        effects.embed_insert = Some((block_id, kind, url, remove_empty_block));
+                    } else {
+                        effects.edits.push(DocEdit::Bookmark {
+                            block_id,
+                            url,
+                            remove_empty_block,
+                        });
+                    }
                 }
             }
             BookmarkPromptKind::AttachmentName { initial } => {
@@ -243,14 +270,9 @@ impl Overlays {
                     });
                 }
             }
-            BookmarkPromptKind::BookmarkEdit { initial_url } => {
-                let url = if raw.trim().starts_with('/') {
-                    String::new()
-                } else {
-                    normalize_url(&raw)
-                };
-                if (url.starts_with("http://") || url.starts_with("https://"))
-                    && url != *initial_url
+            BookmarkPromptKind::BookmarkEdit { .. } | BookmarkPromptKind::IframeUrl => {
+                if let Some(url) = prompt_http_url(&raw)
+                    && !matches!(&prompt.kind, BookmarkPromptKind::BookmarkEdit { initial_url } if *initial_url == url)
                 {
                     effects.edits.push(DocEdit::SetProp {
                         block_id,
@@ -342,7 +364,14 @@ impl Overlays {
         let shown: ui::SharedString = prompt.input.text().into();
         let (placeholder, snap_root, snap_input, snap_apply, snap_cancel) = match &prompt.kind {
             BookmarkPromptKind::BookmarkUrl { .. } | BookmarkPromptKind::BookmarkEdit { .. } => (
-                "Paste or type a bookmark link",
+                BOOKMARK_LINK_PLACEHOLDER,
+                "overlay.bookmark_prompt",
+                "overlay.bookmark_prompt.input",
+                "overlay.bookmark_prompt.apply",
+                "overlay.bookmark_prompt.cancel",
+            ),
+            BookmarkPromptKind::IframeUrl => (
+                SlashEmbedKind::Iframe.placeholder(),
                 "overlay.bookmark_prompt",
                 "overlay.bookmark_prompt.input",
                 "overlay.bookmark_prompt.apply",
