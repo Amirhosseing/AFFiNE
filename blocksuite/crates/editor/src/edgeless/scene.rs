@@ -190,17 +190,24 @@ pub fn prepare_edgeless_scene(
                         .unwrap_or("a0")
                         .to_string();
                     let locked = prop_bool(child, "prop:lockedBySelf", false);
-                    let page_order_badge = (*display_mode != NoteDisplayMode::EdgelessOnly)
-                        .then(|| {
-                            let order_num = next_page_order;
-                            next_page_order += 1;
-                            state.authoring.selection.contains(&child.id).then(|| {
-                                super::scene_headers::prepare_note_order_badge(
-                                    order_num, input, window,
-                                )
-                            })
+                    let selected = state.authoring.selection.contains(&child.id);
+                    let page_order_badge = if *display_mode != NoteDisplayMode::EdgelessOnly {
+                        let order_num = next_page_order;
+                        next_page_order += 1;
+                        selected.then(|| {
+                            super::scene_headers::prepare_cached_note_order_badge(
+                                state.note_flows.get_mut(&child.id),
+                                order_num,
+                                input,
+                                window,
+                            )
                         })
-                        .flatten();
+                    } else {
+                        None
+                    };
+                    if !selected && let Some(entry) = state.note_flows.get_mut(&child.id) {
+                        entry.order_badge = None;
+                    }
                     let idx = notes.len();
                     notes.push(PaintNote {
                         id: child.id.clone(),

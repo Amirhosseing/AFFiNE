@@ -32,7 +32,7 @@ use std::{
     ops::{Deref, DerefMut, Range},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -226,8 +226,11 @@ impl Drop for MissingGlyphReceiver {
     }
 }
 
+static NEXT_TEXT_SYSTEM_ID: AtomicU64 = AtomicU64::new(1);
+
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
+    id: u64,
     pub(crate) platform_text_system: Arc<dyn PlatformTextSystem>,
     pub(crate) font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
@@ -252,6 +255,7 @@ impl TextSystem {
         let (sender, receiver) = async_channel::bounded(MAX_REPORTED_MISSING_GLYPHS);
         let missing_glyph_generation = Arc::<AtomicUsize>::default();
         TextSystem {
+            id: NEXT_TEXT_SYSTEM_ID.fetch_add(1, Ordering::Relaxed),
             platform_text_system,
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
@@ -304,6 +308,16 @@ impl TextSystem {
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Returns a counter that increments whenever [`Self::add_fonts`] updates the font set.
+    pub fn font_generation(&self) -> usize {
+        self.font_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns the text system identity and the current font generation.
+    pub fn font_cache_key(&self) -> (u64, usize) {
+        (self.id, self.font_generation())
     }
 
     /// Resolves the specified font, falling back to the default font stack if

@@ -56,6 +56,7 @@ pub(super) struct CachedNoteFlow {
     pub(super) flow: BlockFlow,
     pub(super) key: NoteLayoutKey,
     pub(super) layout: Rc<FlowLayout>,
+    pub(super) order_badge: Option<(super::scene_headers::NoteOrderBadgeKey, Rc<InlineLayout>)>,
 }
 
 impl CachedNoteFlow {
@@ -76,6 +77,7 @@ impl CachedNoteFlow {
                 direction,
                 stats: Default::default(),
             }),
+            order_badge: None,
         }
     }
 }
@@ -678,6 +680,7 @@ pub(super) fn prepare_surface_block(
                         direction: input.direction,
                         stats: Default::default(),
                     }),
+                    order_badge: None,
                 });
             entry.flow.caption_draft = draft;
             let laid_out =
