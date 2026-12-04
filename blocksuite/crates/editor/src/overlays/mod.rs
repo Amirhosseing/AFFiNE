@@ -139,7 +139,11 @@ pub(crate) use paint_page::align_glyph;
 use paint_page::{caret_world_rect, emit, hover_block, icon, icon_rotated, place, text_len};
 use toolbar::{FormatToolbar, utf16_to_byte};
 
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
 
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot};
 use ui::{Context, Motion, MotionCurve, Pixels, Point, Window};
@@ -389,11 +393,47 @@ impl OverlayScene<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OpenDocHostCapabilities {
+    desktop_open_menu: bool,
+    new_tab: bool,
+    split_view: bool,
+    center_peek: bool,
+}
+
+#[derive(Default)]
+struct OpenDocMenuState {
+    caps: OpenDocHostCapabilities,
+    // The canvas callback shares only the viewport measurement.
+    viewport_split_allowed: OnceCell<Rc<Cell<Option<bool>>>>,
+    embed_open_menu_block: Option<String>,
+    link_open_menu_open: bool,
+    link_target_mode: Option<String>,
+    menu_scroll: f32,
+    menu_max_scroll: f32,
+}
+
+/// Check if the target points to the open document in its current view.
+pub fn is_same_open_doc_target(
+    current_doc_id: &str,
+    current_is_edgeless: bool,
+    target_doc_id: &str,
+    target_mode: Option<&str>,
+) -> bool {
+    current_doc_id == target_doc_id
+        && match target_mode {
+            Some(mode) if mode.eq_ignore_ascii_case("edgeless") => current_is_edgeless,
+            Some(mode) if mode.eq_ignore_ascii_case("page") => !current_is_edgeless,
+            _ => true,
+        }
+}
+
 /// Overlay and block-control state of the Page view.
 #[derive(Default)]
 pub struct Overlays {
     reset_generation: u64,
     toolbar_bounds: ToolbarBounds,
+    open_doc_menu: RefCell<OpenDocMenuState>,
     pub table_axis_scroll: std::rc::Rc<std::cell::Cell<f32>>,
     pub(super) hovered: Option<String>,
     /// Wide Table/Database block whose body is under the pointer (used to reveal its horizontal

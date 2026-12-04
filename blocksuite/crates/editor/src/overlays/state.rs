@@ -6,6 +6,14 @@ use crate::block_flow::FlowRect;
 use super::*;
 
 impl Overlays {
+    /// Scroll the rows of an `Open ▾` menu that a short window clips by a wheel `delta`.
+    pub fn scroll_open_doc_menu(&mut self, delta: f32) -> bool {
+        let menu = self.open_doc_menu.get_mut();
+        let previous = menu.menu_scroll;
+        menu.menu_scroll = (previous - delta).clamp(0.0, menu.menu_max_scroll);
+        previous != menu.menu_scroll
+    }
+
     pub(super) fn open_slash_mut(&mut self) -> Option<&mut SlashMenu> {
         self.slash.as_mut().filter(|menu| !menu.presence.closing)
     }
