@@ -1,5 +1,5 @@
-//! Block-insertion slash commands (`Table`, `Equation`, `Database`), atomic multi-block
-//! drag-handle reorder (`ReorderMany`), and word/paragraph drag-selection extension.
+//! Block-insertion slash commands (`Table`, `Equation`, `Database`) and word/paragraph
+//! drag-selection extension.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -67,6 +67,10 @@ impl PlaygroundView {
         self.editor.slash_trigger = Some((block_id.clone(), position));
         self.overlays
             .open_typed_slash(block_id, slash_offset as usize, now_ms);
+        self.overlays.set_slash_context(SlashContext {
+            calendar_now: Some(self.local_calendar_now(cx)),
+            ..SlashContext::default()
+        });
         self.schedule_slash_preview_timer(cx);
         cx.notify();
     }
@@ -115,11 +119,15 @@ impl PlaygroundView {
             || query.starts_with(char::is_whitespace)
             || query.contains("  ")
             || (query.ends_with(char::is_whitespace)
-                && blocksuite_editor::overlays::filter_slash_items_with_caps(
+                && slash_entries_in_context(
                     &query,
                     !self.database_readonly,
                     self.can_pick_images(),
                     self.can_pick_attachments(),
+                    self.overlays
+                        .slash_menu()
+                        .map(|menu| menu.context.clone())
+                        .unwrap_or_default(),
                 )
                 .is_empty())
         {
@@ -212,126 +220,6 @@ impl PlaygroundView {
         } else {
             out
         }
-    }
-
-    /// Reorder a multi-block selection into `parent_id` before `insert_index` in one atomic
-    /// `structural_edit` undo step, preserving the multi-block selection afterward.
-    pub(super) fn run_reorder_many(
-        &mut self,
-        parent_id: &str,
-        child_ids: Vec<String>,
-        insert_index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> DocResult {
-        if child_ids.is_empty() {
-            return Ok(());
-        }
-        let snapshot = self
-            .snapshot
-            .clone()
-            .ok_or_else(|| DocError::InvalidState("missing page".into()))?;
-        let root = snapshot
-            .root
-            .as_ref()
-            .ok_or_else(|| DocError::InvalidState("missing root".into()))?;
-        if !is_valid_reparent_target(root, &child_ids, parent_id) {
-            return Ok(());
-        }
-        let dragged_set: HashSet<&str> = child_ids.iter().map(String::as_str).collect();
-        let parent_node = snapshot
-            .block(parent_id)
-            .ok_or_else(|| DocError::BlockNotFound(parent_id.to_string()))?;
-        // Anchor sibling: first non-dragged child at or after `insert_index`.
-        let anchor_sibling_id: Option<String> = parent_node
-            .children
-            .get(insert_index..)
-            .and_then(|tail| tail.iter().find(|c| !dragged_set.contains(c.id.as_str())))
-            .map(|c| c.id.clone());
-        let initial_children: Vec<String> =
-            parent_node.children.iter().map(|c| c.id.clone()).collect();
-        let mut old_parents: Vec<(String, String)> = Vec::with_capacity(child_ids.len());
-        for cid in &child_ids {
-            if let Some((old_parent, _)) = find_parent(root, cid) {
-                old_parents.push((cid.clone(), old_parent.id.clone()));
-            }
-        }
-        // If dropping into a sibling slot covered by one or more collapsed ancestor headings,
-        // expand every covering heading in the same undo step so dropped blocks stay visible.
-        let first_dragged_level = child_ids
-            .first()
-            .and_then(|id| snapshot.block(id))
-            .and_then(|n| n.heading_level());
-        let headings_to_expand = covering_collapsed_headings_for_slot(
-            &parent_node.children,
-            insert_index,
-            first_dragged_level,
-            |id| dragged_set.contains(id),
-        );
-        let before = self.selection_snapshot();
-        let now = self.now_ms(cx) as u64;
-        let page = self.page_mut()?;
-        page.stop_capturing()?;
-        let commit = page.structural_edit(now, move |page| {
-            let mut live_children = initial_children.clone();
-            for (cid, old_parent_id) in &old_parents {
-                let raw_target = anchor_sibling_id
-                    .as_deref()
-                    .and_then(|aid| live_children.iter().position(|id| id == aid))
-                    .unwrap_or(live_children.len());
-                if old_parent_id == parent_id {
-                    let Some(cur_idx) = live_children.iter().position(|id| id == cid) else {
-                        continue;
-                    };
-                    let new_idx = if cur_idx < raw_target {
-                        raw_target - 1
-                    } else {
-                        raw_target
-                    };
-                    if cur_idx != new_idx {
-                        page.reparent_block(cid, parent_id, parent_id, new_idx as u64, now)?;
-                        let moved = live_children.remove(cur_idx);
-                        live_children.insert(new_idx, moved);
-                    }
-                } else {
-                    page.reparent_block(cid, old_parent_id, parent_id, raw_target as u64, now)?;
-                    live_children.insert(raw_target, cid.clone());
-                }
-            }
-            for hid in &headings_to_expand {
-                page.set_block_prop(
-                    hid,
-                    "prop:collapsed",
-                    y_octo::SessionValue::Any(y_octo::Any::False),
-                    now,
-                )?;
-            }
-            Ok(())
-        })?;
-        if commit.is_some()
-            && let Some(before) = before
-        {
-            page.set_undo_selection_snapshot(before)?;
-        }
-        page.stop_capturing()?;
-        self.editor.last_typing = None;
-        let had_local_collapse = self.flow.local_collapsed.remove(parent_id);
-        if had_local_collapse {
-            self.env_rev = self.env_rev.wrapping_add(1);
-        }
-        let keep_multi = child_ids.len() > 1 || self.editor.block_selection.len() > 1;
-        self.did_edit(commit, None, window, cx);
-        if keep_multi {
-            self.clear_block_selection_fields();
-            self.editor.block_selection_anchor = child_ids.first().cloned();
-            self.editor.block_selection_focus = child_ids.last().cloned();
-            self.editor.block_selection = child_ids;
-        }
-        self.announce_selection(cx);
-        self.editor.reveal = false;
-        window.notify_text_selection_changed(&self.editor_focus);
-        cx.notify();
-        Ok(())
     }
 
     /// Toggle local-only collapse state for a non-heading `Paragraph`/`Quote` block.

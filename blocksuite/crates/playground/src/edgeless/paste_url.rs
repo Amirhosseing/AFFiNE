@@ -88,6 +88,29 @@ fn split_url(raw: &str) -> Option<(&str, &str, &str, &str)> {
     (!authority.is_empty()).then_some((scheme, authority, path, query))
 }
 
+/// The workspace, document and reference parameters of a document link: the
+/// `/workspace/<workspace>/<doc>?<params>` form, or the Web Desktop
+/// `/desktop/?workspace=<workspace>&doc=<doc>&<params>` form.
+fn linked_doc_target(path: &str, query: &str) -> Option<(String, String, Map<String, Value>)> {
+    let mut params = reference_params(query)?;
+    if matches!(path, "/desktop" | "/desktop/") {
+        let mut take = |key| match params.remove(key)? {
+            Value::String(value) if !value.is_empty() => Some(value),
+            _ => None,
+        };
+        let (room, doc) = (take("workspace")?, take("doc")?);
+        return Some((room, doc, params));
+    }
+    let (room, doc) = path
+        .trim_end_matches('/')
+        .strip_prefix("/workspace/")?
+        .split_once('/')?;
+    if doc.contains('/') || path.contains('\\') {
+        return None;
+    }
+    Some((decode_component(room)?, decode_component(doc)?, params))
+}
+
 pub(super) fn canvas_url_card(
     raw: &str,
     origin: Option<&str>,
@@ -100,22 +123,16 @@ pub(super) fn canvas_url_card(
     let (scheme, authority, path, query) = split_url(&url)?;
     let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
     // A linked document card cannot store a URL fragment.
-    if let Some(path) = path.trim_end_matches('/').strip_prefix("/workspace/")
-        && let Some((room, doc)) = path.split_once('/')
-        && !doc.contains('/')
-        && !path.contains('\\')
-        && !authority.contains(['@', '\\'])
+    if !authority.contains(['@', '\\'])
         && (scheme.eq_ignore_ascii_case("affine")
             || is_http
                 && !url.contains('#')
                 && BlockLink::server_origin(&url)
                     .is_some_and(|candidate| candidate == BlockLink::workspace_origin(origin)))
-        && let Some(room) = decode_component(room)
+        && let Some((room, page_id, params)) = linked_doc_target(path, query)
         && room == workspace
-        && let Some(page_id) = decode_component(doc)
         && !matches!(page_id.as_str(), "." | "..")
         && !matches!(room.as_str(), "." | "..")
-        && let Some(params) = reference_params(query)
     {
         return Some(CanvasUrlCard {
             block: BlockSpec::EmbedLinkedDoc {
@@ -230,6 +247,58 @@ mod tests {
                     assert_eq!(url, raw);
                 }
                 _ => panic!("unexpected card for {raw}"),
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_url_card_reads_web_desktop_document_links() {
+        let copied = BlockLink::document_url(
+            "https://app.affine.pro",
+            "w",
+            "doc id",
+            Some("edgeless"),
+            &["b1"],
+            &["e1", "e2"],
+            true,
+        );
+        for (raw, linked) in [
+            (
+                copied.as_str(),
+                Some((
+                    "doc id",
+                    json!({"mode": "edgeless", "blockIds": ["b1"], "elementIds": ["e1", "e2"]}),
+                )),
+            ),
+            (
+                "https://app.affine.pro/desktop?workspace=w&doc=d",
+                Some(("d", json!({}))),
+            ),
+            (
+                "affine://desktop/desktop/?doc=d&workspace=w&mode=page",
+                Some(("d", json!({"mode": "page"}))),
+            ),
+            (
+                "https://app.affine.pro/desktop/?workspace=other&doc=d",
+                None,
+            ),
+            ("https://app.affine.pro/desktop/?workspace=w", None),
+            ("https://app.affine.pro/desktop/?workspace=w&doc=", None),
+            ("https://app.affine.pro/desktop/x?workspace=w&doc=d", None),
+            ("https://external.example/desktop/?workspace=w&doc=d", None),
+            (
+                "https://app.affine.pro/desktop/?workspace=w&doc=d#top",
+                None,
+            ),
+        ] {
+            let card = canvas_url_card(raw, None, "w").unwrap();
+            match (card.block, linked) {
+                (BlockSpec::EmbedLinkedDoc { page_id, .. }, Some((doc, params))) => {
+                    assert_eq!(page_id, doc, "{raw}");
+                    assert_eq!(Value::Object(card.params), params, "{raw}");
+                }
+                (BlockSpec::Bookmark { url, .. }, None) => assert_eq!(url, raw),
+                (block, _) => panic!("unexpected card {block:?} for {raw}"),
             }
         }
     }

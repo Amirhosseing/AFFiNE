@@ -215,6 +215,7 @@ pub fn prepare_edgeless_scene(
                         rect,
                         scale,
                         border,
+                        border_color: input.palette.border,
                         border_radius,
                         shadows,
                         fill,

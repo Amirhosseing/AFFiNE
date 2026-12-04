@@ -2,11 +2,13 @@
 //! Item definitions live in `slash_items.rs`; the 800 ms preview card lives in `slash_preview.rs`.
 
 use blocksuite_playground_doc::{
-    read::{ExternalEmbedKind, TextAlign as BlockAlign},
+    read::{
+        BlockContent, ExternalEmbedKind, PageSnapshot, SurfaceElementKind, TextAlign as BlockAlign,
+    },
     schema::{BlockSpec, ListType, ParagraphType},
 };
 
-use crate::block_flow::FlowRect;
+use crate::block_flow::{FlowRect, civil_from_days};
 
 use super::*;
 
@@ -48,8 +50,9 @@ impl SlashEmbedKind {
     }
 }
 
-/// Editor context used for BlockSuite `disableWhen` filtering inside the Slash menu.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Editor context of the Slash menu: BlockSuite `disableWhen` flags and the document data
+/// that dynamic items read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlashContext {
     /// True when the anchor block lives inside an `affine:edgeless-text` container.
     pub in_edgeless_text: bool,
@@ -57,6 +60,98 @@ pub struct SlashContext {
     pub in_edgeless_canvas: bool,
     /// True on touch form factors so `H4–H6` render flatly instead of collapsing into a submenu.
     pub flatten_submenus: bool,
+    /// Frames and groups of the document that the `Edgeless Element` group can embed.
+    pub surface_refs: Vec<SlashSurfaceRef>,
+    /// Local calendar clock `(utc_epoch_ms, utc_offset_minutes)` for the `Date` subtitles.
+    pub calendar_now: Option<(i64, i32)>,
+}
+
+/// A frame or a group of the document offered as `Frame: <title>` or `Group: <title>`
+/// (`0.27.5` `surface-ref` `slash-menu.ts`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashSurfaceRef {
+    /// Row id (`frame_<id>` or `group_<id>`).
+    pub row_id: String,
+    pub title: String,
+    pub icon: &'static str,
+    /// Id of the frame block or the group element.
+    pub reference: String,
+    /// `prop:refFlavour` of the inserted `affine:surface-ref` block.
+    pub ref_flavour: &'static str,
+}
+
+impl SlashSurfaceRef {
+    pub fn command(&self) -> SlashCommand {
+        SlashCommand::SurfaceRef(surface_ref_key(&self.reference))
+    }
+}
+
+/// Stable 64-bit FNV-1a key of a frame or group id, carried by [`SlashCommand::SurfaceRef`].
+pub fn surface_ref_key(id: &str) -> u64 {
+    id.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The frames (in presentation order) and then the groups (in canvas order) of `snapshot`.
+pub fn slash_surface_refs(snapshot: &PageSnapshot) -> Vec<SlashSurfaceRef> {
+    let frames = crate::edgeless::presentation_frames(snapshot)
+        .into_iter()
+        .map(|frame| SlashSurfaceRef {
+            row_id: format!("frame_{}", frame.id),
+            title: format!("Frame: {}", frame.title),
+            icon: "FrameIcon",
+            reference: frame.id,
+            ref_flavour: "affine:frame",
+        });
+    let groups = snapshot
+        .root
+        .iter()
+        .flat_map(|root| root.walk())
+        .filter_map(|node| match &node.content {
+            BlockContent::Surface { elements, .. } => Some(elements),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|element| match &element.kind {
+            SurfaceElementKind::Group { title, .. } => Some(SlashSurfaceRef {
+                row_id: format!("group_{}", element.id),
+                title: format!("Group: {}", title.plain),
+                icon: "GroupingIcon",
+                reference: element.id.clone(),
+                ref_flavour: "group",
+            }),
+            _ => None,
+        });
+    frames.chain(groups).collect()
+}
+
+/// The `Date` item text: `YYYY-MM-DD`, or `YYYY-MM-DD HH:MM` for `Now`, in local time
+/// (`0.27.5` `formatDate` / `formatTime`).
+pub fn format_slash_date(
+    utc_epoch_ms: i64,
+    utc_offset_minutes: i32,
+    kind: KeyboardToolbarDateKind,
+) -> String {
+    let local_ms = utc_epoch_ms.saturating_add(i64::from(utc_offset_minutes) * 60_000);
+    let total_secs = local_ms.div_euclid(1_000);
+    let days = total_secs.div_euclid(86_400)
+        + match kind {
+            KeyboardToolbarDateKind::Tomorrow => 1,
+            KeyboardToolbarDateKind::Yesterday => -1,
+            KeyboardToolbarDateKind::Today | KeyboardToolbarDateKind::Now => 0,
+        };
+    let (y, m, d) = civil_from_days(days);
+    let date = format!("{y:04}-{m:02}-{d:02}");
+    if kind != KeyboardToolbarDateKind::Now {
+        return date;
+    }
+    let sec_of_day = total_secs.rem_euclid(86_400);
+    format!(
+        "{date} {:02}:{:02}",
+        sec_of_day / 3_600,
+        (sec_of_day % 3_600) / 60
+    )
 }
 
 /// What a slash menu item turns the anchor block into, inserts, or executes on the block.
@@ -102,6 +197,9 @@ pub enum SlashCommand {
     EdgelessFrame,
     /// Creates a Mind Map on the Edgeless surface and inserts an `affine:surface-ref` block.
     EdgelessMindMap,
+    /// Inserts an `affine:surface-ref` block for the existing frame or group whose
+    /// [`surface_ref_key`] this is.
+    SurfaceRef(u64),
     /// Inserts a formatted local date or timestamp (`Today`, `Tomorrow`, `Yesterday`, `Now`).
     Date(KeyboardToolbarDateKind),
     /// Moves the anchor block one slot up.
@@ -130,6 +228,7 @@ impl SlashCommand {
                 | Self::Embed(_)
                 | Self::EdgelessFrame
                 | Self::EdgelessMindMap
+                | Self::SurfaceRef(_)
                 | Self::Date(_)
                 | Self::DatabaseKanban
                 | Self::DatabaseCalendar
@@ -142,7 +241,7 @@ impl SlashCommand {
     }
 
     /// BlockSuite `disableWhen` context predicate.
-    pub const fn disabled_in(self, ctx: SlashContext) -> bool {
+    pub const fn disabled_in(self, ctx: &SlashContext) -> bool {
         ctx.in_edgeless_text
             && matches!(
                 self,
@@ -202,6 +301,7 @@ impl SlashCommand {
             | Self::Embed(_)
             | Self::EdgelessFrame
             | Self::EdgelessMindMap
+            | Self::SurfaceRef(_)
             | Self::Date(_)
             | Self::MoveUp
             | Self::MoveDown
@@ -242,7 +342,7 @@ pub fn slash_entries_with_caps(
 
 /// Like [`slash_entries_with_caps`], additionally applying BlockSuite `disableWhen` filtering
 /// for `context` (e.g. omitting `Quote`/`Divider`/`Callout`/`Table`/`Database` inside
-/// `affine:edgeless-text`).
+/// `affine:edgeless-text`) and listing the `context` frames and groups after `Mind Map`.
 pub fn slash_entries_in_context(
     query: &str,
     allow_database: bool,
@@ -250,35 +350,106 @@ pub fn slash_entries_in_context(
     can_pick_attachments: bool,
     context: SlashContext,
 ) -> Vec<SlashEntry> {
-    let items = filter_slash_items_in_context(
-        query,
-        allow_database,
-        can_pick_images,
-        can_pick_attachments,
-        context,
-    );
-    if !query.trim().is_empty() || context.flatten_submenus {
-        return items.into_iter().map(SlashEntry::Item).collect();
-    }
-    let mut entries = Vec::with_capacity(items.len());
-    let mut emitted_other_headings = false;
-    for item in items {
-        if item.submenu == Some(OTHER_HEADINGS_SUBMENU_ID) {
-            if !emitted_other_headings {
-                emitted_other_headings = true;
-                entries.push(SlashEntry::Submenu {
-                    id: OTHER_HEADINGS_SUBMENU_ID,
-                    title: "Other Headings",
-                    description: "Heading 4, 5, 6.",
-                    group: item.group,
-                    icon: "Heading4Icon",
-                });
-            }
-        } else {
-            entries.push(SlashEntry::Item(item));
+    let needle = slash_needle(query);
+    let mut entries = Vec::with_capacity(SLASH_ITEMS.len() + context.surface_refs.len());
+    for item in SLASH_ITEMS.iter().filter(|item| {
+        slash_item_enabled(
+            item,
+            allow_database,
+            can_pick_images,
+            can_pick_attachments,
+            &context,
+        )
+    }) {
+        entries.push(SlashEntry::Item(item));
+        if item.command == SlashCommand::EdgelessMindMap {
+            entries.extend(
+                context
+                    .surface_refs
+                    .iter()
+                    .cloned()
+                    .map(SlashEntry::SurfaceRef),
+            );
         }
     }
+    if !needle.is_empty() {
+        entries.retain(|entry| entry.matches(&needle));
+        let search_str = query.trim_start();
+        entries.sort_by(|a, b| {
+            substring_match_score(b.title(), search_str)
+                .total_cmp(&substring_match_score(a.title(), search_str))
+        });
+        return entries;
+    }
+    if context.flatten_submenus {
+        return entries;
+    }
+    let mut emitted_other_headings = false;
     entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SlashEntry::Item(item) if item.submenu == Some(OTHER_HEADINGS_SUBMENU_ID) => {
+                (!std::mem::replace(&mut emitted_other_headings, true)).then_some(
+                    SlashEntry::Submenu {
+                        id: OTHER_HEADINGS_SUBMENU_ID,
+                        title: "Other Headings",
+                        description: "Heading 4, 5, 6.",
+                        group: item.group,
+                        icon: "Heading4Icon",
+                    },
+                )
+            }
+            entry => Some(entry),
+        })
+        .collect()
+}
+
+/// The filter without whitespace, lowercased, as `isFuzzyMatch` compares it.
+fn slash_needle(query: &str) -> String {
+    query
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn slash_item_enabled(
+    item: &SlashItem,
+    allow_database: bool,
+    can_pick_images: bool,
+    can_pick_attachments: bool,
+    context: &SlashContext,
+) -> bool {
+    !item.command.disabled_in(context)
+        && match item.command {
+            SlashCommand::Database
+            | SlashCommand::DatabaseKanban
+            | SlashCommand::DatabaseCalendar => allow_database,
+            SlashCommand::Image => can_pick_images,
+            SlashCommand::Attachment | SlashCommand::Pdf => can_pick_attachments,
+            _ => true,
+        }
+}
+
+impl SlashItem {
+    /// Whether the title or a keyword fuzzily matches `needle` (see [`slash_needle`]).
+    fn matches(&self, needle: &str) -> bool {
+        is_fuzzy_match(self.title, needle)
+            || self
+                .keywords
+                .iter()
+                .any(|keyword| is_fuzzy_match(keyword, needle))
+    }
+}
+
+impl SlashEntry {
+    fn matches(&self, needle: &str) -> bool {
+        match self {
+            Self::Item(item) => item.matches(needle),
+            Self::Submenu { .. } => false,
+            Self::SurfaceRef(target) => is_fuzzy_match(&target.title, needle),
+        }
+    }
 }
 
 fn is_fuzzy_match(haystack: &str, needle: &str) -> bool {
@@ -373,30 +544,19 @@ pub fn filter_slash_items_in_context(
     can_pick_attachments: bool,
     context: SlashContext,
 ) -> Vec<&'static SlashItem> {
-    let needle: String = query
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
+    let needle = slash_needle(query);
     let mut matched: Vec<&'static SlashItem> = SLASH_ITEMS
         .iter()
-        .filter(|item| !item.command.disabled_in(context))
-        .filter(|item| match item.command {
-            SlashCommand::Database
-            | SlashCommand::DatabaseKanban
-            | SlashCommand::DatabaseCalendar => allow_database,
-            SlashCommand::Image => can_pick_images,
-            SlashCommand::Attachment | SlashCommand::Pdf => can_pick_attachments,
-            _ => true,
-        })
         .filter(|item| {
-            needle.is_empty()
-                || is_fuzzy_match(item.title, &needle)
-                || item
-                    .keywords
-                    .iter()
-                    .any(|keyword| is_fuzzy_match(keyword, &needle))
+            slash_item_enabled(
+                item,
+                allow_database,
+                can_pick_images,
+                can_pick_attachments,
+                &context,
+            )
         })
+        .filter(|item| needle.is_empty() || item.matches(&needle))
         .collect();
     if !needle.is_empty() {
         let search_str = query.trim_start();

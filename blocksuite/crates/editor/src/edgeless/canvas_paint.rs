@@ -345,7 +345,7 @@ pub fn build_edgeless_layer_prepared(
                                 let (border_widths, border_color, border_style) = match note.border
                                 {
                                     Some((style, width)) => {
-                                        (Edges::all(px(width)), palette.border, style)
+                                        (Edges::all(px(width)), note.border_color, style)
                                     }
                                     None => (
                                         Edges::default(),
@@ -667,9 +667,19 @@ impl PreparedEdgelessScene {
                         point(px(note.rect.x), px(note.rect.y)),
                         size(px(note.rect.w), px(note.rect.h)),
                     );
-                    window.paint_quad(
-                        ui::fill(bounds, note.fill).corner_radii(px(note.border_radius)),
-                    );
+                    let corners = Corners::all(px(note.border_radius));
+                    if !note.shadows.is_empty() {
+                        window.paint_drop_shadows(bounds, corners, &note.shadows);
+                    }
+                    let (style, width) = note.border.unwrap_or((BorderStyle::Solid, 0.0));
+                    window.paint_quad(ui::quad(
+                        bounds,
+                        corners,
+                        note.fill,
+                        Edges::all(px(width)),
+                        note.border_color,
+                        style,
+                    ));
                     (note.rect, note.scale, 0.0, &note.layout, NOTE_CARD_PADDING)
                 }
                 PaintItem::Text(i) => {
@@ -726,8 +736,20 @@ impl PreparedEdgelessScene {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::{BTreeMap, HashMap},
+        rc::Rc,
+    };
+
+    use blocksuite_playground_doc::read::{
+        BlockContent, BlockNode, NoteDisplayMode, PageSnapshot, RichText,
+    };
+    use image::RgbaImage;
+    use ui::{Application, HeadlessPlatform};
+
     use super::super::ShapePreset;
     use super::*;
+    use crate::PlaygroundTheme;
 
     #[test]
     fn creation_tools_use_crosshair_cursor_when_canvas_interactive() {
@@ -781,5 +803,153 @@ mod tests {
             canvas_tool_cursor(EdgelessTool::Hand, false, false, false, false, None),
             None
         );
+    }
+
+    const THUMB_W: u32 = 200;
+    const THUMB_H: u32 = 120;
+
+    fn page_with_notes(notes: Vec<BlockNode>) -> PageSnapshot {
+        PageSnapshot {
+            doc_id: "thumb".into(),
+            root: Some(BlockNode {
+                id: "page".into(),
+                flavour: "affine:page".into(),
+                version: None,
+                content: BlockContent::Page {
+                    title: RichText::default(),
+                },
+                props: BTreeMap::new(),
+                children: notes,
+            }),
+            detached: vec![],
+        }
+    }
+
+    /// A white note with the given `prop:edgeless.style.*` entries.
+    fn white_note(style: &[(&str, serde_json::Value)]) -> BlockNode {
+        let mut props = BTreeMap::from([("prop:index".into(), serde_json::json!("a0"))]);
+        for (key, value) in style {
+            props.insert(format!("prop:edgeless.style.{key}"), value.clone());
+        }
+        BlockNode {
+            id: "note".into(),
+            flavour: "affine:note".into(),
+            version: None,
+            content: BlockContent::Note {
+                display_mode: NoteDisplayMode::Both,
+                xywh: "[40,30,120,60]".into(),
+                background: serde_json::json!("#ffffff"),
+                hidden: false,
+            },
+            props,
+            children: vec![],
+        }
+    }
+
+    struct ThumbnailView {
+        snapshot: PageSnapshot,
+    }
+
+    impl ui::Render for ThumbnailView {
+        fn render(&mut self, window: &mut Window, _: &mut ui::Context<Self>) -> impl IntoElement {
+            let theme = PlaygroundTheme::Light;
+            let palette = theme.palette();
+            let scene = Rc::new(prepare_edgeless_scene(
+                &mut EdgelessCanvasState::new(),
+                &EdgelessRenderInput {
+                    snapshot: &self.snapshot,
+                    doc_rev: 1,
+                    env_rev: 1,
+                    preview_rev: 0,
+                    preedit_nonce: 0,
+                    theme,
+                    palette: &palette,
+                    page_titles: &BTreeMap::new(),
+                    images: &HashMap::new(),
+                    pdf_previews: None,
+                    doc_directory: None,
+                    viewport_width: THUMB_W as f32,
+                    viewport_height: THUMB_H as f32,
+                    direction: ui::Direction::Ltr,
+                    form_factor: crate::FormFactor::Desktop,
+                    utc_offset_minutes: 0,
+                    utc_offset_at: None,
+                    editing_selection: None,
+                    local_collapsed: None,
+                },
+                window,
+            ));
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, cx| {
+                    window.paint_quad(ui::fill(bounds, ui::hsla(0.0, 0.0, 1.0, 1.0)));
+                    scene.paint_frame_contents(bounds, window, cx);
+                },
+            )
+            .size_full()
+        }
+    }
+
+    fn render_thumbnail(snapshot: PageSnapshot) -> RgbaImage {
+        let platform = HeadlessPlatform::new(THUMB_W, THUMB_H, 1.);
+        let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| ThumbnailView { snapshot })
+                })
+            })
+            .unwrap();
+        platform.windows()[0].request_frame();
+        app.update(|cx| win.update(cx, |_, window, _| window.render_to_image().unwrap()))
+            .unwrap()
+    }
+
+    #[test]
+    fn frame_thumbnail_paints_white_note_shadow_and_border_on_white_background() {
+        let empty = render_thumbnail(page_with_notes(vec![]));
+        assert!(empty.pixels().all(|p| p.0 == [255, 255, 255, 255]));
+        let no_shadow = ("shadowType", serde_json::json!(""));
+        let size = ("borderSize", serde_json::json!(8));
+        // (note style, the x and y ranges that only the shadow or the border paints)
+        for (style, edge) in [
+            (vec![], (90..110, 91..94)),
+            (
+                vec![
+                    no_shadow.clone(),
+                    ("borderStyle", serde_json::json!("solid")),
+                    size.clone(),
+                ],
+                (40..48, 30..90),
+            ),
+            (
+                vec![no_shadow, ("borderStyle", serde_json::json!("dash")), size],
+                (40..48, 30..90),
+            ),
+        ] {
+            let with_note = render_thumbnail(page_with_notes(vec![white_note(&style)]));
+            let changed = empty
+                .pixels()
+                .zip(with_note.pixels())
+                .filter(|(a, b)| a.0.iter().zip(b.0).any(|(x, y)| x.abs_diff(y) > 2))
+                .count();
+            assert!(
+                changed > 400,
+                "{style:?}: only {changed} pixels show the note"
+            );
+            // The note body keeps its white fill.
+            assert_eq!(
+                with_note.get_pixel(100, 60).0,
+                [255, 255, 255, 255],
+                "{style:?}"
+            );
+            let (xs, ys) = edge;
+            let painted = xs
+                .flat_map(|x| ys.clone().map(move |y| (x, y)))
+                .any(|(x, y)| with_note.get_pixel(x, y).0 != [255, 255, 255, 255]);
+            assert!(painted, "{style:?}");
+        }
     }
 }

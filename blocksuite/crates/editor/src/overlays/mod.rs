@@ -119,10 +119,10 @@ pub use selection_cache::{
 pub use slash::{
     FORMAT_TURN_INTO_IDS, OTHER_HEADINGS_SUBMENU_ID, SLASH_ITEMS, SLASH_PREVIEW_DELAY_MS,
     SlashCommand, SlashContext, SlashEmbedKind, SlashEntry, SlashItem, SlashMenu, SlashRow,
-    filter_slash_items, filter_slash_items_for, filter_slash_items_in_context,
-    filter_slash_items_with_caps, slash_entries_for, slash_entries_in_context,
+    SlashSurfaceRef, filter_slash_items, filter_slash_items_for, filter_slash_items_in_context,
+    filter_slash_items_with_caps, format_slash_date, slash_entries_for, slash_entries_in_context,
     slash_entries_with_caps, slash_item_by_id, slash_item_const, slash_rows,
-    slash_rows_for_entries, slash_rows_for_query, slash_submenu_items,
+    slash_rows_for_entries, slash_rows_for_query, slash_submenu_items, slash_surface_refs,
 };
 pub use table_cell::{
     InlineTableCell, TableAddDrag, TableAddDragKind, TableAxisMenu, TableCellDragMode,

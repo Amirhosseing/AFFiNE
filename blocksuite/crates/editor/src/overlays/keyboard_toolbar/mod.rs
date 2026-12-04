@@ -280,6 +280,7 @@ impl KeyboardToolbarAction {
                 SlashCommand::Embed(_) => "embed",
                 SlashCommand::EdgelessFrame => "edgeless_frame",
                 SlashCommand::EdgelessMindMap => "edgeless_mindmap",
+                SlashCommand::SurfaceRef(_) => "surface_ref",
                 SlashCommand::Date(_) => "date",
                 SlashCommand::DatabaseKanban => "database_kanban",
                 SlashCommand::DatabaseCalendar => "database_calendar",

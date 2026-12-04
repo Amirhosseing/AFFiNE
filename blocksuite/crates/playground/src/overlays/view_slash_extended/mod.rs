@@ -1,17 +1,13 @@
 //! Extended desktop Slash `/` command executors (`Callout`, `InlineEquation`, `Align`,
 //! `Style`, `Pdf`, `Embed`, `Date`, `DatabaseKanban`, `DatabaseCalendar`, `EdgelessFrame`,
-//! `EdgelessMindMap`, and `Actions`: `MoveUp`/`MoveDown`/`Copy`/`Duplicate`/`Delete`).
+//! `EdgelessMindMap`, `SurfaceRef`, and `Actions`: `MoveUp`/`MoveDown`/`Copy`/`Duplicate`/`Delete`).
 
 use std::collections::BTreeMap;
 
 use blocksuite_playground_doc::{
     DocError, DocResult,
-    fractional_index::generate_key_between,
     read::{BlockContent, BlockNode},
-    schema::{
-        BlockSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec, MindmapNodeSpec,
-        ParagraphType, SurfaceElementSpec,
-    },
+    schema::{BlockSpec, DatabaseColumnSpec, DatabaseSpec, DatabaseViewSpec, ParagraphType},
 };
 use serde_json::json;
 use ui::{Context, Window};
@@ -19,42 +15,14 @@ use y_octo::{Any, SessionValue, TextAttributes, TextDeltaOp, TextInsert};
 
 use crate::{
     PlaygroundView,
-    block_flow::civil_from_days,
     editor_session::{DocPoint, DocumentSelection},
 };
 
 use super::*;
 
-fn format_slash_date(
-    utc_epoch_ms: i64,
-    utc_offset_minutes: i32,
-    kind: KeyboardToolbarDateKind,
-) -> String {
-    let local_ms = utc_epoch_ms.saturating_add(i64::from(utc_offset_minutes) * 60_000);
-    let total_secs = local_ms.div_euclid(1_000);
-    let days = total_secs.div_euclid(86_400);
-    let sec_of_day = total_secs.rem_euclid(86_400);
-    match kind {
-        KeyboardToolbarDateKind::Today => {
-            let (y, m, d) = civil_from_days(days);
-            format!("{y:04}-{m:02}-{d:02}")
-        }
-        KeyboardToolbarDateKind::Tomorrow => {
-            let (y, m, d) = civil_from_days(days + 1);
-            format!("{y:04}-{m:02}-{d:02}")
-        }
-        KeyboardToolbarDateKind::Yesterday => {
-            let (y, m, d) = civil_from_days(days - 1);
-            format!("{y:04}-{m:02}-{d:02}")
-        }
-        KeyboardToolbarDateKind::Now => {
-            let (y, m, d) = civil_from_days(days);
-            let hh = sec_of_day / 3_600;
-            let mm = (sec_of_day % 3_600) / 60;
-            format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
-        }
-    }
-}
+mod surface_ref;
+
+use surface_ref::SurfaceRefSlash;
 
 fn kanban_database_spec() -> DatabaseSpec {
     DatabaseSpec {
@@ -119,69 +87,14 @@ fn calendar_database_spec() -> DatabaseSpec {
 fn block_is_empty_after_strip(node: &BlockNode, strip: Option<(u64, u64)>) -> bool {
     node.children.is_empty()
         && match &node.content {
-            BlockContent::Paragraph { text, .. } => {
+            // `insertSurfaceRefBlockCommand` removes any block whose text is empty.
+            BlockContent::Paragraph { text, .. } | BlockContent::List { text, .. } => {
                 let total = text.plain.encode_utf16().count() as u64;
                 let stripped = strip.map_or(0, |(_, len)| len);
                 total <= stripped
             }
             _ => false,
         }
-}
-
-fn edgeless_canvas_placement(
-    root: &BlockNode,
-) -> (Option<String>, Option<f64>, Option<String>, Option<String>) {
-    let mut surface_id = None;
-    let mut max_right: Option<f64> = None;
-    let mut max_index: Option<String> = None;
-    let mut max_pres: Option<String> = None;
-    let mut record_xywh = |raw: &str| {
-        if let Ok([x, _, w, _]) = serde_json::from_str::<[f64; 4]>(raw) {
-            let right = x + w;
-            max_right = Some(max_right.map_or(right, |p| p.max(right)));
-        }
-    };
-    let mut record_idx = |idx: &str| {
-        if blocksuite_playground_doc::fractional_index::validate_order_key(idx).is_ok()
-            && max_index.as_deref().is_none_or(|p| idx > p)
-        {
-            max_index = Some(idx.to_string());
-        }
-    };
-    for child in &root.children {
-        if let Some(xywh) = child.props.get("prop:xywh").and_then(|v| v.as_str()) {
-            record_xywh(xywh);
-        }
-        if let Some(idx) = child.props.get("prop:index").and_then(|v| v.as_str()) {
-            record_idx(idx);
-        }
-        if let BlockContent::Surface { elements, .. } = &child.content {
-            surface_id = Some(child.id.clone());
-            for elem in elements {
-                record_idx(&elem.index);
-                if let Some(xywh) = elem.props.get("xywh").and_then(|v| v.as_str()) {
-                    record_xywh(xywh);
-                }
-            }
-            for sc in &child.children {
-                if let Some(xywh) = sc.props.get("prop:xywh").and_then(|v| v.as_str()) {
-                    record_xywh(xywh);
-                }
-                if let Some(idx) = sc.props.get("prop:index").and_then(|v| v.as_str()) {
-                    record_idx(idx);
-                }
-                if let Some(pres) = sc
-                    .props
-                    .get("prop:presentationIndex")
-                    .and_then(|v| v.as_str())
-                    && max_pres.as_deref().is_none_or(|p| pres > p)
-                {
-                    max_pres = Some(pres.to_string());
-                }
-            }
-        }
-    }
-    (surface_id, max_right, max_index, max_pres)
 }
 
 impl PlaygroundView {
@@ -480,187 +393,21 @@ impl PlaygroundView {
                 self.did_edit(commit, None, window, cx);
                 Ok(())
             }
-            SlashCommand::EdgelessFrame | SlashCommand::EdgelessMindMap => {
-                let ref_block_id = self.fresh_block_id();
-                let target_id = self.fresh_block_id();
-                let root_node = snapshot
-                    .root
-                    .as_ref()
-                    .ok_or_else(|| DocError::InvalidState("missing root".into()))?;
-                let root_id = root_node.id.clone();
-                let (existing_surface_id, max_right, max_spatial_idx, max_pres_idx) =
-                    edgeless_canvas_placement(root_node);
-                let new_surface_id = existing_surface_id.is_none().then(|| self.fresh_block_id());
-                let is_frame = command == SlashCommand::EdgelessFrame;
-                let origin_x = max_right.map_or(0.0, |r| (r + 100.0).round());
-                let frame_xywh = format!("[{origin_x},0,1600,900]");
-                let frame_index = is_frame
-                    .then(|| {
-                        generate_key_between(max_spatial_idx.as_deref(), None)
-                            .map_err(DocError::InvalidState)
-                    })
-                    .transpose()?;
-                let frame_pres_idx = is_frame
-                    .then(|| {
-                        generate_key_between(max_pres_idx.as_deref(), None)
-                            .map_err(DocError::InvalidState)
-                    })
-                    .transpose()?;
-                let mm_node_ids = (!is_frame).then(|| {
-                    [
-                        self.fresh_block_id(),
-                        self.fresh_block_id(),
-                        self.fresh_block_id(),
-                        self.fresh_block_id(),
-                    ]
-                });
-                let before = self.selection_snapshot();
-                let now = self.now_ms(cx) as u64;
-                let page = self.page_mut()?;
-                let commit = page.structural_edit(now, |page| {
-                    if let Some((slash, len)) = strip {
-                        page.remove_text(block_id, "prop:text", slash, len, now)?;
-                    }
-                    let surface_id = match &existing_surface_id {
-                        Some(sid) => sid.clone(),
-                        None => {
-                            let sid = new_surface_id.clone().expect("allocated surface id");
-                            page.add_block(&sid, BlockSpec::Surface, Some(&root_id), Some(0), now)?;
-                            sid
-                        }
-                    };
-                    let mut last_idx = max_spatial_idx.clone();
-                    if is_frame {
-                        page.add_block(
-                            &target_id,
-                            BlockSpec::Frame {
-                                title: "Frame".to_string(),
-                                xywh: Some(frame_xywh.clone()),
-                                presentation_index: frame_pres_idx.clone(),
-                            },
-                            Some(&surface_id),
-                            None,
-                            now,
-                        )?;
-                        if let Some(ref f_idx) = frame_index {
-                            page.set_block_index(&target_id, f_idx, now)?;
-                        }
-                    } else if let Some([root_nid, c1_id, c2_id, c3_id]) = &mm_node_ids {
-                        let mut next_idx = || -> Result<String, DocError> {
-                            let k = generate_key_between(last_idx.as_deref(), None)
-                                .map_err(DocError::InvalidState)?;
-                            last_idx = Some(k.clone());
-                            Ok(k)
-                        };
-                        let branch_x = origin_x + 240.0;
-                        for (nid, xywh, label, seed) in [
-                            (
-                                root_nid.as_str(),
-                                format!("[{origin_x},0,148,52]"),
-                                "Mind Map",
-                                11,
-                            ),
-                            (
-                                c1_id.as_str(),
-                                format!("[{branch_x},-80,132,44]"),
-                                "Branch 1",
-                                13,
-                            ),
-                            (
-                                c2_id.as_str(),
-                                format!("[{branch_x},4,132,44]"),
-                                "Branch 2",
-                                17,
-                            ),
-                            (
-                                c3_id.as_str(),
-                                format!("[{branch_x},88,132,44]"),
-                                "Branch 3",
-                                19,
-                            ),
-                        ] {
-                            let idx = next_idx()?;
-                            page.add_surface_element(
-                                &surface_id,
-                                nid,
-                                &idx,
-                                SurfaceElementSpec::Shape {
-                                    shape_type: "rect".to_string(),
-                                    xywh,
-                                    seed,
-                                    filled: true,
-                                    text: Some(label.to_string()),
-                                },
-                                now,
-                            )?;
-                        }
-                        let k0 =
-                            generate_key_between(None, None).map_err(DocError::InvalidState)?;
-                        let k1 = generate_key_between(Some(&k0), None)
-                            .map_err(DocError::InvalidState)?;
-                        let k2 = generate_key_between(Some(&k1), None)
-                            .map_err(DocError::InvalidState)?;
-                        let mm_node = |id: &String, index: String, parent: Option<&String>| {
-                            (
-                                id.clone(),
-                                MindmapNodeSpec {
-                                    index,
-                                    parent: parent.cloned(),
-                                    collapsed: false,
-                                },
-                            )
-                        };
-                        let mm_idx = next_idx()?;
-                        page.add_surface_element(
-                            &surface_id,
-                            &target_id,
-                            &mm_idx,
-                            SurfaceElementSpec::Mindmap {
-                                seed: 23,
-                                layout_type: 0,
-                                style: 1,
-                                children: vec![
-                                    mm_node(root_nid, k0.clone(), None),
-                                    mm_node(c1_id, k0, Some(root_nid)),
-                                    mm_node(c2_id, k1, Some(root_nid)),
-                                    mm_node(c3_id, k2, Some(root_nid)),
-                                ],
-                            },
-                            now,
-                        )?;
-                    }
-                    page.add_block(
-                        &ref_block_id,
-                        BlockSpec::SurfaceRef {
-                            reference: target_id.clone(),
-                            ref_flavour: if is_frame {
-                                "affine:frame".to_string()
-                            } else {
-                                "mindmap".to_string()
-                            },
-                            caption: String::new(),
-                        },
-                        Some(parent_id),
-                        Some(slot as u64 + 1),
-                        now,
-                    )?;
-                    if remaining_empty {
-                        page.delete_block_subtree(parent_id, block_id, now)?;
-                    }
-                    Ok(())
-                })?;
-                if commit.is_some()
-                    && let Some(before) = before
-                {
-                    page.set_undo_selection_snapshot(before)?;
-                }
-                if remaining_empty {
-                    self.editor.selection = None;
-                }
-                self.editor.last_typing = None;
-                self.did_edit(commit, None, window, cx);
-                Ok(())
-            }
+            SlashCommand::EdgelessFrame
+            | SlashCommand::EdgelessMindMap
+            | SlashCommand::SurfaceRef(_) => self.insert_surface_ref_slash(
+                SurfaceRefSlash {
+                    command,
+                    block_id,
+                    parent_id,
+                    slot,
+                    strip,
+                    remaining_empty,
+                },
+                &snapshot,
+                window,
+                cx,
+            ),
             SlashCommand::MoveUp | SlashCommand::MoveDown => {
                 let ids = self.resolve_multi_drag_ids(block_id);
                 let preserve_caret = self.editor.block_selection.is_empty();

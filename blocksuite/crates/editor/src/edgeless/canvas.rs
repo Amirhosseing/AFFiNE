@@ -561,6 +561,8 @@ pub(super) struct PaintNote {
     pub(super) rect: WorldRect,
     pub(super) scale: f32,
     pub(super) border: Option<(BorderStyle, f32)>,
+    /// The theme border color (`palette.border`) the border paints with.
+    pub(super) border_color: Hsla,
     pub(super) border_radius: f32,
     pub(super) shadows: Vec<ui::BoxShadow>,
     pub(super) fill: Hsla,

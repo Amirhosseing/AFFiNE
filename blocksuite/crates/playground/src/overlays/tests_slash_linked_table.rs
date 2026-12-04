@@ -19,13 +19,13 @@ mod tests {
         directory::{EditorDocId, EditorDocMode, EditorDocSummary, InMemoryDocDirectory},
         overlays::{
             ActiveSelection, OverlayEvent, SLASH_MENU_MAX_HEIGHT, SLASH_PREVIEW_DELAY_MS,
-            SlashContext, filter_slash_items_in_context, linked_doc_journal_entries,
+            SlashContext, SlashEntry, filter_slash_items_in_context, linked_doc_journal_entries,
             slash_entries_in_context,
         },
     };
     use blocksuite_playground_doc::{
         read::{BlockContent, DatabaseViewMode, TextAlign},
-        schema::BlockSpec,
+        schema::{BlockSpec, ListType},
         session::PageDocSession,
     };
     use ui::{
@@ -117,7 +117,7 @@ mod tests {
         let edgeless_text_ctx = SlashContext {
             in_edgeless_text: true,
             in_edgeless_canvas: true,
-            flatten_submenus: false,
+            ..SlashContext::default()
         };
         let items_in_et = filter_slash_items_in_context("", true, true, true, edgeless_text_ctx);
         for forbidden in [
@@ -137,7 +137,7 @@ mod tests {
 
         // Frame and Mind Map are enabled in Page mode as well as Edgeless.
         let page_ctx = SlashContext::default();
-        let items_in_page = filter_slash_items_in_context("", true, true, true, page_ctx);
+        let items_in_page = filter_slash_items_in_context("", true, true, true, page_ctx.clone());
         assert!(items_in_page.iter().any(|i| i.id == "edgeless_frame"));
         assert!(items_in_page.iter().any(|i| i.id == "edgeless_mindmap"));
 
@@ -171,7 +171,7 @@ mod tests {
         }
 
         // 2. Unfiltered desktop Slash collapses H4–H6 into `Other Headings ▸`, and `/h4` penetrates.
-        let top_entries = slash_entries_in_context("", true, true, true, page_ctx);
+        let top_entries = slash_entries_in_context("", true, true, true, page_ctx.clone());
         assert!(top_entries.iter().any(|e| e.id() == "other_headings"));
         assert!(!top_entries.iter().any(|e| e.id() == "h4"));
         let filtered_h4 = slash_entries_in_context("h4", true, true, true, page_ctx);
@@ -1341,6 +1341,248 @@ mod tests {
                 .elements
                 .contains_key("overlay.slash_menu.preview"),
             "Desktop Slash preview card must hide when selected row scrolls out of viewport"
+        );
+    }
+
+    #[test]
+    fn slash_surface_ref_insert_selects_reference_and_dated_subtitles() {
+        let session = open(1280, 900, PlaygroundTheme::Light);
+        let block = "showcase-intro";
+        let view =
+            |f: &dyn Fn(&mut PlaygroundView, &mut ui::Window, &mut ui::Context<PlaygroundView>)| {
+                session
+                    .app
+                    .update(|cx| session.window.update(cx, |v, w, cx| f(v, w, cx)).unwrap());
+            };
+        // 2026-03-09 12:00:00 UTC
+        view(&|v, _, _| {
+            v.set_calendar_clock(Some(Rc::new(|| (1_773_057_600_000, 0))));
+        });
+
+        // A typed `/` opens the menu with the local calendar, and the `Date` rows show dates.
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            block, 0,
+        ))));
+        view(&|v, w, cx| {
+            v.replace_text_in_range(None, "/", w, cx);
+        });
+        let _ = session.frame();
+        let context = session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, _, _| {
+                    v.overlays().slash_menu().map(|menu| menu.context.clone())
+                })
+                .unwrap()
+        });
+        let context = context.expect("a typed `/` opens the Slash menu");
+        let entries = slash_entries_in_context("", true, true, true, context.clone());
+        for (id, date, icon) in [
+            ("date_today", "2026-03-09", "TodayIcon"),
+            ("date_tomorrow", "2026-03-10", "TomorrowIcon"),
+            ("date_yesterday", "2026-03-08", "YesterdayIcon"),
+            ("date_now", "2026-03-09 12:00", "NowIcon"),
+        ] {
+            let entry = entries.iter().find(|entry| entry.id() == id).unwrap();
+            assert_eq!(entry.description(&context), date, "{id}");
+            assert_eq!(entry.icon(), icon, "{id}");
+        }
+        // The showcase frame and group follow `Mind Map` in `Edgeless Element`.
+        let edgeless: Vec<&str> = entries
+            .iter()
+            .filter(|entry| entry.group() == "Edgeless Element")
+            .map(SlashEntry::id)
+            .collect();
+        assert_eq!(
+            edgeless,
+            [
+                "edgeless_frame",
+                "edgeless_mindmap",
+                "frame_showcase-frame",
+                "group_workflow"
+            ]
+        );
+        session.overlay(OverlayEvent::CloseSlashMenu);
+
+        // The block after `block`, the block selection, and the ids a copy takes.
+        let state = || {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, _, _| {
+                        let snap = v.page_snapshot().unwrap();
+                        let root = snap.root.as_ref().unwrap();
+                        let parent = root
+                            .walk()
+                            .find(|n| n.children.iter().any(|c| c.id == block))
+                            .unwrap();
+                        let slot = parent.children.iter().position(|c| c.id == block).unwrap();
+                        let next = parent.children[slot + 1].clone();
+                        let copied: Vec<String> = v
+                            .block_selection_slice()
+                            .map(|slice| slice.content.into_iter().map(|b| b.id).collect())
+                            .unwrap_or_default();
+                        (
+                            next.id,
+                            next.content,
+                            v.editor.block_selection.clone(),
+                            copied,
+                        )
+                    })
+                    .unwrap()
+            })
+        };
+        // Existing frames and groups, then the new frame and mind map.
+        for (query, row_id, title, reference, ref_flavour) in [
+            (
+                "workspace overview",
+                "frame_showcase-frame",
+                "Frame: Workspace Overview",
+                Some("showcase-frame"),
+                "affine:frame",
+            ),
+            (
+                "research workflow",
+                "group_workflow",
+                "Group: Research workflow",
+                Some("workflow"),
+                "group",
+            ),
+            ("frame", "edgeless_frame", "Frame", None, "affine:frame"),
+            ("mind map", "edgeless_mindmap", "Mind Map", None, "mindmap"),
+        ] {
+            session.overlay(OverlayEvent::OpenSlashMenu {
+                block_id: block.into(),
+                utf16_offset: 0,
+                anchor: None,
+            });
+            session.overlay(OverlayEvent::SetSlashQuery {
+                query: query.into(),
+                in_document: false,
+            });
+            let menu = session.frame();
+            let row = element(&menu, &format!("overlay.slash_menu.item.{row_id}"));
+            assert!(row.focused, "{row_id} is the best match for `{query}`");
+            assert_eq!(row.text.as_deref(), Some(title));
+            let (before_next, _, _, _) = state();
+
+            session.overlay(OverlayEvent::SlashExecute(0));
+            let _ = session.frame();
+            let (ref_id, content, selected, copied) = state();
+            let BlockContent::SurfaceRef {
+                reference: r,
+                ref_flavour: f,
+                ..
+            } = content
+            else {
+                panic!("{query}: {content:?}");
+            };
+            assert_eq!(f, ref_flavour, "{query}");
+            assert!(reference.is_none_or(|reference| r == reference), "{query}");
+            // `insertSurfaceRefAndSelect`: the new reference is the only selected block.
+            assert_eq!(selected, std::slice::from_ref(&ref_id), "{query}");
+            assert_eq!(copied, std::slice::from_ref(&ref_id), "{query}");
+
+            view(&|v, w, cx| {
+                v.history(false, w, cx).unwrap();
+            });
+            let (after_undo_next, _, selected, _) = state();
+            assert_eq!(after_undo_next, before_next, "one undo removes {query}");
+            assert!(selected.is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn slash_surface_ref_from_empty_numbered_item_removes_it_and_selects_reference() {
+        let session = open(1280, 900, PlaygroundTheme::Light);
+        let note = "showcase-note";
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    let page = v.page_mut().unwrap();
+                    let commit = page
+                        .structural_edit(1, |page| {
+                            for (i, (id, text)) in [("n1", "One"), ("n2", ""), ("n3", "Three")]
+                                .into_iter()
+                                .enumerate()
+                            {
+                                let spec = BlockSpec::List {
+                                    list_type: ListType::Numbered,
+                                    text: text.into(),
+                                    checked: false,
+                                    order: Some(i as i32 + 1),
+                                };
+                                page.add_block(id, spec, Some(note), Some(i as u64), 1)?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    v.did_edit(commit, None, w, cx);
+                })
+                .unwrap();
+        });
+        let _ = session.frame();
+        let read = || {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, _, _| {
+                        let snap = v.page_snapshot().unwrap();
+                        let kids: Vec<String> = snap.block(note).unwrap().children[..3]
+                            .iter()
+                            .map(|c| c.id.clone())
+                            .collect();
+                        let order = match &snap.block("n3").unwrap().content {
+                            BlockContent::List { order, .. } => *order,
+                            _ => None,
+                        };
+                        (kids, order, v.editor.block_selection.clone())
+                    })
+                    .unwrap()
+            })
+        };
+        let before = read();
+        assert_eq!(before.0, ["n1", "n2", "n3"]);
+
+        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "n2", 0,
+        ))));
+        session.overlay(OverlayEvent::OpenSlashMenu {
+            block_id: "n2".into(),
+            utf16_offset: 0,
+            anchor: None,
+        });
+        session.overlay(OverlayEvent::SetSlashQuery {
+            query: "workspace overview".into(),
+            in_document: false,
+        });
+        let _ = session.frame();
+        session.overlay(OverlayEvent::SlashExecute(0));
+        let _ = session.frame();
+        let (kids, order, selected) = read();
+        assert_eq!(kids[0], "n1");
+        assert_eq!(kids[2], "n3");
+        assert!(
+            !kids.contains(&"n2".to_string()),
+            "the empty item is removed"
+        );
+        assert_eq!(selected, [kids[1].clone()], "the reference is selected");
+        assert_eq!(order, Some(1), "the run after the reference starts again");
+
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |v, w, cx| {
+                    v.history(false, w, cx).unwrap();
+                })
+                .unwrap();
+        });
+        let (kids, order, _) = read();
+        assert_eq!(
+            (kids, order),
+            (before.0, before.1),
+            "one undo restores both"
         );
     }
 

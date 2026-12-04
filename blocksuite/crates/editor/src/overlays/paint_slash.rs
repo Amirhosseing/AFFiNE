@@ -14,7 +14,11 @@ use crate::{
 
 use super::*;
 
-fn slash_context_for_scene(scene: &OverlayScene<'_>, block_id: &str) -> SlashContext {
+fn slash_context_for_scene(
+    scene: &OverlayScene<'_>,
+    block_id: &str,
+    calendar_now: Option<(i64, i32)>,
+) -> SlashContext {
     let in_edgeless_canvas = scene.screen_transform.is_some();
     let mut in_edgeless_text = false;
     if let Some(root) = scene.snapshot.root.as_ref() {
@@ -36,6 +40,8 @@ fn slash_context_for_scene(scene: &OverlayScene<'_>, block_id: &str) -> SlashCon
         in_edgeless_text,
         in_edgeless_canvas,
         flatten_submenus: scene.is_touch || scene.form_factor.is_touch_form_factor(),
+        surface_refs: slash_surface_refs(scene.snapshot),
+        calendar_now,
     }
 }
 
@@ -76,14 +82,14 @@ impl Overlays {
         let anchor = scene.world_to_screen(&anchor_world);
         let viewport = scene.popover_viewport();
 
-        menu.context = slash_context_for_scene(scene, &menu.block_id);
+        menu.context = slash_context_for_scene(scene, &menu.block_id, menu.context.calendar_now);
         let caps = self.keyboard_toolbar.capabilities;
         let entries = slash_entries_in_context(
             &menu.query,
             !self.database_readonly,
             caps.can_pick_images,
             caps.can_pick_attachments,
-            menu.context,
+            menu.context.clone(),
         );
         if entries.is_empty() {
             return out;
@@ -196,7 +202,7 @@ impl Overlays {
                     list = list.child(header.child(group));
                 }
                 SlashRow::Item(index) => {
-                    let entry = entries[index];
+                    let entry = &entries[index];
                     let is_submenu = matches!(entry, SlashEntry::Submenu { .. });
                     if is_submenu {
                         submenu_row_screen_y = Some(list_screen_top + top);
@@ -232,8 +238,9 @@ impl Overlays {
                                 Some("overlay.slash_menu"),
                             )
                             .snapshot_focused(active)
-                            .snapshot_text(entry.title());
+                            .snapshot_text(SharedString::from(entry.title().to_owned()));
                     }
+                    let description = entry.description(&menu.context);
                     let icon_child = match entry {
                         SlashEntry::Item(item) => match item.command {
                             SlashCommand::Align(align) => {
@@ -241,9 +248,9 @@ impl Overlays {
                             }
                             _ => icon(item.icon, 20.0, palette.icon).into_any_element(),
                         },
-                        SlashEntry::Submenu {
-                            icon: icon_name, ..
-                        } => icon(icon_name, 20.0, palette.icon).into_any_element(),
+                        SlashEntry::Submenu { .. } | SlashEntry::SurfaceRef(_) => {
+                            icon(entry.icon(), 20.0, palette.icon).into_any_element()
+                        }
                     };
                     let mut row_el = element
                         .child(
@@ -275,17 +282,19 @@ impl Overlays {
                                         .text_size(px(TYPOGRAPHY.font_sm_px))
                                         .line_height(px(18.0))
                                         .text_color(palette.text_primary)
-                                        .child(entry.title()),
+                                        .child(SharedString::from(entry.title().to_owned())),
                                 )
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_size(px(TYPOGRAPHY.font_xs_px))
-                                        .line_height(px(15.0))
-                                        .text_color(palette.text_secondary)
-                                        .child(entry.description()),
-                                ),
+                                .when(!description.is_empty(), |text| {
+                                    text.child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_size(px(TYPOGRAPHY.font_xs_px))
+                                            .line_height(px(15.0))
+                                            .text_color(palette.text_secondary)
+                                            .child(SharedString::from(description.into_owned())),
+                                    )
+                                }),
                         );
                     if is_submenu {
                         row_el = row_el.child(
@@ -514,11 +523,15 @@ impl Overlays {
             && !scene.form_factor.is_touch_form_factor()
             && now_ms - menu.hover_since_ms >= SLASH_PREVIEW_DELAY_MS
             && let Some(selected_y) = selected_row_screen_y
-            && let Some(entry) = entries.get(selected).copied()
+            && let Some(entry) = entries.get(selected)
             && let Some((preview_el, preview_rect)) = slash_preview::render_slash_preview_card(
                 entry,
-                placed.rect,
-                selected_y,
+                FlowRect::new(
+                    placed.rect.x + SLASH_MENU_PADDING,
+                    selected_y,
+                    list_width,
+                    SLASH_ITEM_HEIGHT,
+                ),
                 viewport,
                 palette,
                 progress,
@@ -542,7 +555,10 @@ impl Overlays {
     }
 
     pub(super) fn slash_hover(&mut self, index: usize, now_ms: f64, effects: &mut OverlayEffects) {
-        let Some((q, ctx)) = self.slash_menu().map(|m| (m.query.clone(), m.context)) else {
+        let Some((q, ctx)) = self
+            .slash_menu()
+            .map(|m| (m.query.clone(), m.context.clone()))
+        else {
             return;
         };
         let entries = self.current_slash_entries(&q, ctx);
@@ -588,7 +604,10 @@ impl Overlays {
         now_ms: f64,
         effects: &mut OverlayEffects,
     ) {
-        let Some((q, ctx)) = self.slash_menu().map(|m| (m.query.clone(), m.context)) else {
+        let Some((q, ctx)) = self
+            .slash_menu()
+            .map(|m| (m.query.clone(), m.context.clone()))
+        else {
             return;
         };
         let entries = self.current_slash_entries(&q, ctx);
@@ -596,26 +615,25 @@ impl Overlays {
             return;
         };
         let idx = index.unwrap_or(menu.selected);
-        match entries.get(idx).copied() {
-            Some(SlashEntry::Item(item)) => {
-                let block_id = menu.block_id.clone();
-                let typed = menu.query_in_document;
+        let Some(entry) = entries.get(idx) else {
+            return;
+        };
+        match entry.command() {
+            Some(command) => {
                 effects.edits.push(DocEdit::Slash {
-                    block_id,
-                    command: item.command,
-                    typed,
+                    block_id: menu.block_id.clone(),
+                    command,
+                    typed: menu.query_in_document,
                 });
                 self.close_slash(now_ms);
-                effects.redraw = true;
             }
-            Some(SlashEntry::Submenu { .. }) => {
+            None => {
                 menu.selected = idx;
                 menu.submenu_open = true;
                 menu.submenu_selected = 0;
-                effects.redraw = true;
             }
-            None => {}
         }
+        effects.redraw = true;
     }
 
     pub(super) fn execute_slash_submenu(
@@ -652,7 +670,10 @@ impl Overlays {
         let ctrl_nav = keystroke.modifiers.control && !keystroke.modifiers.alt;
         let nav_down = key == "down" || (ctrl_nav && key == "n");
         let nav_up = key == "up" || (ctrl_nav && key == "p");
-        let Some((q, ctx)) = self.slash_menu().map(|m| (m.query.clone(), m.context)) else {
+        let Some((q, ctx)) = self
+            .slash_menu()
+            .map(|m| (m.query.clone(), m.context.clone()))
+        else {
             return;
         };
         let entries = self.current_slash_entries(&q, ctx);

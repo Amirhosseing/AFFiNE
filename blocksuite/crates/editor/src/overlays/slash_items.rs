@@ -6,7 +6,10 @@ use blocksuite_playground_doc::{
     schema::{ListType, ParagraphType},
 };
 
-use super::{KeyboardToolbarDateKind, SlashCommand, SlashEmbedKind};
+use super::{
+    KeyboardToolbarDateKind, SlashCommand, SlashContext, SlashEmbedKind, SlashSurfaceRef,
+    format_slash_date,
+};
 
 /// One entry of the single authoritative editor block command registry
 /// (shared by desktop Slash menu, desktop `FormatToolbar` `Turn into`, and mobile `KeyboardToolbar`).
@@ -480,7 +483,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Mind Map",
         "Insert a mind map",
         "Edgeless Element",
-        "ConnectorCIcon",
+        "MindmapIcon",
         &["mindmap", "mind", "map", "edgeless"],
         SlashCommand::EdgelessMindMap,
         "affine:surface-ref",
@@ -492,7 +495,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Today",
         "Insert today's date.",
         "Date",
-        "PageIcon",
+        "TodayIcon",
         &["date", "today"],
         SlashCommand::Date(KeyboardToolbarDateKind::Today),
         "affine:paragraph",
@@ -503,7 +506,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Tomorrow",
         "Insert tomorrow's date.",
         "Date",
-        "PageIcon",
+        "TomorrowIcon",
         &["date", "tomorrow"],
         SlashCommand::Date(KeyboardToolbarDateKind::Tomorrow),
         "affine:paragraph",
@@ -514,7 +517,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Yesterday",
         "Insert yesterday's date.",
         "Date",
-        "PageIcon",
+        "YesterdayIcon",
         &["date", "yesterday"],
         SlashCommand::Date(KeyboardToolbarDateKind::Yesterday),
         "affine:paragraph",
@@ -525,7 +528,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Now",
         "Insert the current date and time.",
         "Date",
-        "PageIcon",
+        "NowIcon",
         &["date", "now", "time"],
         SlashCommand::Date(KeyboardToolbarDateKind::Now),
         "affine:paragraph",
@@ -571,7 +574,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Move Up",
         "Shift this line up.",
         "Actions",
-        "ToggleRightIcon",
+        "ArrowUpBigIcon",
         &["move", "up", "reorder"],
         SlashCommand::MoveUp,
         "affine:paragraph",
@@ -582,7 +585,7 @@ pub const SLASH_ITEMS: [SlashItem; 50] = [
         "Move Down",
         "Shift this line down.",
         "Actions",
-        "ToggleDownIcon",
+        "ArrowDownBigIcon",
         &["move", "down", "reorder"],
         SlashCommand::MoveDown,
         "affine:paragraph",
@@ -663,8 +666,9 @@ pub fn slash_item_by_id(id: &str) -> Option<&'static SlashItem> {
     SLASH_ITEMS.iter().find(|item| item.id == id)
 }
 
-/// One top-level entry in the desktop Slash menu (either an executable item or a submenu trigger).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One top-level entry in the desktop Slash menu: an executable item, a submenu trigger, or
+/// an existing frame or group of the document.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashEntry {
     Item(&'static SlashItem),
     Submenu {
@@ -674,41 +678,63 @@ pub enum SlashEntry {
         group: &'static str,
         icon: &'static str,
     },
+    SurfaceRef(SlashSurfaceRef),
 }
 
 impl SlashEntry {
-    pub const fn id(self) -> &'static str {
+    pub fn id(&self) -> &str {
         match self {
             Self::Item(item) => item.id,
             Self::Submenu { id, .. } => id,
+            Self::SurfaceRef(target) => &target.row_id,
         }
     }
 
-    pub const fn title(self) -> &'static str {
+    pub fn title(&self) -> &str {
         match self {
             Self::Item(item) => item.title,
             Self::Submenu { title, .. } => title,
+            Self::SurfaceRef(target) => &target.title,
         }
     }
 
-    pub const fn description(self) -> &'static str {
+    /// The subtitle; empty for a frame or a group. A `Date` item shows its date when
+    /// `context` has a calendar clock (`0.27.5` `formatDate` / `formatTime`).
+    pub fn description(&self, context: &SlashContext) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Item(item) => item.description,
-            Self::Submenu { description, .. } => description,
+            Self::Item(item) => match (item.command, context.calendar_now) {
+                (SlashCommand::Date(kind), Some((utc_ms, offset))) => {
+                    format_slash_date(utc_ms, offset, kind).into()
+                }
+                _ => item.description.into(),
+            },
+            Self::Submenu { description, .. } => (*description).into(),
+            Self::SurfaceRef(_) => "".into(),
         }
     }
 
-    pub const fn group(self) -> &'static str {
+    pub fn group(&self) -> &'static str {
         match self {
             Self::Item(item) => item.group,
             Self::Submenu { group, .. } => group,
+            Self::SurfaceRef(_) => "Edgeless Element",
         }
     }
 
-    pub const fn icon(self) -> &'static str {
+    pub fn icon(&self) -> &'static str {
         match self {
             Self::Item(item) => item.icon,
             Self::Submenu { icon, .. } => icon,
+            Self::SurfaceRef(target) => target.icon,
+        }
+    }
+
+    /// The command the entry runs; `None` for a submenu trigger.
+    pub fn command(&self) -> Option<SlashCommand> {
+        match self {
+            Self::Item(item) => Some(item.command),
+            Self::Submenu { .. } => None,
+            Self::SurfaceRef(target) => Some(target.command()),
         }
     }
 }

@@ -828,6 +828,101 @@ mod tests {
     }
 
     #[test]
+    fn tree_dnd_numbered_reorder_renumbers_source_and_target_runs_in_one_undo() {
+        let h = Harness::open(|p| {
+            for (i, id) in ["a1", "a2", "a3", "a4"].into_iter().enumerate() {
+                let text = format!("A{}", i + 1);
+                let order = Some(i as i32 + 1);
+                list(
+                    p,
+                    id,
+                    "note",
+                    ListType::Numbered,
+                    &text,
+                    order,
+                    10 + i as u64,
+                );
+            }
+            para(p, "gap", "note", ParagraphType::Text, "Gap", 20);
+            for (i, id) in ["b1", "b2"].into_iter().enumerate() {
+                let text = format!("B{}", i + 1);
+                let order = Some(i as i32 + 1);
+                list(
+                    p,
+                    id,
+                    "note",
+                    ListType::Numbered,
+                    &text,
+                    order,
+                    21 + i as u64,
+                );
+            }
+        });
+        let ids = ["a1", "a2", "a3", "a4", "b1", "b2"];
+        let orders = || {
+            ids.map(|id| match h.content(id) {
+                BlockContent::List { order, .. } => order,
+                _ => None,
+            })
+        };
+        let initial = (h.children("note"), h.children("b1"), orders());
+        // (dragged, target parent, slot, note children, b1 children, orders of `ids`)
+        for (dragged, parent, slot, note_kids, b1_kids, expected) in [
+            (
+                &["a1"][..],
+                "note",
+                3,
+                &["a2", "a3", "a1", "a4", "gap", "b1", "b2"][..],
+                &[][..],
+                [3, 1, 2, 4, 1, 2],
+            ),
+            (
+                &["a4"][..],
+                "note",
+                0,
+                &["a4", "a1", "a2", "a3", "gap", "b1", "b2"][..],
+                &[][..],
+                [2, 3, 4, 1, 1, 2],
+            ),
+            (
+                &["a2", "a3"][..],
+                "note",
+                7,
+                &["a1", "a4", "gap", "b1", "b2", "a2", "a3"][..],
+                &[][..],
+                [1, 3, 4, 2, 1, 2],
+            ),
+            (
+                &["b2"][..],
+                "note",
+                1,
+                &["a1", "b2", "a2", "a3", "a4", "gap", "b1"][..],
+                &[][..],
+                [1, 3, 4, 5, 1, 2],
+            ),
+            (
+                &["a3"][..],
+                "b1",
+                0,
+                &["a1", "a2", "a4", "gap", "b1", "b2"][..],
+                &["a3"][..],
+                [1, 2, 1, 3, 1, 2],
+            ),
+        ] {
+            let dragged: Vec<String> = dragged.iter().map(|id| id.to_string()).collect();
+            h.update(|v, w, cx| v.run_reorder_many(parent, dragged.clone(), slot, w, cx))
+                .unwrap();
+            h.frame();
+            assert_eq!(h.children("note"), note_kids, "{dragged:?}");
+            assert_eq!(h.children("b1"), b1_kids, "{dragged:?}");
+            assert_eq!(orders(), expected.map(Some::<i64>), "{dragged:?}");
+            h.undo();
+            let restored = (h.children("note"), h.children("b1"), orders());
+            assert_eq!(restored, initial, "one undo restores {dragged:?}");
+        }
+    }
+
+    #[test]
     fn nested_collapsed_headings_quick_insert_and_drag_drop_undo() {
         let h = Harness::open(|p| {
             for (i, (id, kind, txt)) in [

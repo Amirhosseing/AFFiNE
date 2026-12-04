@@ -2603,13 +2603,16 @@ mod tests {
         assert_eq!(selected(), Some(1));
         session.shift("tab");
         session.shift("tab");
-        assert_eq!(
-            selected(),
-            Some(
-                blocksuite_editor::overlays::slash_entries_with_caps("", true, false, false).len()
-                    - 1
-            )
-        );
+        // The showcase frame and group add their rows to the built-in items.
+        let context = session.view(|view, _| {
+            view.overlays()
+                .slash_menu()
+                .map(|menu| menu.context.clone())
+                .expect("open menu")
+        });
+        assert_eq!(context.surface_refs.len(), 2);
+        let entries = slash_entries_in_context("", true, false, false, context);
+        assert_eq!(selected(), Some(entries.len() - 1));
         assert_eq!(session.written(), written);
         assert_eq!(parent(&session), place);
 
