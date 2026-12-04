@@ -28,74 +28,106 @@ pub(super) struct SurfaceRefSlash<'a> {
     pub(super) remaining_empty: bool,
 }
 
-/// The surface block, the right edge of the canvas content, and the largest canvas and
-/// presentation indices, for placing a new frame or mind map to the right of everything.
-fn edgeless_canvas_placement(
-    root: &BlockNode,
-) -> (Option<String>, Option<f64>, Option<String>, Option<String>) {
-    let mut surface_id = None;
-    let mut max_right: Option<f64> = None;
-    let mut max_index: Option<String> = None;
-    let mut max_pres: Option<String> = None;
-    let mut record_xywh = |raw: &str| {
-        if let Ok([x, _, w, _]) = serde_json::from_str::<[f64; 4]>(raw) {
-            let right = x + w;
-            max_right = Some(max_right.map_or(right, |p| p.max(right)));
-        }
-    };
-    let mut record_idx = |idx: &str| {
-        if blocksuite_playground_doc::fractional_index::validate_order_key(idx).is_ok()
-            && max_index.as_deref().is_none_or(|p| idx > p)
-        {
-            max_index = Some(idx.to_string());
-        }
-    };
-    for child in &root.children {
-        if let Some(xywh) = child.props.get("prop:xywh").and_then(|v| v.as_str()) {
-            record_xywh(xywh);
-        }
-        if let Some(idx) = child.props.get("prop:index").and_then(|v| v.as_str()) {
-            record_idx(idx);
-        }
-        if let BlockContent::Surface { elements, .. } = &child.content {
-            surface_id = Some(child.id.clone());
-            for elem in elements {
-                record_idx(&elem.index);
-                if let Some(xywh) = elem.props.get("xywh").and_then(|v| v.as_str()) {
-                    record_xywh(xywh);
+/// What a new frame or mind map is placed among: the surface block, the bounds of every
+/// canvas element and edgeless block, the number of frames, and the largest canvas and
+/// presentation indices.
+#[derive(Default)]
+struct CanvasPlacement {
+    surface_id: Option<String>,
+    bounds: Vec<[f64; 4]>,
+    frame_count: usize,
+    max_index: Option<String>,
+    max_presentation_index: Option<String>,
+}
+
+impl CanvasPlacement {
+    fn read(root: &BlockNode) -> Self {
+        let mut placement = Self::default();
+        for child in &root.children {
+            placement.record_block(child);
+            if let BlockContent::Surface { elements, .. } = &child.content {
+                placement.surface_id = Some(child.id.clone());
+                for element in elements {
+                    placement.record_index(&element.index);
+                    if !element.hidden {
+                        placement.record_xywh(element.props.get("xywh").and_then(|v| v.as_str()));
+                    }
+                }
+                for block in &child.children {
+                    placement.record_block(block);
+                    placement.frame_count += usize::from(block.flavour == "affine:frame");
+                    if let Some(pres) = block
+                        .props
+                        .get("prop:presentationIndex")
+                        .and_then(|v| v.as_str())
+                        && placement
+                            .max_presentation_index
+                            .as_deref()
+                            .is_none_or(|p| pres > p)
+                    {
+                        placement.max_presentation_index = Some(pres.to_string());
+                    }
                 }
             }
-            for sc in &child.children {
-                if let Some(xywh) = sc.props.get("prop:xywh").and_then(|v| v.as_str()) {
-                    record_xywh(xywh);
-                }
-                if let Some(idx) = sc.props.get("prop:index").and_then(|v| v.as_str()) {
-                    record_idx(idx);
-                }
-                if let Some(pres) = sc
-                    .props
-                    .get("prop:presentationIndex")
-                    .and_then(|v| v.as_str())
-                    && max_pres.as_deref().is_none_or(|p| pres > p)
-                {
-                    max_pres = Some(pres.to_string());
-                }
-            }
+        }
+        placement
+    }
+
+    fn record_block(&mut self, block: &BlockNode) {
+        self.record_xywh(block.props.get("prop:xywh").and_then(|v| v.as_str()));
+        if let Some(index) = block.props.get("prop:index").and_then(|v| v.as_str()) {
+            self.record_index(index);
         }
     }
-    (surface_id, max_right, max_index, max_pres)
+
+    fn record_xywh(&mut self, raw: Option<&str>) {
+        if let Some(Ok(bound)) = raw.map(serde_json::from_str::<[f64; 4]>)
+            && bound.iter().all(|v| v.is_finite())
+        {
+            self.bounds.push(bound);
+        }
+    }
+
+    fn record_index(&mut self, index: &str) {
+        if blocksuite_playground_doc::fractional_index::validate_order_key(index).is_ok()
+            && self.max_index.as_deref().is_none_or(|p| index > p)
+        {
+            self.max_index = Some(index.to_string());
+        }
+    }
+
+    /// `findSpace` of the `0.27.5` surface-ref Slash menu: while `bound` intersects canvas
+    /// content (the open-interval test of `GridManager::search`), move it to `padding`
+    /// past the right edge of the rightmost content it intersects.
+    fn find_space(&self, mut bound: [f64; 4], padding: f64) -> [f64; 4] {
+        let intersects = |[x, y, w, h]: &[f64; 4], [bx, by, bw, bh]: &[f64; 4]| {
+            *x < bx + bw && x + w > *bx && *y < by + bh && y + h > *by
+        };
+        while let Some(right) = self
+            .bounds
+            .iter()
+            .filter(|content| intersects(content, &bound))
+            .map(|[x, _, w, _]| x + w)
+            .reduce(f64::max)
+        {
+            bound[0] = right + padding;
+        }
+        bound
+    }
 }
 
 /// A canvas target that the command makes before it references it.
 #[derive(Clone)]
 enum NewTarget {
     Frame {
+        title: String,
         xywh: String,
         index: String,
         presentation_index: String,
     },
     MindMap {
-        origin_x: f64,
+        /// The `findSpace` bound of the mind map.
+        bound: [f64; 4],
         last_index: Option<String>,
         /// The root shape and the three branch shapes.
         node_ids: [String; 4],
@@ -112,6 +144,7 @@ impl NewTarget {
     ) -> DocResult {
         match self {
             Self::Frame {
+                title,
                 xywh,
                 index,
                 presentation_index,
@@ -119,7 +152,7 @@ impl NewTarget {
                 page.add_block(
                     target_id,
                     BlockSpec::Frame {
-                        title: "Frame".to_string(),
+                        title: title.clone(),
                         xywh: Some(xywh.clone()),
                         presentation_index: Some(presentation_index.clone()),
                     },
@@ -130,7 +163,7 @@ impl NewTarget {
                 page.set_block_index(target_id, index, now)?;
             }
             Self::MindMap {
-                origin_x,
+                bound: [x, y, _, h],
                 last_index,
                 node_ids,
             } => {
@@ -141,14 +174,24 @@ impl NewTarget {
                     last_index = Some(key.clone());
                     Ok(key)
                 };
-                let branch_x = origin_x + 240.0;
+                // The root and the three child nodes of the `0.27.5` `Mind Map` Slash item.
+                let center_y = y + h / 2.0;
+                let child_x = x + 145.0 + 300.0;
+                let child_y = |i: f64| center_y - 35.0 / 2.0 + (i - 1.0) * 50.0;
                 let [root_id, c1_id, c2_id, c3_id] = node_ids;
                 for (id, xywh, label, seed) in [
-                    (root_id, format!("[{origin_x},0,148,52]"), "Mind Map", 11),
-                    (c1_id, format!("[{branch_x},-80,132,44]"), "Branch 1", 13),
-                    (c2_id, format!("[{branch_x},4,132,44]"), "Branch 2", 17),
-                    (c3_id, format!("[{branch_x},88,132,44]"), "Branch 3", 19),
+                    (
+                        root_id,
+                        [*x, center_y - 50.0 / 2.0, 145.0, 50.0],
+                        "Mind Map",
+                        11,
+                    ),
+                    (c1_id, [child_x, child_y(0.0), 80.0, 35.0], "Text", 13),
+                    (c2_id, [child_x, child_y(1.0), 80.0, 35.0], "Text", 17),
+                    (c3_id, [child_x, child_y(2.0), 80.0, 35.0], "Text", 19),
                 ] {
+                    let [x, y, w, h] = xywh;
+                    let xywh = format!("[{x},{y},{w},{h}]");
                     let index = next_index()?;
                     page.add_surface_element(
                         surface_id,
@@ -217,8 +260,7 @@ impl PlaygroundView {
             .root
             .as_ref()
             .ok_or_else(|| DocError::InvalidState("missing root".into()))?;
-        let (surface, max_right, max_index, max_pres) = edgeless_canvas_placement(root);
-        let origin_x = max_right.map_or(0.0, |r| (r + 100.0).round());
+        let placement = CanvasPlacement::read(root);
         let key =
             |key: Option<&str>| generate_key_between(key, None).map_err(DocError::InvalidState);
         let ref_block_id = self.fresh_block_id();
@@ -242,20 +284,25 @@ impl PlaygroundView {
             }
             None => (self.fresh_block_id(), "mindmap"),
         };
-        let (surface_id, create_surface) = match surface {
+        let (surface_id, create_surface) = match placement.surface_id.clone() {
             Some(id) => (id, false),
             None if existing.is_none() => (self.fresh_block_id(), true),
             None => (String::new(), false),
         };
         let new_target = match at.command {
-            SlashCommand::EdgelessFrame => Some(NewTarget::Frame {
-                xywh: format!("[{origin_x},0,1600,900]"),
-                index: key(max_index.as_deref())?,
-                presentation_index: key(max_pres.as_deref())?,
-            }),
+            SlashCommand::EdgelessFrame => {
+                let [x, y, w, h] = placement.find_space([0.0, 0.0, 1600.0, 900.0], 20.0);
+                Some(NewTarget::Frame {
+                    // `EdgelessFrameManager::_addFrameBlock`.
+                    title: format!("Frame {}", placement.frame_count + 1),
+                    xywh: format!("[{x},{y},{w},{h}]"),
+                    index: key(placement.max_index.as_deref())?,
+                    presentation_index: key(placement.max_presentation_index.as_deref())?,
+                })
+            }
             SlashCommand::EdgelessMindMap => Some(NewTarget::MindMap {
-                origin_x,
-                last_index: max_index,
+                bound: placement.find_space([0.0, 0.0, 200.0, 200.0], 150.0),
+                last_index: placement.max_index.clone(),
                 node_ids: [
                     self.fresh_block_id(),
                     self.fresh_block_id(),
@@ -319,5 +366,46 @@ impl PlaygroundView {
             self.set_block_selection(vec![ref_block_id], false, window, cx);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CanvasPlacement;
+
+    #[test]
+    fn find_space_moves_past_intersecting_content_only() {
+        let frame = [0.0, 0.0, 1600.0, 900.0];
+        for (content, padding, expected_x) in [
+            (vec![], 20.0, 0.0),
+            // Content below, left of, or touching the bound does not intersect it.
+            (vec![[0.0, 1500.0, 400.0, 300.0]], 20.0, 0.0),
+            (vec![[-2000.0, 0.0, 400.0, 300.0]], 20.0, 0.0),
+            (vec![[1600.0, 0.0, 400.0, 300.0]], 20.0, 0.0),
+            (vec![[0.0, 900.0, 400.0, 300.0]], 20.0, 0.0),
+            (vec![[100.0, 100.0, 400.0, 300.0]], 20.0, 520.0),
+            // The rightmost intersecting content wins, and the search repeats.
+            (
+                vec![[100.0, 100.0, 400.0, 300.0], [300.0, 0.0, 100.0, 100.0]],
+                20.0,
+                520.0,
+            ),
+            (
+                vec![[100.0, 100.0, 400.0, 300.0], [1000.0, 800.0, 1000.0, 50.0]],
+                20.0,
+                2020.0,
+            ),
+            (vec![[100.0, 100.0, 400.0, 300.0]], 150.0, 650.0),
+        ] {
+            let placement = CanvasPlacement {
+                bounds: content.clone(),
+                ..CanvasPlacement::default()
+            };
+            assert_eq!(
+                placement.find_space(frame, padding),
+                [expected_x, 0.0, 1600.0, 900.0],
+                "{content:?} padding {padding}"
+            );
+        }
     }
 }

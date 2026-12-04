@@ -173,6 +173,8 @@ impl PlaygroundView {
         let remaining_empty = block_is_empty_after_strip(node, strip);
 
         match command {
+            // `0.27.5` `calloutSlashMenuConfig` adds the callout after the block and keeps the
+            // block, even when it has no text left.
             SlashCommand::Callout => {
                 let callout_id = self.fresh_block_id();
                 let child_id = self.fresh_block_id();
@@ -203,9 +205,6 @@ impl PlaygroundView {
                         Some(0),
                         now,
                     )?;
-                    if remaining_empty {
-                        page.delete_block_subtree(parent_id, block_id, now)?;
-                    }
                     Ok(())
                 })?;
                 if commit.is_some()

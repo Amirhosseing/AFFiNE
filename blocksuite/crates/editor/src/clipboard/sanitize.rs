@@ -20,30 +20,52 @@ pub fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        if let Some(semi) = rest
-            .bytes()
-            .take(html_entities::MAX_NAME_LEN + 1)
-            .position(|byte| byte == b';')
-        {
-            let entity = &rest[..semi];
-            let decoded = match entity {
-                numeric if numeric.starts_with('#') && numeric.len() > 10 => None,
-                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32),
-                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
-                name => html_entities::decode(name),
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &rest[semi + 1..];
-                continue;
-            }
+        match push_character_reference(rest, &mut out) {
+            Some(len) => rest = &rest[len..],
+            None => out.push('&'),
         }
-        out.push('&');
     }
     out.push_str(rest);
     out
+}
+
+/// Push the characters of the character reference at the start of `text` (just after its
+/// `&`) and return its length. A legacy name without `;` followed by `=` or an ASCII
+/// alphanumeric stays text, as in an HTML attribute value, so `?a=1&copy=2` keeps `&copy`.
+fn push_character_reference(text: &str, out: &mut String) -> Option<usize> {
+    if let Some(semi) = text
+        .bytes()
+        .take(html_entities::MAX_NAME_LEN + 1)
+        .position(|byte| byte == b';')
+    {
+        let entity = &text[..semi];
+        let numeric = match entity {
+            numeric if numeric.starts_with('#') && numeric.len() > 10 => None,
+            s if s.starts_with("#x") || s.starts_with("#X") => {
+                u32::from_str_radix(&s[2..], 16).ok()
+            }
+            s if s.starts_with('#') => s[1..].parse::<u32>().ok(),
+            _ => None,
+        };
+        if let Some(code) = numeric {
+            out.push(html_entities::decode_numeric(code));
+            return Some(semi + 1);
+        }
+        if let Some(value) = html_entities::decode(entity) {
+            out.push_str(value);
+            return Some(semi + 1);
+        }
+    }
+    let (len, value) = html_entities::decode_legacy_prefix(text)?;
+    if text
+        .as_bytes()
+        .get(len)
+        .is_some_and(|&byte| byte == b'=' || byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    out.push_str(value);
+    Some(len)
 }
 
 /// Validate an inbound URL against the strict AFFiNE allowlist without mutating
@@ -266,11 +288,28 @@ mod tests {
                 "Wroc&lstrok;aw / Plze&ncaron; / &Zcy;",
                 "Wrocław / Plzeň / З",
             ),
-            ("&DiacriticalDoubleAcute;&lang;&rang;", "˝〈〉"),
+            ("&DiacriticalDoubleAcute;&lang;&rang;", "˝\u{27E8}\u{27E9}"),
+            (
+                "&check;&cross;&NotEqualTilde;&fjlig;",
+                "\u{2713}\u{2717}\u{2242}\u{338}fj",
+            ),
             ("&nbsp;&euro;&copy;&apos;", "\u{a0}€©'"),
             ("&lt;&gt;&quot;&amp;", "<>\"&"),
             ("&#233;&#x3B1;&#X20AC;", "éα€"),
-            ("&amp;eacute; &EACUTE; &eacute", "&eacute; &EACUTE; &eacute"),
+            (
+                "&amp;eacute; &EACUTE; &eacutex",
+                "&eacute; &EACUTE; &eacutex",
+            ),
+            (
+                "Tom &amp Jerry &copy 2026 &eacute",
+                "Tom & Jerry \u{a9} 2026 \u{e9}",
+            ),
+            ("?a=1&copy=2&amp=3&notin", "?a=1&copy=2&amp=3&notin"),
+            (
+                "&#x80;&#128;&#x85;&#x93;&#x94;&#x81;",
+                "\u{20AC}\u{20AC}\u{2026}\u{201C}\u{201D}\u{81}",
+            ),
+            ("&#0;&#xD800;&#x110000;", "\u{FFFD}\u{FFFD}\u{FFFD}"),
         ] {
             assert_eq!(decode_html_entities(source), expected);
         }

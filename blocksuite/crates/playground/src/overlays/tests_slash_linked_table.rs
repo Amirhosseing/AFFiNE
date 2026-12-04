@@ -25,7 +25,7 @@ mod tests {
     };
     use blocksuite_playground_doc::{
         read::{BlockContent, DatabaseViewMode, TextAlign},
-        schema::{BlockSpec, ListType},
+        schema::{BlockSpec, ListType, ParagraphType},
         session::PageDocSession,
     };
     use ui::{
@@ -1494,8 +1494,141 @@ mod tests {
 
     #[test]
     fn slash_surface_ref_from_empty_numbered_item_removes_it_and_selects_reference() {
+        // `insertSurfaceRefBlockCommand` with `removeEmptyLine` for a new frame, an existing
+        // frame, and an existing group.
+        for query in ["frame", "workspace overview", "research workflow"] {
+            let session = open(1280, 900, PlaygroundTheme::Light);
+            let note = "showcase-note";
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        let page = v.page_mut().unwrap();
+                        let commit = page
+                            .structural_edit(1, |page| {
+                                for (i, (id, text)) in [("n1", "One"), ("n2", ""), ("n3", "Three")]
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    let spec = BlockSpec::List {
+                                        list_type: ListType::Numbered,
+                                        text: text.into(),
+                                        checked: false,
+                                        order: Some(i as i32 + 1),
+                                    };
+                                    page.add_block(id, spec, Some(note), Some(i as u64), 1)?;
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                        v.did_edit(commit, None, w, cx);
+                    })
+                    .unwrap();
+            });
+            let _ = session.frame();
+            let read = || {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |v, _, _| {
+                            let snap = v.page_snapshot().unwrap();
+                            let kids: Vec<String> = snap.block(note).unwrap().children[..3]
+                                .iter()
+                                .map(|c| c.id.clone())
+                                .collect();
+                            let order = match &snap.block("n3").unwrap().content {
+                                BlockContent::List { order, .. } => *order,
+                                _ => None,
+                            };
+                            (kids, order, v.editor.block_selection.clone())
+                        })
+                        .unwrap()
+                })
+            };
+            let before = read();
+            assert_eq!(before.0, ["n1", "n2", "n3"], "{query}");
+
+            session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                "n2", 0,
+            ))));
+            session.overlay(OverlayEvent::OpenSlashMenu {
+                block_id: "n2".into(),
+                utf16_offset: 0,
+                anchor: None,
+            });
+            session.overlay(OverlayEvent::SetSlashQuery {
+                query: query.into(),
+                in_document: false,
+            });
+            let _ = session.frame();
+            session.overlay(OverlayEvent::SlashExecute(0));
+            let _ = session.frame();
+            let (kids, order, selected) = read();
+            assert_eq!(kids[0], "n1", "{query}");
+            assert_eq!(kids[2], "n3", "{query}");
+            assert!(
+                !kids.contains(&"n2".to_string()),
+                "{query}: the empty item is removed"
+            );
+            assert_eq!(
+                selected,
+                [kids[1].clone()],
+                "{query}: the reference is selected"
+            );
+            assert_eq!(
+                order,
+                Some(1),
+                "{query}: the run after the reference starts again"
+            );
+
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.history(false, w, cx).unwrap();
+                    })
+                    .unwrap();
+            });
+            let (kids, order, _) = read();
+            assert_eq!(
+                (kids, order),
+                (before.0, before.1),
+                "{query}: one undo restores both"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_callout_keeps_empty_paragraph_bullet_and_checked_todo_sources() {
         let session = open(1280, 900, PlaygroundTheme::Light);
         let note = "showcase-note";
+        let sources = [
+            (
+                "callout-paragraph",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: String::new(),
+                },
+            ),
+            (
+                "callout-bullet",
+                BlockSpec::List {
+                    list_type: ListType::Bulleted,
+                    text: String::new(),
+                    checked: false,
+                    order: None,
+                },
+            ),
+            (
+                "callout-todo",
+                BlockSpec::List {
+                    list_type: ListType::Todo,
+                    text: String::new(),
+                    checked: true,
+                    order: None,
+                },
+            ),
+        ];
         session.app.update(|cx| {
             session
                 .window
@@ -1503,17 +1636,8 @@ mod tests {
                     let page = v.page_mut().unwrap();
                     let commit = page
                         .structural_edit(1, |page| {
-                            for (i, (id, text)) in [("n1", "One"), ("n2", ""), ("n3", "Three")]
-                                .into_iter()
-                                .enumerate()
-                            {
-                                let spec = BlockSpec::List {
-                                    list_type: ListType::Numbered,
-                                    text: text.into(),
-                                    checked: false,
-                                    order: Some(i as i32 + 1),
-                                };
-                                page.add_block(id, spec, Some(note), Some(i as u64), 1)?;
+                            for (i, (id, spec)) in sources.iter().enumerate() {
+                                page.add_block(*id, spec.clone(), Some(note), Some(i as u64), 1)?;
                             }
                             Ok(())
                         })
@@ -1523,67 +1647,214 @@ mod tests {
                 .unwrap();
         });
         let _ = session.frame();
-        let read = || {
+        // The source's text, whether it is a checked to-do, and the flavour and child count of
+        // the block after it.
+        let read = |id: &str| {
             session.app.update(|cx| {
                 session
                     .window
                     .update(cx, |v, _, _| {
                         let snap = v.page_snapshot().unwrap();
-                        let kids: Vec<String> = snap.block(note).unwrap().children[..3]
-                            .iter()
-                            .map(|c| c.id.clone())
-                            .collect();
-                        let order = match &snap.block("n3").unwrap().content {
-                            BlockContent::List { order, .. } => *order,
-                            _ => None,
-                        };
-                        (kids, order, v.editor.block_selection.clone())
+                        let parent = snap.block(note).unwrap();
+                        let slot = parent.children.iter().position(|c| c.id == id).unwrap();
+                        let source = &parent.children[slot];
+                        let checked = matches!(
+                            source.content,
+                            BlockContent::List {
+                                kind: ListType::Todo,
+                                checked: true,
+                                ..
+                            }
+                        );
+                        let next = &parent.children[slot + 1];
+                        (
+                            v.block_text(id).unwrap().to_string(),
+                            source.flavour.clone(),
+                            checked,
+                            next.flavour.clone(),
+                            next.children.len(),
+                        )
                     })
                     .unwrap()
             })
         };
-        let before = read();
-        assert_eq!(before.0, ["n1", "n2", "n3"]);
 
-        session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
-            "n2", 0,
-        ))));
-        session.overlay(OverlayEvent::OpenSlashMenu {
-            block_id: "n2".into(),
-            utf16_offset: 0,
-            anchor: None,
-        });
-        session.overlay(OverlayEvent::SetSlashQuery {
-            query: "workspace overview".into(),
-            in_document: false,
-        });
-        let _ = session.frame();
-        session.overlay(OverlayEvent::SlashExecute(0));
-        let _ = session.frame();
-        let (kids, order, selected) = read();
-        assert_eq!(kids[0], "n1");
-        assert_eq!(kids[2], "n3");
-        assert!(
-            !kids.contains(&"n2".to_string()),
-            "the empty item is removed"
+        for (id, spec) in &sources {
+            let flavour = match spec {
+                BlockSpec::Paragraph { .. } => "affine:paragraph",
+                _ => "affine:list",
+            };
+            let checked = matches!(spec, BlockSpec::List { checked: true, .. });
+            session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                *id, 0,
+            ))));
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.replace_text_in_range(None, "/", w, cx);
+                        v.replace_text_in_range(None, "callout", w, cx);
+                    })
+                    .unwrap();
+            });
+            let _ = session.frame();
+            session.key("enter");
+            let _ = session.frame();
+            assert_eq!(
+                read(id),
+                (
+                    String::new(),
+                    flavour.to_string(),
+                    checked,
+                    "affine:callout".to_string(),
+                    1
+                ),
+                "`/callout` keeps {id} and adds a callout with one paragraph after it"
+            );
+        }
+        let evidence = session.settle();
+        maybe_save_evidence(
+            &session.app,
+            session.window,
+            &evidence,
+            "callout-empty-sources-after.png",
         );
-        assert_eq!(selected, [kids[1].clone()], "the reference is selected");
-        assert_eq!(order, Some(1), "the run after the reference starts again");
 
-        session.app.update(|cx| {
-            session
-                .window
-                .update(cx, |v, w, cx| {
-                    v.history(false, w, cx).unwrap();
+        // One undo restores the typed `/callout` and removes its callout; the next undo
+        // removes the typing.
+        let undo = || {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.history(false, w, cx).unwrap();
+                    })
+                    .unwrap();
+            })
+        };
+        for (id, spec) in sources.iter().rev() {
+            let checked = matches!(spec, BlockSpec::List { checked: true, .. });
+            undo();
+            let (text, _, is_checked, next, _) = read(id);
+            assert_eq!(text, "/callout", "{id}");
+            assert_eq!(is_checked, checked, "{id}");
+            assert_ne!(next, "affine:callout", "{id}");
+            undo();
+            assert_eq!(read(id).0, "", "{id}");
+        }
+    }
+
+    #[test]
+    fn slash_frame_and_mind_map_find_space_and_number_frames() {
+        // The showcase canvas: a frame at `[-40,-60,1240,1320]` (right edge 1200), and notes
+        // and shapes that all end left of x = 1200. Without that frame, the new frames are the
+        // first ones of the document.
+        for (keep_showcase_frame, frames_after) in [
+            (
+                true,
+                [
+                    ("Frame 2", "[1220,0,1600,900]"),
+                    ("Frame 3", "[2840,0,1600,900]"),
+                ],
+            ),
+            (
+                false,
+                [
+                    ("Frame 1", "[1180,0,1600,900]"),
+                    ("Frame 2", "[2800,0,1600,900]"),
+                ],
+            ),
+        ] {
+            let session = open(1280, 900, PlaygroundTheme::Light);
+            if !keep_showcase_frame {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |v, w, cx| {
+                            let commit = v
+                                .page_mut()
+                                .unwrap()
+                                .delete_block_subtree("showcase-surface", "showcase-frame", 1)
+                                .unwrap();
+                            v.did_edit(commit, None, w, cx);
+                        })
+                        .unwrap();
+                });
+            }
+            let run = |query: &str| {
+                session.overlay(OverlayEvent::OpenSlashMenu {
+                    block_id: "showcase-intro".into(),
+                    utf16_offset: 0,
+                    anchor: None,
+                });
+                session.overlay(OverlayEvent::SetSlashQuery {
+                    query: query.into(),
+                    in_document: false,
+                });
+                let _ = session.frame();
+                session.overlay(OverlayEvent::SlashExecute(0));
+                let _ = session.frame();
+            };
+            // The frames as `(title, xywh)` and the shape bounds, in canvas order.
+            let canvas = || {
+                session.app.update(|cx| {
+                    session
+                        .window
+                        .update(cx, |v, _, _| {
+                            let snap = v.page_snapshot().unwrap();
+                            let surface = snap.block("showcase-surface").unwrap();
+                            let frames: Vec<(String, String)> = surface
+                                .children
+                                .iter()
+                                .filter_map(|c| match &c.content {
+                                    BlockContent::Frame { title, xywh } => {
+                                        Some((title.plain.clone(), xywh.clone()))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            let BlockContent::Surface { elements, .. } = &surface.content else {
+                                panic!("showcase-surface is a surface");
+                            };
+                            let shapes: Vec<String> = elements
+                                .iter()
+                                .filter(|e| {
+                                    e.props.get("type").and_then(|t| t.as_str()) == Some("shape")
+                                })
+                                .filter_map(|e| Some(e.props.get("xywh")?.as_str()?.to_string()))
+                                .collect();
+                            (frames, shapes)
+                        })
+                        .unwrap()
                 })
-                .unwrap();
-        });
-        let (kids, order, _) = read();
-        assert_eq!(
-            (kids, order),
-            (before.0, before.1),
-            "one undo restores both"
-        );
+            };
+
+            run("frame");
+            run("frame");
+            let (frames, shapes_before) = canvas();
+            let frames: Vec<(&str, &str)> = frames[frames.len() - 2..]
+                .iter()
+                .map(|(title, xywh)| (title.as_str(), xywh.as_str()))
+                .collect();
+            assert_eq!(
+                frames, frames_after,
+                "`findSpace` moves each frame 20 px past the content it hits"
+            );
+            if keep_showcase_frame {
+                run("mind map");
+                let (_, shapes) = canvas();
+                assert_eq!(
+                    shapes[shapes_before.len()..],
+                    [
+                        "[4590,75,145,50]",
+                        "[5035,32.5,80,35]",
+                        "[5035,82.5,80,35]",
+                        "[5035,132.5,80,35]",
+                    ],
+                    "`findSpace` with 150 px padding places the mind map after both frames"
+                );
+            }
+        }
     }
 
     #[test]
