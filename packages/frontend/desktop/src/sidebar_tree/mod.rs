@@ -14,9 +14,12 @@ use crate::{
 };
 
 mod drag;
+mod linked;
 mod rows;
 pub(crate) use drag::SidebarDrag;
 use drag::{DragRows, drop_row};
+use linked::LinkedRows;
+pub(crate) use linked::{DocPath, DocRoot};
 pub(crate) use rows::nav_row;
 use rows::render_row;
 
@@ -160,6 +163,10 @@ pub(crate) enum SidebarRow {
         group: TreeGroup,
         doc_id: String,
     },
+    LinkedDoc {
+        path: DocPath,
+        depth: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -182,6 +189,7 @@ pub(crate) enum SidebarRowKey {
         tag_id: String,
         doc_id: String,
     },
+    LinkedDoc(DocPath),
 }
 
 impl SidebarRowKey {
@@ -212,6 +220,7 @@ impl SidebarRowKey {
                 "sidebar-tag-doc",
                 ui::hash(&(tag_id.as_str(), doc_id.as_str())),
             ),
+            Self::LinkedDoc(path) => ("sidebar-linked-doc", ui::hash(path)),
         };
         ui::ElementId::NamedInteger(ui::SharedString::new_static(kind), hash)
     }
@@ -244,6 +253,8 @@ enum RowRef {
         tag_idx: u32,
         doc_idx: u32,
     },
+    /// A linked document row, by its index in [`LinkedRows`].
+    Linked(u32),
 }
 
 impl RowRef {
@@ -266,6 +277,8 @@ struct RowKey {
     sections: BTreeSet<SidebarSection>,
     folders: BTreeSet<String>,
     groups: BTreeSet<TreeGroup>,
+    docs: BTreeSet<DocPath>,
+    show_linked: bool,
     workspace_id: String,
 }
 
@@ -274,6 +287,7 @@ struct RowKey {
 pub struct SidebarRowIndex {
     key: Option<RowKey>,
     rows: Vec<RowRef>,
+    linked: LinkedRows,
     list: Option<VirtualList>,
     viewport_height: f32,
     builds: u64,
@@ -325,12 +339,15 @@ impl SidebarRowIndex {
                 && k.sections == sidebar.expanded_sections
                 && k.folders == sidebar.expanded_folders
                 && k.groups == sidebar.expanded_groups
+                && k.docs == sidebar.expanded_docs
+                && k.show_linked == sidebar.show_linked_doc_in_sidebar()
                 && k.workspace_id == store.active_workspace().id
         }) {
             return;
         }
         self.rows.clear();
-        build_row_refs(&mut self.rows, sidebar, store, views);
+        self.linked.0.clear();
+        build_row_refs(&mut self.rows, &mut self.linked, sidebar, store, views);
         self.list = Some(VirtualList::variable(
             self.rows.iter().map(RowRef::extent).collect(),
         ));
@@ -341,6 +358,8 @@ impl SidebarRowIndex {
                 key.sections.clone_from(&sidebar.expanded_sections);
                 key.folders.clone_from(&sidebar.expanded_folders);
                 key.groups.clone_from(&sidebar.expanded_groups);
+                key.docs.clone_from(&sidebar.expanded_docs);
+                key.show_linked = sidebar.show_linked_doc_in_sidebar();
                 key.workspace_id.clone_from(&store.active_workspace().id);
             }
             None => {
@@ -350,6 +369,8 @@ impl SidebarRowIndex {
                     sections: sidebar.expanded_sections.clone(),
                     folders: sidebar.expanded_folders.clone(),
                     groups: sidebar.expanded_groups.clone(),
+                    docs: sidebar.expanded_docs.clone(),
+                    show_linked: sidebar.show_linked_doc_in_sidebar(),
                     workspace_id: store.active_workspace().id.clone(),
                 });
             }
@@ -411,16 +432,25 @@ impl<'a> ExpandedGroupsLookup<'a> {
 
 fn build_row_refs(
     rows: &mut Vec<RowRef>,
+    linked: &mut LinkedRows,
     sidebar: &SidebarState,
     store: &DesktopDocStore,
     views: &DocViews,
 ) {
     let expanded_groups = ExpandedGroupsLookup::from_groups(&sidebar.expanded_groups);
-    build_row_refs_with_lookup(rows, sidebar, store, views, expanded_groups.as_ref());
+    build_row_refs_with_lookup(
+        rows,
+        linked,
+        sidebar,
+        store,
+        views,
+        expanded_groups.as_ref(),
+    );
 }
 
 fn build_row_refs_with_lookup(
     rows: &mut Vec<RowRef>,
+    linked: &mut LinkedRows,
     sidebar: &SidebarState,
     store: &DesktopDocStore,
     views: &DocViews,
@@ -441,9 +471,14 @@ fn build_row_refs_with_lookup(
         match section {
             SidebarSection::Favorites => {
                 rows.reserve(views.favorites.len());
-                rows.extend((0..views.favorites.len() as u32).map(RowRef::Favorite));
+                for (index, doc_id) in views.favorites.iter().enumerate() {
+                    rows.push(RowRef::Favorite(index as u32));
+                    linked.push_children(rows, sidebar, store, || DocRoot::Favorites, doc_id, 0);
+                }
             }
-            SidebarSection::Folders => push_folder_row_refs(rows, &views.folders, sidebar),
+            SidebarSection::Folders => {
+                push_folder_row_refs(rows, linked, &views.folders, sidebar, store)
+            }
             SidebarSection::Tags => {
                 for (index, tag) in views.tags.iter().enumerate() {
                     rows.push(RowRef::Tag(index as u32));
@@ -455,10 +490,20 @@ fn build_row_refs_with_lookup(
                             rows.push(RowRef::Empty("No docs", 1));
                         } else {
                             rows.reserve(tag.docs.len());
-                            rows.extend((0..tag.docs.len() as u32).map(|doc_idx| RowRef::TagDoc {
-                                tag_idx: index as u32,
-                                doc_idx,
-                            }));
+                            for (doc_idx, doc_id) in tag.docs.iter().enumerate() {
+                                rows.push(RowRef::TagDoc {
+                                    tag_idx: index as u32,
+                                    doc_idx: doc_idx as u32,
+                                });
+                                linked.push_children(
+                                    rows,
+                                    sidebar,
+                                    store,
+                                    || DocRoot::Tag(tag.definition.id.clone()),
+                                    doc_id,
+                                    1,
+                                );
+                            }
                         }
                     }
                 }
@@ -482,6 +527,14 @@ fn build_row_refs_with_lookup(
                                         col_idx: index as u32,
                                         visible_idx: visible_idx as u32,
                                     });
+                                    linked.push_children(
+                                        rows,
+                                        sidebar,
+                                        store,
+                                        || DocRoot::Collection(collection.id.clone()),
+                                        doc_id,
+                                        1,
+                                    );
                                 }
                             }
                         }
@@ -496,7 +549,13 @@ fn build_row_refs_with_lookup(
     }
 }
 
-fn push_folder_row_refs(rows: &mut Vec<RowRef>, tree: &SidebarFolderTree, sidebar: &SidebarState) {
+fn push_folder_row_refs(
+    rows: &mut Vec<RowRef>,
+    linked: &mut LinkedRows,
+    tree: &SidebarFolderTree,
+    sidebar: &SidebarState,
+    store: &DesktopDocStore,
+) {
     let roots = tree.children(None);
     let mut pending = Vec::with_capacity(roots.len());
     pending.extend((0..roots.len()).rev().map(|i| (None, None, i as u32, 0u16)));
@@ -523,11 +582,21 @@ fn push_folder_row_refs(rows: &mut Vec<RowRef>, tree: &SidebarFolderTree, sideba
                     }
                 }
             }
-            FolderChild::Doc { .. } => rows.push(RowRef::FolderDoc {
-                parent_row,
-                child_idx,
-                depth,
-            }),
+            FolderChild::Doc { link, doc } => {
+                rows.push(RowRef::FolderDoc {
+                    parent_row,
+                    child_idx,
+                    depth,
+                });
+                linked.push_children(
+                    rows,
+                    sidebar,
+                    store,
+                    || DocRoot::Folder(link.clone()),
+                    doc,
+                    depth,
+                );
+            }
         }
     }
 }
@@ -564,6 +633,7 @@ fn resolve_folder_child<'a>(
 fn materialize_row(
     row_ref: &RowRef,
     rows: &[RowRef],
+    linked: &LinkedRows,
     views: &DocViews,
     store: &DesktopDocStore,
 ) -> Option<SidebarRow> {
@@ -630,16 +700,23 @@ fn materialize_row(
                 doc_id: doc_id.clone(),
             })
         }
+        RowRef::Linked(index) => {
+            let (path, depth) = linked.0.get(*index as usize)?;
+            Some(SidebarRow::LinkedDoc {
+                path: path.clone(),
+                depth: usize::from(*depth),
+            })
+        }
     }
 }
 
 #[cfg(test)]
 fn build_rows(sidebar: &SidebarState, store: &DesktopDocStore) -> Vec<SidebarRow> {
     let views = store.views();
-    let mut refs = Vec::new();
-    build_row_refs(&mut refs, sidebar, store, &views);
+    let (mut refs, mut linked) = (Vec::new(), LinkedRows::default());
+    build_row_refs(&mut refs, &mut linked, sidebar, store, &views);
     refs.iter()
-        .filter_map(|row_ref| materialize_row(row_ref, &refs, &views, store))
+        .filter_map(|row_ref| materialize_row(row_ref, &refs, &linked, &views, store))
         .collect()
 }
 
@@ -674,11 +751,11 @@ pub(crate) fn render_tree_rows(
         col = col.child(div().w_full().h(px(window.leading_spacer - ROW_GAP)));
     }
     for row_ref in &index.rows[window.visible_range.clone()] {
-        let Some(row) = materialize_row(row_ref, &index.rows, &views, store) else {
+        let Some(row) = materialize_row(row_ref, &index.rows, &index.linked, &views, store) else {
             continue;
         };
         let element = render_row(&row, sidebar, store, &views, active_route, palette, cx);
-        col = col.child(drop_row(&row, element, index, store, palette, cx));
+        col = col.child(drop_row(&row, element, index, store, &views, palette, cx));
     }
     if window.visible_range.end < index.rows.len() {
         col = col.child(div().w_full().h(px(window.trailing_spacer - ROW_GAP)));
@@ -1298,7 +1375,13 @@ mod tests {
         // 1. Empty expanded_groups skips building lookup sets cleanly.
         assert!(ExpandedGroupsLookup::from_groups(&sidebar.expanded_groups).is_none());
         let mut refs = Vec::new();
-        build_row_refs(&mut refs, &sidebar, &store, &views);
+        build_row_refs(
+            &mut refs,
+            &mut LinkedRows::default(),
+            &sidebar,
+            &store,
+            &views,
+        );
         assert_eq!(refs.len(), 5 + group_count * 2);
 
         // 2. Mixed expanded set: even tags + odd collections expanded.
@@ -1318,10 +1401,23 @@ mod tests {
         assert_eq!(lookup.tags.len(), group_count / 2);
         assert_eq!(lookup.collections.len(), group_count / 2);
         let mut probed_refs = Vec::new();
-        build_row_refs_with_lookup(&mut probed_refs, &sidebar, &store, &views, Some(&lookup));
+        build_row_refs_with_lookup(
+            &mut probed_refs,
+            &mut LinkedRows::default(),
+            &sidebar,
+            &store,
+            &views,
+            Some(&lookup),
+        );
         assert_eq!(lookup.probes.get(), group_count * 2);
         refs.clear();
-        build_row_refs(&mut refs, &sidebar, &store, &views);
+        build_row_refs(
+            &mut refs,
+            &mut LinkedRows::default(),
+            &sidebar,
+            &store,
+            &views,
+        );
         assert_eq!(refs, probed_refs);
         assert_eq!(refs.len(), 5 + group_count * 2 + group_count);
         let tag0_pos = refs
@@ -1355,6 +1451,7 @@ mod tests {
         probed_refs.clear();
         build_row_refs_with_lookup(
             &mut probed_refs,
+            &mut LinkedRows::default(),
             &sidebar,
             &store,
             &views,
@@ -1362,7 +1459,13 @@ mod tests {
         );
         assert_eq!(full_lookup.probes.get(), group_count * 2);
         refs.clear();
-        build_row_refs(&mut refs, &sidebar, &store, &views);
+        build_row_refs(
+            &mut refs,
+            &mut LinkedRows::default(),
+            &sidebar,
+            &store,
+            &views,
+        );
         assert_eq!(refs, probed_refs);
         assert_eq!(refs.len(), 5 + group_count * 4);
         let col0_pos = refs

@@ -692,6 +692,7 @@ fn sidebar_tree_menu_flips_up_and_scrolls_in_a_short_viewport() {
             let target = TreeTarget::Doc {
                 id,
                 folder_id: Some("folder".into()),
+                path: None,
             };
             view.state.sidebar.popup = Some(Popup::Tree(TreeMenu::new(
                 target,

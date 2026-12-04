@@ -471,6 +471,7 @@ mod tests {
                     assert!(stored.index > existing.index)
                 }
                 FolderDrop::Root => assert!(stored.parent_id.is_none()),
+                FolderDrop::Tag(_) => unreachable!("the table holds no tag drop"),
             }
             assert_eq!(
                 session.move_folder_row(id, drop, 1_040).unwrap(),

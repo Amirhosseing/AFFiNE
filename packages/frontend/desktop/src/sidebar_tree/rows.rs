@@ -7,8 +7,8 @@ use ui::{
 };
 
 use super::{
-    RowOpenMode, SPLIT_BREAKPOINT, SidebarRow, SidebarRowKey, TreeGroup, click_open_mode,
-    open_sidebar_route,
+    DocPath, DocRoot, RowOpenMode, SPLIT_BREAKPOINT, SidebarRow, SidebarRowKey, TreeGroup,
+    click_open_mode, linked::can_expand, open_sidebar_route,
 };
 use crate::{
     CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt,
@@ -77,6 +77,7 @@ pub(super) fn render_row(
             ui::snap_id!("desktop.sidebar.fav.{doc_id}"),
             store.get_doc(doc_id).map(|doc| &doc.meta),
             None,
+            DocPath::new(DocRoot::Favorites, doc_id),
             0,
         ),
         SidebarRow::FolderDoc {
@@ -96,16 +97,18 @@ pub(super) fn render_row(
             ),
             store.get_doc(doc_id).map(|doc| &doc.meta),
             folder_id.clone(),
+            DocPath::new(DocRoot::Folder(link_id.clone()), doc_id),
             *depth,
         ),
         SidebarRow::GroupDoc { group, doc_id } => {
-            let (key, snap_id) = match group {
+            let (key, snap_id, root) = match group {
                 TreeGroup::Collection(id) => (
                     SidebarRowKey::CollectionDoc {
                         col_id: id.clone(),
                         doc_id: doc_id.clone(),
                     },
                     ui::snap_id!("desktop.sidebar.col_doc.{id}.{doc_id}"),
+                    DocRoot::Collection(id.clone()),
                 ),
                 TreeGroup::Tag(tag) => (
                     SidebarRowKey::TagDoc {
@@ -113,6 +116,7 @@ pub(super) fn render_row(
                         doc_id: doc_id.clone(),
                     },
                     ui::snap_id!("desktop.sidebar.tag_doc.{tag}.{doc_id}"),
+                    DocRoot::Tag(tag.clone()),
                 ),
             };
             presentation.document(
@@ -120,9 +124,18 @@ pub(super) fn render_row(
                 snap_id,
                 store.get_doc(doc_id).map(|doc| &doc.meta),
                 None,
+                DocPath::new(root, doc_id),
                 1,
             )
         }
+        SidebarRow::LinkedDoc { path, depth } => presentation.document(
+            SidebarRowKey::LinkedDoc(path.clone()),
+            ui::snap_id!("desktop.sidebar.linked_doc.{path}"),
+            store.get_doc(path.doc_id()).map(|doc| &doc.meta),
+            None,
+            path.clone(),
+            *depth,
+        ),
         SidebarRow::Folder { id, depth } => {
             let key = SidebarRowKey::Folder(id.clone());
             let name = views.folders.name(id).unwrap_or_default().to_owned();
@@ -379,6 +392,7 @@ impl RowPresentation<'_, '_> {
         snap_id: ui::SnapshotId,
         doc: Option<&DesktopDocMeta>,
         folder_id: Option<String>,
+        path: DocPath,
         depth: usize,
     ) -> ui::AnyElement {
         let Some(doc) = doc else {
@@ -392,19 +406,41 @@ impl RowPresentation<'_, '_> {
             DOC_ICON_SVG
         };
         let doc_id = doc.id.clone();
+        let expandable = can_expand(self.sidebar, &path);
+        let expanded = expandable && self.sidebar.expanded_docs.contains(&path);
         let target = TreeTarget::Doc {
             id: doc_id.clone(),
             folder_id,
+            path: Some(path.clone()),
         };
-        let row = self.node(
-            &key,
-            snap_id,
-            NodeIcon::Svg(icon),
-            doc.title.clone(),
-            depth,
-            None,
+        let disclosure = div()
+            .id("disclosure")
+            .size(px(20.0))
+            .flex_shrink(0.0)
+            .child(self.node_icon(&key, NodeIcon::Svg(icon), expandable.then_some(expanded)))
+            .when(expandable, |el| {
+                el.on_click(self.cx.listener(move |this, _, _, cx| {
+                    if !this.state.sidebar.expanded_docs.remove(&path) {
+                        // The links of a document that is not loaded yet are not known.
+                        let _ = this.state.store.ensure_doc_hydrated(path.doc_id());
+                        this.state.sidebar.expanded_docs.insert(path.clone());
+                    }
+                    this.state.sidebar.dismiss_popups();
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            });
+        let palette = self.palette;
+        let row = row_shell(
+            key.element_id(),
             matches!(self.active_route, DesktopRoute::Doc(id) if id == &doc_id),
-        );
+            palette.hover_color,
+        )
+        .snapshot(snap_id, Some("desktop.sidebar"))
+        .pl(px(indent(depth)))
+        .child(disclosure)
+        .child(title_label(doc.title.clone(), palette));
+        let row = self.hover_row(row, key.clone());
         let row = self.bind_route_open(row, DesktopRoute::Doc(doc_id), true);
         self.actions(row, &key, target, !self.readonly)
             .into_any_element()

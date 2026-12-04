@@ -11,7 +11,7 @@ use ui_tokens::FONT_SANS;
 use crate::{
     DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, SETTINGS_ICON_SVG,
     doc_store::DesktopDocStore,
-    sidebar_tree::{SidebarRowIndex, SidebarRowKey, TreeGroup, nav_row, render_tree_rows},
+    sidebar_tree::{DocPath, SidebarRowIndex, SidebarRowKey, TreeGroup, nav_row, render_tree_rows},
     split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
@@ -28,6 +28,8 @@ pub(crate) use tree_menu::{TreeMenu, TreeTarget, add_doc_or_folder};
 const TREE_TOP: f32 = 146.0;
 const FOOTER_HEIGHT: f32 = 42.0;
 const DRAWER_BREAKPOINT: f32 = 700.0;
+#[cfg(target_arch = "wasm32")]
+const SHOW_LINKED_DOC_KEY: &str = "affine.desktop.showLinkedDocInSidebar";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub enum SidebarSection {
@@ -48,6 +50,9 @@ pub struct SidebarState {
     pub expanded_folders: BTreeSet<String>,
     pub workspace_menu_open: bool,
     pub(crate) expanded_groups: BTreeSet<TreeGroup>,
+    /// Expanded document rows. A document row shows the documents that it links to.
+    pub(crate) expanded_docs: BTreeSet<DocPath>,
+    show_linked_doc_in_sidebar: bool,
     pub(crate) hovered_row: Option<SidebarRowKey>,
     pub(crate) popup: Option<Popup>,
 }
@@ -73,6 +78,8 @@ impl Default for SidebarState {
             ]),
             workspace_menu_open: false,
             expanded_groups: BTreeSet::new(),
+            expanded_docs: BTreeSet::new(),
+            show_linked_doc_in_sidebar: stored_show_linked_doc(),
             hovered_row: None,
             popup: None,
         }
@@ -105,10 +112,33 @@ impl SidebarState {
         }
     }
 
+    /// Whether document rows show the documents that they link to. Web keeps the choice in
+    /// `localStorage`.
+    pub fn show_linked_doc_in_sidebar(&self) -> bool {
+        self.show_linked_doc_in_sidebar
+    }
+
+    pub fn set_show_linked_doc_in_sidebar(&mut self, show: bool) {
+        self.show_linked_doc_in_sidebar = show;
+        #[cfg(target_arch = "wasm32")]
+        crate::wasm_entry::web_local_storage_set(
+            SHOW_LINKED_DOC_KEY,
+            if show { "true" } else { "false" },
+        );
+    }
+
     pub(crate) fn dismiss_popups(&mut self) {
         self.workspace_menu_open = false;
         self.popup = None;
     }
+}
+
+fn stored_show_linked_doc() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(value) = crate::wasm_entry::web_local_storage_get(SHOW_LINKED_DOC_KEY) {
+        return value != "false";
+    }
+    true
 }
 
 pub(crate) fn close_drawer(sidebar: &mut SidebarState, window: &Window) {

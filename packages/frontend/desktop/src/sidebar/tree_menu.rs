@@ -21,7 +21,7 @@ use super::{
 use crate::{
     DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, FOLDER_ICON_SVG, INFO_ICON_SVG, PLUS_ICON_SVG,
     TRASH_ICON_SVG,
-    sidebar_tree::TreeGroup,
+    sidebar_tree::{DocPath, TreeGroup},
     split_view::{DesktopRoute, DocViewMode},
     workbench::DesktopShellView,
 };
@@ -37,6 +37,8 @@ pub(crate) enum TreeTarget {
     Doc {
         id: String,
         folder_id: Option<String>,
+        /// The sidebar row of the document, which shows a new linked document.
+        path: Option<DocPath>,
     },
     Folder(String),
     Group(DesktopRoute),
@@ -99,9 +101,12 @@ pub(crate) fn add_doc_or_folder(
                 close_drawer(&mut shell.state.sidebar, window);
             }
         }
-        TreeTarget::Doc { id, .. } => {
+        TreeTarget::Doc { id, path, .. } => {
             shell.sync_editors(cx);
             if let Some(child) = create_linked_page(&mut shell.state, id) {
+                if let Some(path) = path {
+                    shell.state.sidebar.expanded_docs.insert(path.clone());
+                }
                 shell.state.open_doc_in_active_pane(&child);
                 shell.sync_editors(cx);
                 close_drawer(&mut shell.state.sidebar, window);
@@ -605,7 +610,7 @@ impl Command {
                     close_drawer(&mut shell.state.sidebar, window);
                 }
             }
-            (Self::RemovePlacement, TreeTarget::Doc { id, folder_id }) => {
+            (Self::RemovePlacement, TreeTarget::Doc { id, folder_id, .. }) => {
                 if let Some(folder) = folder_id {
                     shell.state.store.remove_doc_from_folder(id, folder);
                 }
