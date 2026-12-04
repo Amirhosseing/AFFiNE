@@ -19,11 +19,25 @@ const DROP_INDICATOR_WIDTH: f32 = 2.0;
 #[derive(Clone, Copy, Default)]
 pub(super) struct StripBounds {
     pub(super) origin_x: f32,
+    pub(super) width: f32,
+    pub(super) window_width: f32,
+    pub(super) window_height: f32,
     pub(super) top: f32,
     pub(super) bottom: f32,
 }
 
 impl StripBounds {
+    pub(super) fn window_contains(self, x: f32, y: f32) -> bool {
+        self.window_width > 0.0
+            && self.window_height > 0.0
+            && (0.0..=self.window_width).contains(&x)
+            && (0.0..=self.window_height).contains(&y)
+    }
+
+    pub(super) fn viewport_width(self) -> f32 {
+        (self.width - 2.0 * TAB_RING).max(0.0)
+    }
+
     pub(super) fn contains_y(self, y: f32) -> bool {
         self.bottom > self.top && (self.top..=self.bottom).contains(&y)
     }
@@ -145,6 +159,7 @@ pub(super) fn render_drop_indicator(
     drag: &TabDrag,
     tabs: &[TabItem],
     scroll_x: f32,
+    viewport: f32,
     palette: DesktopPalette,
 ) -> Option<AnyElement> {
     if !drag.is_active() {
@@ -153,6 +168,11 @@ pub(super) fn render_drop_indicator(
     let insert_at = drag.drop_index?;
     let from_pinned = tabs.iter().find(|tab| tab.id == drag.tab_id)?.pinned;
     let left = drop_indicator_x(layout, from_pinned, insert_at) - scroll_x;
+    let left = if drag.in_spacer {
+        left.min((TAB_RING + viewport - DROP_INDICATOR_WIDTH).max(0.0))
+    } else {
+        left
+    };
     Some(
         div()
             .id("desktop.app_tabs.drop_indicator")
@@ -230,9 +250,13 @@ fn next_drop_target(
     current_drop: Option<usize>,
     was_in_spacer: bool,
 ) -> Option<(Option<usize>, bool)> {
+    if !bounds.window_contains(pointer_x, pointer_y) {
+        return Some((None, false));
+    }
     let pane = &split.panes[0];
     let from_index = pane.tab_index(tab_id)?;
-    if !bounds.contains_y(pointer_y) {
+    let viewport_x = pointer_x - bounds.origin_x - TAB_RING;
+    if !bounds.contains_y(pointer_y) || viewport_x < 0.0 {
         return Some(if was_in_spacer {
             (None, false)
         } else {
@@ -240,15 +264,14 @@ fn next_drop_target(
         });
     }
     let layout = StripLayout::new(split);
-    let content_x = pointer_x - bounds.origin_x - TAB_RING + scroll_x;
-    if content_x < 0.0 {
-        return Some(if was_in_spacer {
-            (None, false)
-        } else {
-            (current_drop, false)
-        });
-    }
-    let in_spacer = content_x > layout.content_width();
+    let content_width = layout.content_width();
+    let content_x = viewport_x + scroll_x;
+    let in_spacer = viewport_x > bounds.viewport_width() || content_x > content_width;
+    let content_x = if in_spacer {
+        content_width + 1.0
+    } else {
+        content_x
+    };
     let drop_index = drop_insertion_index(&layout, &pane.tabs, from_index, content_x);
     Some((drop_index, in_spacer))
 }
@@ -336,7 +359,8 @@ pub(super) fn register_window_drag_listeners(
         };
         move_state.update(app, |stored, cx| {
             if let Some(drag) = &mut stored.drag {
-                let changed = !drag.active || drag.drop_index != drop_index;
+                let changed =
+                    !drag.active || drag.drop_index != drop_index || drag.in_spacer != in_spacer;
                 if !drag.active {
                     drag.previous_focus = previous_focus;
                 }
@@ -373,10 +397,10 @@ pub(super) fn register_window_drag_listeners(
         }
         let previous_focus = drag.previous_focus.take();
         restore_focus(previous_focus, &drag_focus, &shell_entity, window, app);
-        if drag.active && !drag.canceled {
-            let pointer_x = f32::from(event.position.x);
-            let pointer_y = f32::from(event.position.y);
-            let bounds = strip_bounds.get();
+        let pointer_x = f32::from(event.position.x);
+        let pointer_y = f32::from(event.position.y);
+        let bounds = strip_bounds.get();
+        if drag.active && !drag.canceled && bounds.window_contains(pointer_x, pointer_y) {
             shell_entity.update(app, |shell, cx| {
                 if let Some((Some(insert_at), _)) = next_drop_target(
                     &shell.state.split,
