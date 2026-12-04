@@ -4,13 +4,92 @@ use super::DesktopShellView;
 use crate::doc_store::{PendingUpdates, SessionWriter, merge_pending_updates};
 use affine_client::{ClientError, ClientResult, SqliteSyncHost, WorkspaceSession};
 use affine_store::sync::SpaceSyncEvent;
-use std::sync::{Arc, Mutex};
+use std::{
+    cell::RefCell,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use ui::Context;
+
+static NEXT_PREFS_BINDING: AtomicUsize = AtomicUsize::new(1);
 
 pub(super) struct ConnectedWorkspace {
     pub(super) workspace_id: String,
     save: Box<dyn Fn() -> ClientResult<()>>,
+    explorer_prefs: Option<RefCell<ExplorerPrefsFile>>,
     _timer: ui::Task<()>,
+}
+
+struct ExplorerPrefsFile {
+    path: PathBuf,
+    binding: usize,
+    saved: Option<String>,
+    pending: Option<String>,
+}
+
+impl ExplorerPrefsFile {
+    fn open(host: &SqliteSyncHost) -> Option<RefCell<Self>> {
+        let db_path = host.writable_database_path()?;
+        let path = PathBuf::from(format!("{db_path}.explorer-prefs.json"));
+        let saved = fs::read_to_string(&path).ok();
+        Some(RefCell::new(Self {
+            path,
+            binding: NEXT_PREFS_BINDING.fetch_add(1, Ordering::Relaxed),
+            saved,
+            pending: None,
+        }))
+    }
+
+    fn save(&mut self, prefs: &str) -> io::Result<()> {
+        self.pending = (self.saved.as_deref() != Some(prefs)).then(|| prefs.to_owned());
+        self.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let Some(prefs) = &self.pending else {
+            return Ok(());
+        };
+        let nonce = blocksuite_playground_doc::try_random_client_id().map_err(io::Error::other)?;
+        let temp = self.path.with_extension(format!("json.{nonce}.tmp"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        let written = file
+            .write_all(prefs.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written.and_then(|()| fs::rename(&temp, &self.path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        self.saved = self.pending.take();
+        Ok(())
+    }
+}
+
+impl ConnectedWorkspace {
+    pub(super) fn explorer_prefs_binding(&self) -> usize {
+        self.explorer_prefs
+            .as_ref()
+            .map_or(0, |prefs| prefs.borrow().binding)
+    }
+
+    pub(super) fn explorer_prefs(&self) -> Option<String> {
+        let prefs = self.explorer_prefs.as_ref()?.borrow();
+        prefs.pending.as_ref().or(prefs.saved.as_ref()).cloned()
+    }
+
+    pub(super) fn save_explorer_prefs(&self, prefs: &str) -> bool {
+        self.explorer_prefs
+            .as_ref()
+            .is_none_or(|file| file.borrow_mut().save(prefs).is_ok())
+    }
 }
 
 impl DesktopShellView {
@@ -32,6 +111,7 @@ impl DesktopShellView {
             }
         }
         self.save_connected_workspace()?;
+        let explorer_prefs = ExplorerPrefsFile::open(&host);
         let origin = {
             let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
             host.connect(&mut session, now_ms)?;
@@ -41,7 +121,6 @@ impl DesktopShellView {
             self.editor_host
                 .workspace_origins
                 .insert(workspace_id.clone(), origin);
-            cx.notify();
         }
         let clock = cx.background_executor().clone();
         let start = clock.now();
@@ -70,6 +149,7 @@ impl DesktopShellView {
         self.connection = Some(ConnectedWorkspace {
             workspace_id,
             save,
+            explorer_prefs,
             _timer: cx.spawn(async move |view, _cx| {
                 loop {
                     clock.timer(SqliteSyncHost::INTERVAL).await;
@@ -93,12 +173,19 @@ impl DesktopShellView {
                 }
             }),
         });
+        cx.notify();
         Ok(())
     }
 
     pub(super) fn save_connected_workspace(&self) -> ClientResult<()> {
         if let Some(connection) = &self.connection {
             (connection.save)()?;
+            if let Some(prefs) = &connection.explorer_prefs {
+                prefs
+                    .borrow_mut()
+                    .flush()
+                    .map_err(|e| ClientError::Store(format!("write explorer preferences: {e}")))?;
+            }
         }
         Ok(())
     }

@@ -18,20 +18,19 @@ pub(super) fn render_pinned_collections(
     writable: bool,
     app: &mut App,
 ) -> Stateful<Div> {
-    let (pinned, active_id, collections) =
-        controls.update_ws_prefs(app, false, |prefs, ws, store| {
-            let collections: Vec<(String, String)> = store
-                .collections
-                .iter()
-                .map(|col| (col.id.clone(), col.name.clone()))
-                .collect();
-            let ws_prefs = prefs.workspace_prefs(ws, store);
-            (
-                ws_prefs.pinned_collections.clone(),
-                ws_prefs.active_pinned_collection.clone(),
-                collections,
-            )
-        });
+    let (pinned, active_id, collections) = controls.update_ws_prefs(app, |prefs, ws, store| {
+        let prefs = prefs.workspace_prefs(ws);
+        let collections: Vec<(String, String)> = store
+            .collections
+            .iter()
+            .map(|col| (col.id.clone(), col.name.clone()))
+            .collect();
+        (
+            prefs.pinned_collections.clone(),
+            prefs.active_pinned_collection.clone(),
+            collections,
+        )
+    });
 
     let all_active = active_id.is_none();
     let mut row = div()
@@ -175,6 +174,7 @@ pub(super) fn render_pinned_collections(
         div()
             .id("desktop.explorer.pinned.add")
             .snapshot("desktop.explorer.pinned.add", Some("desktop.workbench"))
+            .track_focus(&controls.pinned_add_focus)
             .size(px(24.0))
             .rounded(px(4.0))
             .flex()
@@ -185,7 +185,7 @@ pub(super) fn render_pinned_collections(
             .hover(move |s| s.bg(palette.hover_overlay))
             .on_click({
                 let state = controls.state.clone();
-                let focus = controls.focus.clone();
+                let focus = controls.pinned_menu_focus.clone();
                 move |event, window, app| {
                     app.stop_propagation();
                     window.focus(&focus, app);
@@ -250,13 +250,14 @@ pub(super) fn render_add_pinned_menu(
     app: &mut App,
 ) -> (Point<Pixels>, Stateful<Div>) {
     let (clamped_pos, max_h) = clamp_popup_position(position, 224.0, 140.0, 320.0, viewport);
-    let (collections, pinned) = controls.update_ws_prefs(app, false, |prefs, ws, store| {
+    let (collections, pinned) = controls.update_ws_prefs(app, |prefs, ws, store| {
+        let prefs = prefs.workspace_prefs(ws);
         let collections: Vec<(String, String)> = store
             .collections
             .iter()
             .map(|col| (col.id.clone(), col.name.clone()))
             .collect();
-        let pinned = prefs.workspace_prefs(ws, store).pinned_collections.clone();
+        let pinned = prefs.pinned_collections.clone();
         (collections, pinned)
     });
     let unpinned: Vec<(String, String)> = collections
@@ -307,8 +308,9 @@ pub(super) fn render_add_pinned_menu(
                     .text_color(palette.text_primary)
                     .cursor_pointer()
                     .hover(move |s| s.bg(palette.hover_color))
-                    .on_click(move |_: &ClickEvent, _, app| {
+                    .on_click(move |_: &ClickEvent, window, app| {
                         app.stop_propagation();
+                        window.focus(&controls.pinned_add_focus, app);
                         controls.pin_collection(&id_click, app);
                     })
                     .child(
@@ -377,9 +379,23 @@ pub(super) fn render_add_pinned_menu(
     scroll.style().max_size.height = Some(px(max_h).into());
 
     let state = controls.state.clone();
+    let state_escape = state.clone();
+    let return_focus = controls.pinned_add_focus.clone();
     let mut menu = div()
         .id("desktop.explorer.menu")
         .snapshot("desktop.explorer.menu", Some("desktop.workbench"))
+        .track_focus(&controls.pinned_menu_focus)
+        .on_key_down(move |event, window, app| {
+            if event.keystroke.key == "escape" {
+                state_escape.update(app, |state, cx| {
+                    state.popup = None;
+                    cx.notify();
+                });
+                window.focus(&return_focus, app);
+                window.prevent_default();
+                app.stop_propagation();
+            }
+        })
         .occlude()
         .flex()
         .flex_col()
@@ -399,4 +415,83 @@ pub(super) fn render_add_pinned_menu(
     });
 
     (clamped_pos, menu)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DesktopAppState, views_extra::docs_explorer::tests::ExplorerShell};
+    use ui::{Keystroke, PlatformInput};
+    use ui_tokens::ThemeMode;
+
+    #[test]
+    fn escape_closes_add_pinned_menu_and_focuses_its_button() {
+        let shell = ExplorerShell::open(
+            1280,
+            800,
+            DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03"),
+        );
+        shell.click("desktop.explorer.pinned.add");
+        assert!(shell.contains("desktop.explorer.menu"));
+
+        shell.key("escape");
+        assert!(!shell.contains("desktop.explorer.menu"));
+
+        let keystroke = Keystroke::parse("enter").expect("Enter key");
+        shell
+            .window
+            .dispatch_input(PlatformInput::KeyDown(ui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }));
+        shell
+            .window
+            .dispatch_input(PlatformInput::KeyUp(ui::KeyUpEvent { keystroke }));
+        shell.window.request_frame();
+        assert!(shell.contains("desktop.explorer.menu"));
+    }
+
+    #[test]
+    fn pinned_collections_bar_pins_filters_edits_unpins_and_cleans_deleted() {
+        let state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03");
+        let shell = ExplorerShell::open(1280, 800, state);
+
+        assert!(shell.contains("desktop.explorer.pinned.all"));
+        assert!(!shell.contains("desktop.explorer.pinned.item.col-rust-core"));
+
+        // Pin `Rust Native Core` and `Design Whiteboards`.
+        shell.click("desktop.explorer.pinned.add");
+        shell.click("desktop.explorer.pinned.add_option.col-rust-core");
+        assert!(shell.contains("desktop.explorer.pinned.item.col-rust-core"));
+
+        shell.click("desktop.explorer.pinned.add");
+        shell.click("desktop.explorer.pinned.add_option.col-whiteboards");
+        assert!(shell.contains("desktop.explorer.pinned.item.col-whiteboards"));
+
+        // Activate `Design Whiteboards` -> filters docs to Edgeless whiteboard only.
+        shell.click("desktop.explorer.pinned.item.col-whiteboards");
+        assert!(shell.contains("desktop.list.doc.doc-board"));
+        assert!(!shell.contains("desktop.list.doc.doc-sync"));
+        assert!(shell.contains("desktop.explorer.pinned.edit"));
+
+        // Edit button opens CollectionEditor for the active pinned collection.
+        shell.click("desktop.explorer.pinned.edit");
+        assert!(shell.contains("desktop.collection_editor"));
+        shell.key("escape");
+        assert!(!shell.contains("desktop.collection_editor"));
+
+        // Deleting the active pinned collection cleans it up automatically and returns to `All`.
+        shell.update(|s, _, cx| {
+            assert!(s.state.store.delete_collection("col-whiteboards"));
+            cx.notify();
+        });
+        shell.window.request_frame();
+        assert!(!shell.contains("desktop.explorer.pinned.item.col-whiteboards"));
+        assert!(shell.contains("desktop.list.doc.doc-sync"));
+
+        // Unpin `col-rust-core` via inline `×`.
+        shell.click("desktop.explorer.pinned.item.col-rust-core");
+        shell.click("desktop.explorer.pinned.remove.col-rust-core");
+        assert!(!shell.contains("desktop.explorer.pinned.item.col-rust-core"));
+    }
 }

@@ -33,6 +33,13 @@ impl SqliteSyncHost {
         }
     }
 
+    /// Return the path of the writable database file, if this host has one.
+    pub fn writable_database_path(&self) -> Option<&str> {
+        let storage = self.store.storage();
+        let path = storage.path();
+        (!storage.is_read_only() && path != ":memory:").then_some(path)
+    }
+
     pub fn connect(&self, session: &mut WorkspaceSession, now_ms: i64) -> ClientResult<()> {
         if session.space_id() != self.store.space_id() || self.store.storage().is_read_only() {
             return Err(ClientError::Store(

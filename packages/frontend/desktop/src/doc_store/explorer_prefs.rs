@@ -232,20 +232,25 @@ impl WorkspaceExplorerPrefs {
         true
     }
 
-    /// Unpin `col_id`, returning `Some(next_active)` when `col_id` was the active filter.
-    pub(crate) fn unpin_collection(&mut self, col_id: &str) -> Option<Option<String>> {
-        let index = self.pinned_collections.iter().position(|id| id == col_id)?;
-        self.pinned_collections.remove(index);
-        if self.active_pinned_collection.as_deref() == Some(col_id) {
-            let next = index
-                .checked_sub(1)
-                .and_then(|prev| self.pinned_collections.get(prev))
-                .cloned();
-            self.active_pinned_collection = next.clone();
-            Some(next)
-        } else {
-            None
+    /// Remove the pin after the workspace accepts the change.
+    pub(crate) fn unpin_collection(&mut self, col_id: &str, remove: impl FnOnce() -> bool) -> bool {
+        let Some(index) = self.pinned_collections.iter().position(|id| id == col_id) else {
+            return false;
+        };
+        let is_active = self.active_pinned_collection.as_deref() == Some(col_id);
+        let previous = index
+            .checked_sub(1)
+            .filter(|_| is_active)
+            .and_then(|prev| self.pinned_collections.get(prev))
+            .cloned();
+        if !remove() {
+            return false;
         }
+        self.pinned_collections.remove(index);
+        if is_active {
+            self.active_pinned_collection = previous;
+        }
+        true
     }
 
     /// Drop pinned or active collection IDs that no longer exist in the workspace.
@@ -336,7 +341,7 @@ pub(crate) struct ExplorerPrefsStore {
     workspaces: BTreeMap<String, WorkspaceExplorerPrefs>,
     last_saved_json: BTreeMap<String, String>,
     bound_ids: BTreeMap<String, usize>,
-    last_db_pinned: BTreeMap<String, Vec<String>>,
+    pin_revisions: BTreeMap<String, u64>,
     storage: Box<dyn PrefsStorageBackend>,
 }
 
@@ -352,7 +357,7 @@ impl ExplorerPrefsStore {
             workspaces: BTreeMap::new(),
             last_saved_json: BTreeMap::new(),
             bound_ids: BTreeMap::new(),
-            last_db_pinned: BTreeMap::new(),
+            pin_revisions: BTreeMap::new(),
             storage,
         }
     }
@@ -361,62 +366,56 @@ impl ExplorerPrefsStore {
         format!("{STORAGE_PREFIX}{workspace_id}")
     }
 
-    pub(crate) fn workspace_prefs(
-        &mut self,
-        workspace_id: &str,
-        store: &DesktopDocStore,
-    ) -> &mut WorkspaceExplorerPrefs {
-        self.workspace_prefs_with_local(workspace_id, store, (0, None), &mut |_, _| {})
+    pub(crate) fn workspace_prefs(&mut self, workspace_id: &str) -> &mut WorkspaceExplorerPrefs {
+        self.workspaces.entry(workspace_id.to_owned()).or_default()
     }
 
     pub(crate) fn workspace_prefs_with_local(
         &mut self,
         workspace_id: &str,
         store: &DesktopDocStore,
-        local_bind: (usize, Option<String>),
-        save_local: &mut dyn FnMut(&str, &str),
+        bind_id: usize,
+        load_local: impl FnOnce() -> Option<String>,
+        save_local: &mut dyn FnMut(&str, &str) -> bool,
     ) -> &mut WorkspaceExplorerPrefs {
-        let (bind_id, local_raw) = local_bind;
+        let new_workspace = !self.workspaces.contains_key(workspace_id);
         let bind_changed =
             bind_id != 0 && self.bound_ids.get(workspace_id).copied() != Some(bind_id);
-        if bind_id != 0 {
+        let local_raw = bind_changed.then(load_local).flatten();
+        let reload = new_workspace || (bind_changed && local_raw.is_some());
+        let save_to_new_binding = bind_changed
+            && local_raw.is_none()
+            && self.last_saved_json.remove(workspace_id).is_some();
+        if bind_changed {
             self.bound_ids.insert(workspace_id.to_owned(), bind_id);
         }
 
+        let revision = store.derived.meta_rev;
+        if !reload && !bind_changed && self.pin_revisions.get(workspace_id) == Some(&revision) {
+            return self.workspaces.entry(workspace_id.to_owned()).or_default();
+        }
+        self.pin_revisions.insert(workspace_id.to_owned(), revision);
         let has_db_table = store.has_pinned_collections_table();
-        let db_pinned = store.pinned_collection_ids_from_db();
-
-        if !self.workspaces.contains_key(workspace_id)
-            || (bind_changed
-                && local_raw.is_some()
-                && !self.last_saved_json.contains_key(workspace_id))
-        {
-            let key = Self::storage_key(workspace_id);
-            let stored_raw = local_raw.or_else(|| self.storage.get(&key));
-            let loaded = stored_raw.and_then(|raw| {
+        if reload {
+            let raw = if bind_id == 0 {
+                self.storage.get(&Self::storage_key(workspace_id))
+            } else {
+                local_raw
+            };
+            let loaded = raw.and_then(|raw| {
                 let parsed = serde_json::from_str::<WorkspaceExplorerPrefs>(&raw).ok()?;
                 self.last_saved_json.insert(workspace_id.to_owned(), raw);
                 Some(parsed)
             });
-            let mut prefs = loaded.unwrap_or_else(|| WorkspaceExplorerPrefs {
-                pinned_collections: db_pinned.clone(),
-                pinned_seeded_from_db: true,
-                ..WorkspaceExplorerPrefs::default()
-            });
-            if !prefs.pinned_seeded_from_db || has_db_table {
-                prefs.pinned_collections = db_pinned.clone();
-                prefs.pinned_seeded_from_db = true;
+            if let Some(prefs) = loaded {
+                self.workspaces.insert(workspace_id.to_owned(), prefs);
             }
-            self.last_db_pinned
-                .insert(workspace_id.to_owned(), db_pinned);
-            self.workspaces.insert(workspace_id.to_owned(), prefs);
-        } else if has_db_table && self.last_db_pinned.get(workspace_id) != Some(&db_pinned) {
-            if let Some(prefs) = self.workspaces.get_mut(workspace_id) {
-                prefs.pinned_collections = db_pinned.clone();
-                prefs.pinned_seeded_from_db = true;
-            }
-            self.last_db_pinned
-                .insert(workspace_id.to_owned(), db_pinned);
+        }
+
+        let prefs = self.workspaces.entry(workspace_id.to_owned()).or_default();
+        if !prefs.pinned_seeded_from_db || has_db_table {
+            prefs.pinned_collections = store.pinned_collection_ids_from_db();
+            prefs.pinned_seeded_from_db = true;
         }
 
         let valid_ids: HashSet<&str> = store
@@ -424,11 +423,8 @@ impl ExplorerPrefsStore {
             .iter()
             .map(|col| col.id.as_str())
             .collect();
-        let changed = self
-            .workspaces
-            .get_mut(workspace_id)
-            .is_some_and(|prefs| prefs.reconcile_collections(&valid_ids));
-        if changed && self.last_saved_json.contains_key(workspace_id) {
+        let changed = prefs.reconcile_collections(&valid_ids);
+        if save_to_new_binding || (changed && self.last_saved_json.contains_key(workspace_id)) {
             self.persist_with(workspace_id, save_local);
         }
         self.workspaces.entry(workspace_id.to_owned()).or_default()
@@ -437,7 +433,7 @@ impl ExplorerPrefsStore {
     pub(crate) fn persist_with(
         &mut self,
         workspace_id: &str,
-        save_local: &mut dyn FnMut(&str, &str),
+        save_local: &mut dyn FnMut(&str, &str) -> bool,
     ) -> bool {
         let Some(prefs) = self.workspaces.get(workspace_id) else {
             return false;
@@ -448,8 +444,11 @@ impl ExplorerPrefsStore {
         if self.last_saved_json.get(workspace_id) == Some(&json) {
             return false;
         }
+        if !save_local(workspace_id, &json) {
+            self.last_saved_json.remove(workspace_id);
+            return false;
+        }
         self.storage.set(&Self::storage_key(workspace_id), &json);
-        save_local(workspace_id, &json);
         self.last_saved_json.insert(workspace_id.to_owned(), json);
         true
     }
@@ -691,7 +690,8 @@ mod tests {
         let mut prefs_store = ExplorerPrefsStore::with_backend(Box::new(storage.clone()));
 
         {
-            let ws_prefs = prefs_store.workspace_prefs(&ws, &store);
+            let ws_prefs =
+                prefs_store.workspace_prefs_with_local(&ws, &store, 0, || None, &mut |_, _| true);
             assert_eq!(ws_prefs.pinned_collections, vec!["col-rust-core"]);
             let default_list = ws_prefs.route_state(ExplorerRouteScope::AllDocs);
             assert_eq!(default_list.list.group_by, Some(ExplorerGroupBy::UpdatedAt));
@@ -712,16 +712,17 @@ mod tests {
         }
         assert!(store.pin_collection_in_db("col-whiteboards"));
         assert!(!store.pin_collection_in_db("col-whiteboards"));
-        assert!(prefs_store.persist_with(&ws, &mut |_, _| {}));
+        assert!(prefs_store.persist_with(&ws, &mut |_, _| true));
         assert_eq!(*storage.writes.borrow(), 1);
         // Repeat save with identical state is diff-gated.
-        assert!(!prefs_store.persist_with(&ws, &mut |_, _| {}));
+        assert!(!prefs_store.persist_with(&ws, &mut |_, _| true));
         assert_eq!(*storage.writes.borrow(), 1);
 
         // Reload in a fresh store and verify route scopes + explicit None/false overrides + pinned collections restored.
         let mut reloaded = ExplorerPrefsStore::with_backend(Box::new(storage.clone()));
         {
-            let ws_prefs = reloaded.workspace_prefs(&ws, &store);
+            let ws_prefs =
+                reloaded.workspace_prefs_with_local(&ws, &store, 0, || None, &mut |_, _| true);
             assert_eq!(
                 ws_prefs.pinned_collections,
                 vec!["col-rust-core", "col-whiteboards"]
@@ -744,7 +745,8 @@ mod tests {
         // Deleting a collection automatically prunes pinned_collections and clears active filter.
         assert!(store.delete_collection("col-whiteboards"));
         assert!(store.unpin_collection_in_db("col-whiteboards"));
-        let ws_prefs = reloaded.workspace_prefs(&ws, &store);
+        let ws_prefs =
+            reloaded.workspace_prefs_with_local(&ws, &store, 0, || None, &mut |_, _| true);
         assert_eq!(ws_prefs.pinned_collections, vec!["col-rust-core"]);
         assert_eq!(ws_prefs.active_pinned_collection, None);
         assert_eq!(*storage.writes.borrow(), 2);
@@ -758,16 +760,24 @@ mod tests {
         store.collections.push(col_b.clone());
         col_b.id.clear();
         assert!(store.pin_collection_in_db("col-extra"));
-        let ws_prefs = reloaded.workspace_prefs(&ws, &store);
+        let ws_prefs =
+            reloaded.workspace_prefs_with_local(&ws, &store, 0, || None, &mut |_, _| true);
         assert_eq!(
             ws_prefs.pinned_collections,
             vec!["col-rust-core", "col-extra"]
         );
         ws_prefs.active_pinned_collection = Some("col-extra".into());
+        assert!(!ws_prefs.unpin_collection("col-extra", || false));
         assert_eq!(
-            ws_prefs.unpin_collection("col-extra"),
-            Some(Some("col-rust-core".into()))
+            ws_prefs.active_pinned_collection.as_deref(),
+            Some("col-extra")
         );
-        assert_eq!(ws_prefs.unpin_collection("col-rust-core"), Some(None));
+        assert!(ws_prefs.unpin_collection("col-extra", || true));
+        assert_eq!(
+            ws_prefs.active_pinned_collection.as_deref(),
+            Some("col-rust-core")
+        );
+        assert!(ws_prefs.unpin_collection("col-rust-core", || true));
+        assert_eq!(ws_prefs.active_pinned_collection, None);
     }
 }

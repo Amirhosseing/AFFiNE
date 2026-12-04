@@ -104,6 +104,14 @@ impl RenderOnce for DocsExplorer {
             cx.focus_handle()
         });
         let focus = focus.read(app).clone();
+        let (pinned_add_focus, pinned_menu_focus) = window
+            .use_keyed_state(
+                location.key("desktop.explorer.pinned.focus"),
+                app,
+                |_, cx| (cx.focus_handle(), cx.focus_handle()),
+            )
+            .read(app)
+            .clone();
         let prompt = TrashPrompt::keyed(location.key("desktop.explorer.trash_prompt"), window, app);
         let controls = Controls {
             shell: self.shell.clone(),
@@ -113,12 +121,22 @@ impl RenderOnce for DocsExplorer {
             display_menu,
             overview,
             focus,
+            pinned_add_focus,
+            pinned_menu_focus,
             prompt,
         };
         let palette = self.palette;
         let on_route = controls.location.route.clone();
         let scope = ExplorerRouteScope::from_route(&on_route);
-        let (view_mode, prefs) = controls.read_prefs(scope, app);
+        let (view_mode, prefs, active_pinned_col) =
+            controls.update_ws_prefs(app, |store, ws, _| {
+                let prefs = store.workspace_prefs(ws);
+                let active_pinned_col = (on_route == DesktopRoute::AllDocs)
+                    .then(|| prefs.active_pinned_collection.clone())
+                    .flatten();
+                let (view, display) = prefs.active_prefs(scope);
+                (view, display.clone(), active_pinned_col)
+            });
         let grid = view_mode == ExplorerViewMode::Grid;
         let order = match prefs.order {
             ExplorerOrder::Updated => DocOrder::Updated,
@@ -126,15 +144,6 @@ impl RenderOnce for DocsExplorer {
             ExplorerOrder::Title => DocOrder::Title,
         };
 
-        let active_pinned_col = if on_route == DesktopRoute::AllDocs {
-            controls.update_ws_prefs(app, false, |p, ws_id, store| {
-                p.workspace_prefs(ws_id, store)
-                    .active_pinned_collection
-                    .clone()
-            })
-        } else {
-            None
-        };
         let (writable, today_date, theme) = {
             let shell = self.shell.read(app);
             (
@@ -184,6 +193,12 @@ impl RenderOnce for DocsExplorer {
             ("desktop.explorer.nav.tags", "Tags", Destination::Tags),
         ] {
             let active = destination == target;
+            let clear_hidden_filter = compact_height
+                && on_route == DesktopRoute::AllDocs
+                && target == Destination::Docs
+                && active_pinned_col.is_some();
+            let navigate = controls.navigate(DesktopRoute::AllDocs, Some(target));
+            let controls = controls.clone();
             header = header.child(
                 button(id, name, palette, true)
                     .snapshot(id, Some("desktop.workbench"))
@@ -197,7 +212,12 @@ impl RenderOnce for DocsExplorer {
                     } else {
                         ui::transparent_black()
                     })
-                    .on_click(controls.navigate(DesktopRoute::AllDocs, Some(target))),
+                    .on_click(move |event, window, app| {
+                        if clear_hidden_filter {
+                            controls.set_active_pinned(None, app);
+                        }
+                        navigate(event, window, app);
+                    }),
             );
         }
 
@@ -573,9 +593,10 @@ impl RenderOnce for DocsExplorer {
             let props = cached.props;
             let prefs_for_rows = prefs.clone();
             let state_key = controls.location.key(&format!(
-                "desktop.explorer.scroll.{}.{}",
+                "desktop.explorer.scroll.{}.{}.{}",
                 prefs_for_rows.row_layout_hash(),
-                grouped
+                grouped,
+                active_pinned_col.as_deref().unwrap_or_default()
             ));
             root.child(virtual_scroll_shared(
                 scroll_key,

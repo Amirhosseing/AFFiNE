@@ -687,26 +687,53 @@ impl DesktopShellView {
         }
     }
 
-    /// Read serialized explorer preferences from the bound `LocalDocStore`, paired with a
-    /// binding identity token so prefs re-hydrate if `bind_local_workspaces` ran after frame 1.
-    pub(crate) fn local_explorer_prefs(&self, workspace_id: &str) -> (usize, Option<String>) {
-        let Some(local) = &self.local else {
-            return (0, None);
-        };
-        (
-            Rc::as_ptr(&local.workspaces) as usize,
-            local.workspaces.store.explorer_prefs(workspace_id),
-        )
+    /// Return the identity of the workspace preference binding without reading it.
+    pub(crate) fn explorer_prefs_binding(&self, workspace_id: &str) -> usize {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(connection) = &self.connection
+            && connection.workspace_id == workspace_id
+        {
+            return connection.explorer_prefs_binding();
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = workspace_id;
+        self.local
+            .as_ref()
+            .map_or(0, |local| Rc::as_ptr(&local.workspaces) as usize)
     }
 
-    /// Write serialized explorer preferences to the bound `LocalDocStore`.
-    pub(crate) fn save_local_explorer_prefs(&self, workspace_id: &str, prefs: &str) {
+    pub(crate) fn local_explorer_prefs(&self, workspace_id: &str) -> Option<String> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(connection) = &self.connection
+            && connection.workspace_id == workspace_id
+        {
+            return connection.explorer_prefs();
+        }
+        self.local
+            .as_ref()?
+            .workspaces
+            .store
+            .explorer_prefs(workspace_id)
+    }
+
+    /// Write the explorer preferences to the active workspace binding.
+    pub(crate) fn save_local_explorer_prefs(&self, workspace_id: &str, prefs: &str) -> bool {
+        if self.state.store.is_readonly_sqlite() {
+            return true;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(connection) = &self.connection
+            && connection.workspace_id == workspace_id
+        {
+            return connection.save_explorer_prefs(prefs);
+        }
         if let Some(local) = &self.local {
             local
                 .workspaces
                 .store
                 .set_explorer_prefs(workspace_id, prefs);
         }
+        true
     }
 }
 

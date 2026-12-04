@@ -114,51 +114,49 @@ pub(super) struct Controls {
     pub(super) display_menu: Entity<DisplayMenuState>,
     pub(super) overview: Entity<Destination>,
     pub(super) focus: FocusHandle,
+    pub(super) pinned_add_focus: FocusHandle,
+    pub(super) pinned_menu_focus: FocusHandle,
     pub(super) prompt: Entity<TrashPrompt>,
 }
 
 impl Controls {
+    fn hydrate_prefs(prefs: &mut ExplorerPrefsStore, shell: &DesktopShellView, workspace_id: &str) {
+        prefs.workspace_prefs_with_local(
+            workspace_id,
+            &shell.state.store,
+            shell.explorer_prefs_binding(workspace_id),
+            || shell.local_explorer_prefs(workspace_id),
+            &mut |id, json| shell.save_local_explorer_prefs(id, json),
+        );
+    }
+
     pub(super) fn update_ws_prefs<R>(
         &self,
         app: &mut App,
-        notify: bool,
-        change: impl FnOnce(&mut ExplorerPrefsStore, &str, &DesktopDocStore) -> R,
+        read: impl FnOnce(&mut ExplorerPrefsStore, &str, &DesktopDocStore) -> R,
     ) -> R {
-        let shell = self.shell.clone();
         self.prefs.update(app, |prefs, cx| {
-            let shell_view = shell.read(cx);
-            let store = &shell_view.state.store;
-            let ws = store.active_workspace().id.clone();
-            let local = shell_view.local_explorer_prefs(&ws);
-            let mut save_local = |id: &str, json: &str| {
-                shell_view.save_local_explorer_prefs(id, json);
-            };
-            let _ = prefs.workspace_prefs_with_local(&ws, store, local, &mut save_local);
-            let result = change(prefs, &ws, store);
-            if notify {
-                cx.notify();
-            }
-            result
+            let shell = self.shell.read(cx);
+            let store = &shell.state.store;
+            let workspace_id = &store.active_workspace().id;
+            Self::hydrate_prefs(prefs, shell, workspace_id);
+            read(prefs, workspace_id, store)
         })
     }
 
     fn mutate_ws_prefs(
         &self,
         app: &mut App,
-        change: impl FnOnce(&mut ExplorerPrefsStore, &str, &DesktopDocStore) -> bool,
+        change: impl FnOnce(&mut ExplorerPrefsStore, &str) -> bool,
     ) {
-        let shell = self.shell.clone();
         self.prefs.update(app, |prefs, cx| {
-            let shell_view = shell.read(cx);
-            let store = &shell_view.state.store;
-            let ws = store.active_workspace().id.clone();
-            let local = shell_view.local_explorer_prefs(&ws);
-            let mut save_local = |id: &str, json: &str| {
-                shell_view.save_local_explorer_prefs(id, json);
-            };
-            let _ = prefs.workspace_prefs_with_local(&ws, store, local, &mut save_local);
-            if change(prefs, &ws, store) {
-                prefs.persist_with(&ws, &mut save_local);
+            let shell = self.shell.read(cx);
+            let workspace_id = &shell.state.store.active_workspace().id;
+            Self::hydrate_prefs(prefs, shell, workspace_id);
+            if change(prefs, workspace_id) {
+                prefs.persist_with(workspace_id, &mut |id, json| {
+                    shell.save_local_explorer_prefs(id, json)
+                });
             }
             cx.notify();
         });
@@ -169,8 +167,8 @@ impl Controls {
         scope: ExplorerRouteScope,
         app: &mut App,
     ) -> (ExplorerViewMode, DisplayPreference) {
-        self.update_ws_prefs(app, false, |prefs, ws, store| {
-            let (view, active) = prefs.workspace_prefs(ws, store).active_prefs(scope);
+        self.update_ws_prefs(app, |prefs, ws, _| {
+            let (view, active) = prefs.workspace_prefs(ws).active_prefs(scope);
             (view, active.clone())
         })
     }
@@ -181,8 +179,8 @@ impl Controls {
         app: &mut App,
         change: impl FnOnce(&mut RouteExplorerState),
     ) {
-        self.mutate_ws_prefs(app, |prefs, ws, store| {
-            let ws_prefs = prefs.workspace_prefs(ws, store);
+        self.mutate_ws_prefs(app, |prefs, ws| {
+            let ws_prefs = prefs.workspace_prefs(ws);
             change(ws_prefs.route_state(scope));
             true
         });
@@ -199,8 +197,8 @@ impl Controls {
     }
 
     pub(super) fn set_active_pinned(&self, col_id: Option<String>, app: &mut App) {
-        self.mutate_ws_prefs(app, |prefs, ws, store| {
-            let ws_prefs = prefs.workspace_prefs(ws, store);
+        self.mutate_ws_prefs(app, |prefs, ws| {
+            let ws_prefs = prefs.workspace_prefs(ws);
             if ws_prefs.active_pinned_collection != col_id {
                 ws_prefs.active_pinned_collection = col_id;
                 true
@@ -221,8 +219,8 @@ impl Controls {
                 shell.flush_persistence();
             }
         });
-        self.mutate_ws_prefs(app, |prefs, ws, store| {
-            prefs.workspace_prefs(ws, store).pin_collection(col_id)
+        self.mutate_ws_prefs(app, |prefs, ws| {
+            prefs.workspace_prefs(ws).pin_collection(col_id)
         });
         self.state.update(app, |state, cx| {
             state.popup = None;
@@ -231,15 +229,27 @@ impl Controls {
     }
 
     pub(super) fn unpin_collection(&self, col_id: &str, app: &mut App) {
-        self.shell.update(app, |shell, _| {
-            if shell.state.store.unpin_collection_in_db(col_id) {
+        let removed = self.shell.update(app, |shell, cx| {
+            self.prefs.update(cx, |prefs, cx| {
+                let ws = shell.state.store.active_workspace().id.clone();
+                Self::hydrate_prefs(prefs, shell, &ws);
+                let ws_prefs = prefs.workspace_prefs(&ws);
+                if !ws_prefs
+                    .unpin_collection(col_id, || shell.state.store.unpin_collection_in_db(col_id))
+                {
+                    return false;
+                }
                 shell.flush_persistence();
-            }
+                prefs.persist_with(&ws, &mut |id, json| {
+                    shell.save_local_explorer_prefs(id, json)
+                });
+                cx.notify();
+                true
+            })
         });
-        self.mutate_ws_prefs(app, |prefs, ws, store| {
-            prefs.workspace_prefs(ws, store).unpin_collection(col_id);
-            true
-        });
+        if !removed {
+            return;
+        }
         self.state.update(app, |state, cx| {
             state.leave_selection();
             state.popup = None;
@@ -280,8 +290,8 @@ impl Controls {
             new_id
         });
         if let Some(id) = created_id {
-            self.mutate_ws_prefs(app, |prefs, ws, store| {
-                let ws_prefs = prefs.workspace_prefs(ws, store);
+            self.mutate_ws_prefs(app, |prefs, ws| {
+                let ws_prefs = prefs.workspace_prefs(ws);
                 ws_prefs.pin_collection(&id);
                 ws_prefs.active_pinned_collection = Some(id);
                 true
