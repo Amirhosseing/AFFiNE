@@ -62,6 +62,7 @@ pub(crate) enum BlockReveal {
 /// Interactive GPU UI root view for AFFiNE Web Desktop & Electron shell.
 pub struct DesktopShellView {
     pub state: DesktopAppState,
+    pub(crate) explorer_prefs: ui::Entity<crate::doc_store::ExplorerPrefsStore>,
     editor_host: DesktopEditorHost,
     pending_block: Option<PendingBlockLink>,
     pub(crate) sidebar_rows: SidebarRowIndex,
@@ -100,6 +101,7 @@ impl DesktopShellView {
         };
         Self {
             state,
+            explorer_prefs: Self::new_explorer_prefs(cx),
             editor_host: DesktopEditorHost::new(),
             pending_block: None,
             sidebar_rows: SidebarRowIndex::default(),

@@ -216,6 +216,35 @@ fn compact_all_docs_tab_clears_hidden_collection_filter() {
     }
 }
 
+#[cfg(test)]
+mod route_lifetime {
+    use super::*;
+
+    pub(super) fn open_sync_document(shell: &ExplorerShell) {
+        shell.click("desktop.list.doc.doc-sync");
+        shell.update(|view, _, _| {
+            assert_eq!(
+                view.state.split.active().active_route().doc_id(),
+                Some("doc-sync")
+            );
+        });
+        assert!(!shell.contains("desktop.explorer.grid"));
+    }
+
+    #[test]
+    fn in_memory_grid_preference_survives_opening_a_document() {
+        let shell = ExplorerShell::open(
+            1280,
+            800,
+            DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-03"),
+        );
+        shell.click("desktop.explorer.grid");
+        open_sync_document(&shell);
+        shell.click("desktop.sidebar.all_docs");
+        assert!(shell.bounds("desktop.list.doc.doc-sync").height >= 148.0);
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 const PREFS_SPACE_ID: &str = "ws-affine-desktop";
 
@@ -227,7 +256,11 @@ fn display_preferences_survive_connected_sqlite_reopen_and_skip_read_only() {
     let dir = std::env::temp_dir().join(format!("desktop-explorer-prefs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let executable = std::env::current_exe().expect("desktop test executable");
-    for save_phase in ["save-before-binding", "save-after-binding"] {
+    for save_phase in [
+        "save-before-binding",
+        "save-after-binding",
+        "save-from-document",
+    ] {
         let workspace_dir = dir.join(save_phase);
         for phase in [save_phase, "reopen"] {
             let output = Command::new(&executable)
@@ -339,25 +372,33 @@ async fn sqlite_explorer_prefs_child() {
     };
     let prefs_path = PathBuf::from(store.storage().path()).with_extension("db.explorer-prefs.json");
     let database = checkpointed_database().await;
-    if phase == "save-before-binding" {
+    let from_document = phase == "save-from-document";
+    if phase == "save-before-binding" || from_document {
         configure_display();
         assert!(!prefs_path.exists());
+    }
+    if from_document {
+        route_lifetime::open_sync_document(&shell);
     }
     shell.update(|view, _, cx| {
         view.connect_workspace(Arc::new(Mutex::new(session)), host, NOW_MS, |_| {}, cx)
             .expect("connect workspace");
     });
-    shell.window.request_frame();
+    if !from_document {
+        shell.window.request_frame();
+    }
     if phase == "save-after-binding" {
         configure_display();
     }
-    let saved = std::fs::read_to_string(&prefs_path)
-        .expect("preferences saved after binding and one frame");
+    let saved = std::fs::read_to_string(&prefs_path).expect("preferences saved on binding");
     let saved: serde_json::Value = serde_json::from_str(&saved).expect("saved preference JSON");
     let all_docs = &saved["scopes"]["allDocs"];
     assert_eq!(all_docs["view"], "grid");
     assert_eq!(all_docs["grid"]["groupBy"]["type"], "docPrimaryMode");
     assert_eq!(all_docs["grid"]["showDocPreview"], false);
+    if from_document {
+        shell.click("desktop.sidebar.all_docs");
+    }
     assert!(shell.contains("desktop.explorer.group_header.page"));
     assert!(shell.bounds("desktop.list.doc.doc-sync").height >= 148.0);
     if phase == "reopen" {

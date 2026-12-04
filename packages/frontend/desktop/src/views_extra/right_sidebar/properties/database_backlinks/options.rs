@@ -150,6 +150,7 @@ impl Panel<'_> {
             .bg(palette.bg_elevated)
             .text_size(px(13.0))
             .text_color(palette.text_primary);
+        let first_stop = self.stops.len();
         let epoch = self.sections.read(self.app).query_epoch;
         let search = self.input(
             &format!("{key}.search.{epoch}"),
@@ -161,7 +162,7 @@ impl Panel<'_> {
         let query = search.read(self.app).text().trim().to_owned();
         let search_stop = search.read(self.app).focus_stop();
         menu = menu.child(search);
-        let first_stop = self.stops.len();
+        let mut choices = Vec::new();
         let mut list = div().flex().flex_col().gap(px(2.0));
         let needle = query.to_lowercase();
         let shown: Vec<_> = options
@@ -187,6 +188,7 @@ impl Panel<'_> {
                     palette,
                 ));
             let value = query.clone();
+            choices.push((stop.clone(), None));
             list = list.child(activate(control, stop, move |_, app| {
                 if save(DatabaseCellEdit::CreateOption(value.clone()), app) {
                     sections.update(app, |state, cx| {
@@ -227,14 +229,14 @@ impl Panel<'_> {
                 ))
                 .child(div().flex_1())
                 .children(checked.then(|| icon(icons::DONE, palette.text_primary)));
-            let more = {
+            let (more, more_stop) = {
                 let sections = self.sections.clone();
                 let id = option.id.clone();
                 let (control, stop) = self.control(
                     &format!("{key}.option.{}.more", option.id),
                     Some(icons::MORE_HORIZONTAL),
                 );
-                activate(control.px(px(4.0)), stop, move |_, app| {
+                let button = activate(control.px(px(4.0)), stop.clone(), move |_, app| {
                     sections.update(app, |state, cx| {
                         state.option_menu = if state.option_menu.as_deref() == Some(&id) {
                             None
@@ -243,8 +245,10 @@ impl Panel<'_> {
                         };
                         cx.notify();
                     });
-                })
+                });
+                (button, stop)
             };
+            choices.push((stop.clone(), Some(more_stop)));
             let anchor = anchor.clone();
             let pick = activate(control.flex_1().min_w_0(), stop, move |window, app| {
                 save(edit.clone(), app);
@@ -270,11 +274,15 @@ impl Panel<'_> {
         }
         // `0.27.5` `TagsInlineEditor` scrolls its options in a viewport up to 200 px tall
         // under the fixed search field.
-        let rows = self.stops[first_stop..].to_vec();
+        let rows = self.stops[first_stop + 1..].to_vec();
+        // The properties panel keeps the trigger in view. The picker scrolls its own rows.
+        for stop in &mut self.stops[first_stop..] {
+            stop.bounds = anchor.bounds.clone();
+        }
         menu = menu.child(scroll_menu(
             self.properties.database_key(&format!("{key}.options")),
             list,
-            rows.clone(),
+            rows,
             (px(212.0), px(200.0)),
             self.window,
             self.app,
@@ -299,17 +307,30 @@ impl Panel<'_> {
                         }
                     })
                     .capture_key_down(move |event, window, app| {
-                        // `Down` and `Up` in the search field go to the first and last row,
-                        // before the field reads them as caret moves.
-                        if !search_stop.handle.is_focused(window) {
-                            return;
-                        }
-                        let row = match event.keystroke.key.as_str() {
-                            "down" => rows.first(),
-                            "up" => rows.last(),
-                            _ => None,
+                        let down = match event.keystroke.key.as_str() {
+                            "down" => true,
+                            "up" => false,
+                            _ => return,
                         };
-                        if let Some(row) = row {
+                        let current = choices.iter().position(|(row, more)| {
+                            row.handle.is_focused(window)
+                                || more
+                                    .as_ref()
+                                    .is_some_and(|stop| stop.handle.is_focused(window))
+                        });
+                        let next = match current {
+                            Some(index) if down => choices.get(index + 1).or(choices.first()),
+                            Some(index) => index
+                                .checked_sub(1)
+                                .and_then(|index| choices.get(index))
+                                .or(choices.last()),
+                            None if search_stop.handle.is_focused(window) && down => {
+                                choices.first()
+                            }
+                            None if search_stop.handle.is_focused(window) => choices.last(),
+                            None => return,
+                        };
+                        if let Some((row, _)) = next {
                             row.handle.focus(window, app);
                             window.prevent_default();
                             app.stop_propagation();

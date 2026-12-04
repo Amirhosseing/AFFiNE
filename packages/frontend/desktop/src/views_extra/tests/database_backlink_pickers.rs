@@ -72,6 +72,69 @@ fn database_backlink_option_picker_picks_a_filtered_option_with_down_and_enter()
 }
 
 #[test]
+fn database_backlink_option_picker_arrows_choose_rows_and_tab_reaches_option_actions() {
+    for dialog in [false, true] {
+        for (column, first, second, expected) in [
+            (
+                "col-status",
+                "opt-todo",
+                "opt-done",
+                DatabaseCellValue::Text("opt-done".into()),
+            ),
+            (
+                "col-tags",
+                "opt-rust",
+                "opt-ui",
+                DatabaseCellValue::MultiSelect(vec!["opt-rust".into(), "opt-ui".into()]),
+            ),
+        ] {
+            let (prefix, app) = backlink_shell(dialog);
+            let key = format!("{PARENT}/{DATABASE}/{ROW}");
+            let cell_id = |part: &str| format!("{prefix}.database.{key}.cell.{column}.{part}");
+            let focused = |part: &str| {
+                app.update(|_, window, _| window.frame_snapshot().elements[&cell_id(part)].focused)
+            };
+            app.click(&format!("{prefix}.database.{key}"));
+            app.click(&cell_id("value"));
+            app.click(&cell_id("search.0"));
+            app.key("down");
+            assert!(focused(&format!("option.{first}")), "{prefix} {column}");
+            app.key("down");
+            assert!(focused(&format!("option.{second}")), "{prefix} {column}");
+            app.key("enter");
+            app.update(|shell, _, _| {
+                assert_eq!(cell(&shell.state.store, column), expected, "{prefix}");
+            });
+
+            if !app.contains(&cell_id("picker")) {
+                app.click(&cell_id("value"));
+            }
+            app.click(&cell_id("search.0"));
+            app.key("up");
+            assert!(focused(&format!("option.{second}")), "{prefix} {column}");
+            app.key("up");
+            assert!(focused(&format!("option.{first}")), "{prefix} {column}");
+            app.key("tab");
+            assert!(
+                focused(&format!("option.{first}.more")),
+                "{prefix} {column}"
+            );
+            app.key("shift-tab");
+            assert!(focused(&format!("option.{first}")), "{prefix} {column}");
+            app.key("tab");
+            app.key(if dialog { "enter" } else { "space" });
+            assert!(
+                app.contains(&cell_id(&format!("option.{first}.name"))),
+                "{prefix} {column}"
+            );
+            app.update(|shell, _, _| {
+                assert_eq!(cell(&shell.state.store, column), expected, "{prefix}");
+            });
+        }
+    }
+}
+
+#[test]
 fn database_backlink_option_picker_scrolls_to_and_picks_the_last_of_many_options() {
     let key = format!("{PARENT}/{DATABASE}/{ROW}");
     let prefix = "desktop.header.info";
@@ -111,19 +174,21 @@ fn database_backlink_option_picker_scrolls_to_and_picks_the_last_of_many_options
         );
         let item = format!("{prefix}.database.{key}.cell.col-status.option.{last}");
         assert!(app.bounds(&item).y > bottom, "{width}x{height}");
-        for _ in 0..12 {
-            let rect = app.bounds(&item);
-            if rect.y + rect.height <= bottom {
-                break;
-            }
-            app.scroll(picker.x + picker.width / 2.0, bottom - 24.0, -120.0);
-        }
-        let rect = app.bounds(&item);
-        assert!(
-            rect.y >= picker.y && rect.y + rect.height <= bottom,
-            "{width}x{height}: {rect:?} in {picker:?}"
-        );
-        app.click(&item);
+        app.click(&format!("{prefix}.database.{key}.cell.col-status.search.0"));
+        app.key("up");
+        app.update(|_, window, _| {
+            let frame = window.frame_snapshot();
+            let row = &frame.elements[&item];
+            assert!(row.focused, "{width}x{height}");
+            assert!(
+                row.bounds.y >= row.content_mask.y - 0.5
+                    && row.bounds.bottom() <= row.content_mask.bottom() + 0.5,
+                "{width}x{height}: {:?} in {:?}",
+                row.bounds,
+                row.content_mask
+            );
+        });
+        app.key("enter");
         app.update(|shell, _, _| {
             assert_eq!(
                 cell(&shell.state.store, "col-status"),

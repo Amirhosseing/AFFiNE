@@ -24,14 +24,14 @@ use affine_store::{
 };
 use anyhow::{Context as _, Result, anyhow};
 use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
-use ui::Context;
+use ui::{Context, Entity};
 use ui_tokens::ThemeMode;
 
 use super::{DesktopAppState, DesktopShellView, topbar::SavedTabs};
 use crate::{
     doc_store::{
-        DesktopDocStore, LoadedWorkspace, PendingUpdates, SessionWriter, load_workspace,
-        merge_pending_updates,
+        DesktopDocStore, ExplorerPrefsStore, LoadedWorkspace, PendingUpdates, SessionWriter,
+        load_workspace, merge_pending_updates,
     },
     showcase::SHOWCASE_WORKSPACE_ID,
     split_view::DesktopRoute,
@@ -616,6 +616,7 @@ impl DesktopShellView {
             }),
         });
         self.save_local_workspaces();
+        self.sync_explorer_prefs(cx);
         workspaces
     }
 
@@ -685,6 +686,26 @@ impl DesktopShellView {
         if !unchanged {
             self.save_local_workspaces();
         }
+    }
+
+    pub(super) fn new_explorer_prefs(cx: &mut Context<Self>) -> Entity<ExplorerPrefsStore> {
+        let prefs = ui::AppContext::new(cx, |_| ExplorerPrefsStore::default());
+        cx.observe(&prefs, |_, _, cx| cx.notify()).detach();
+        prefs
+    }
+
+    pub(super) fn sync_explorer_prefs(&self, cx: &mut Context<Self>) {
+        let store = &self.state.store;
+        let workspace_id = &store.active_workspace().id;
+        self.explorer_prefs.update(cx, |prefs, _| {
+            prefs.workspace_prefs_with_local(
+                workspace_id,
+                store,
+                self.explorer_prefs_binding(workspace_id),
+                || self.local_explorer_prefs(workspace_id),
+                &mut |id, json| self.save_local_explorer_prefs(id, json),
+            );
+        });
     }
 
     /// Return the identity of the workspace preference binding without reading it.

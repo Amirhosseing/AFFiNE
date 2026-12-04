@@ -122,12 +122,15 @@ impl DesktopShellView {
         let Some(url) = absolute_cell_url(url, &origin) else {
             return;
         };
-        if let Some(target) = BlockLink::parse(&url)
+        let document_url = cell_document_url(&url);
+        if let Some(target) = document_url.as_deref().and_then(BlockLink::parse)
             && self.open_document_block_link(target, cx)
         {
             return;
         }
-        if let Some((doc_id, mode)) = workspace_doc_of(&url, &origin, &workspace_id)
+        if let Some((doc_id, mode)) = document_url
+            .as_deref()
+            .and_then(|url| workspace_doc_of(url, &origin, &workspace_id))
             && self.state.is_openable_doc(&doc_id)
             && self.state.store.ensure_doc_hydrated(&doc_id) == Ok(true)
         {
@@ -256,9 +259,69 @@ fn absolute_cell_url(url: &str, origin: &str) -> Option<String> {
     (mailto || BlockLink::server_origin(&absolute).is_some()).then_some(absolute)
 }
 
-/// The document and the optional `mode` of a `/workspace/<workspace>/<doc>` URL or a Web
-/// Desktop `?workspace=&doc=` URL at `origin` without block parameters, when it is in
-/// `workspace_id`.
+fn decode_url_part(part: &str) -> Option<String> {
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let escaped = (byte == b'%')
+            .then(|| part.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(value) => {
+                out.push(value);
+                index += 3;
+            }
+            None => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Keep the parameters that identify a document, its mode, or its selection.
+fn cell_document_url(url: &str) -> Option<String> {
+    let url = url.split_once('#').map_or(url, |(head, _)| head);
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let (_, authority) = base.split_once("://")?;
+    let path = &authority[authority.find('/')?..];
+    let desktop = matches!(path, "/desktop/" | "/desktop");
+    if !desktop && !path.starts_with("/workspace/") {
+        return None;
+    }
+    let mut normalized = base.to_owned();
+    let mut separator = '?';
+    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        let Some(key) = decode_url_part(key) else {
+            continue;
+        };
+        let mode;
+        let value = match key.as_str() {
+            "workspace" | "doc" if desktop => value,
+            "blockIds" | "elementIds" if !value.is_empty() => value,
+            "mode" => {
+                mode = decode_url_part(value);
+                match mode.as_deref() {
+                    Some(mode @ ("page" | "edgeless")) => mode,
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        normalized.push(separator);
+        normalized.push_str(&key);
+        normalized.push('=');
+        normalized.push_str(value);
+        separator = '&';
+    }
+    Some(normalized)
+}
+
+/// The document and optional mode of a workspace link at the active workspace origin.
 fn workspace_doc_of(
     url: &str,
     origin: &str,
@@ -270,29 +333,6 @@ fn workspace_doc_of(
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let path = &rest[rest.find('/')?..];
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let decode = |part: &str| {
-        let bytes = part.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut index = 0;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            let escaped = (byte == b'%')
-                .then(|| part.get(index + 1..index + 3))
-                .flatten()
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            match escaped {
-                Some(value) => {
-                    out.push(value);
-                    index += 3;
-                }
-                None => {
-                    out.push(byte);
-                    index += 1;
-                }
-            }
-        }
-        String::from_utf8(out).ok()
-    };
     let desktop = matches!(path, "/desktop/" | "/desktop");
     let (mut workspace, mut doc, mut mode) = (None, None, None);
     if let Some(tail) = path.strip_prefix("/workspace/") {
@@ -300,17 +340,19 @@ fn workspace_doc_of(
         if page.contains('/') {
             return None;
         }
-        (workspace, doc) = (decode(id), decode(page));
+        (workspace, doc) = (decode_url_part(id), decode_url_part(page));
     } else if !desktop {
         return None;
     }
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         match pair.split_once('=')? {
-            ("workspace", value) if desktop => workspace = decode(value),
-            ("doc", value) if desktop => doc = decode(value),
+            ("workspace", value) if desktop => {
+                workspace = decode_url_part(&value.replace('+', " "))
+            }
+            ("doc", value) if desktop => doc = decode_url_part(&value.replace('+', " ")),
             ("mode", "page") => mode = Some(DocViewMode::Page),
             ("mode", "edgeless") => mode = Some(DocViewMode::Edgeless),
-            _ => return None,
+            _ => {}
         }
     }
     let doc = doc.filter(|doc| !doc.is_empty())?;
@@ -358,12 +400,12 @@ mod tests {
             (
                 "/workspace/ws-1/doc-a?mode=slides",
                 "https://app.affine.pro/workspace/ws-1/doc-a?mode=slides",
-                None,
+                Some(("doc-a", None)),
             ),
             (
                 "/workspace/ws-1/doc-a?doc=doc-b",
                 "https://app.affine.pro/workspace/ws-1/doc-a?doc=doc-b",
-                None,
+                Some(("doc-a", None)),
             ),
             (
                 "https://example.org/workspace/ws-1/doc-a",
@@ -383,7 +425,7 @@ mod tests {
             (
                 "https://app.affine.pro/workspace/ws-1/doc-a?blockIds=b",
                 "https://app.affine.pro/workspace/ws-1/doc-a?blockIds=b",
-                None,
+                Some(("doc-a", None)),
             ),
             (
                 "//example.org/workspace/ws-1/doc-a",
@@ -400,7 +442,9 @@ mod tests {
             assert_eq!(absolute.as_deref(), Some(url), "{value}");
             let absolute = absolute.unwrap_or_default();
             assert_eq!(
-                workspace_doc_of(&absolute, ORIGIN, "ws-1"),
+                cell_document_url(&absolute)
+                    .as_deref()
+                    .and_then(|url| workspace_doc_of(url, ORIGIN, "ws-1")),
                 doc.map(|(doc, mode)| (doc.to_owned(), mode)),
                 "{value}"
             );
@@ -414,6 +458,55 @@ mod tests {
             "ftp://example.org/a",
         ] {
             assert_eq!(absolute_cell_url(value, ORIGIN), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn cell_document_links_keep_modes_and_selections_with_extra_parameters() {
+        const ORIGIN: &str = "https://app.affine.pro";
+        for (route, separator) in [
+            ("/workspace/ws-1/doc-a", '?'),
+            ("/desktop/?workspace=ws-1&doc=doc-a", '&'),
+        ] {
+            for (suffix, mode) in [
+                ("#notes".to_owned(), None),
+                (format!("{separator}commentId=c1"), None),
+                (
+                    format!("{separator}mode=edgeless#notes"),
+                    Some(DocViewMode::Edgeless),
+                ),
+            ] {
+                let url = cell_document_url(&format!("{ORIGIN}{route}{suffix}")).unwrap();
+                assert_eq!(
+                    workspace_doc_of(&url, ORIGIN, "ws-1"),
+                    Some(("doc-a".to_owned(), mode))
+                );
+            }
+            for (selection, expected_mode) in [
+                ("blockIds=b&mode=slides", DocViewMode::Page),
+                ("mode=edgeless&elementIds=e", DocViewMode::Edgeless),
+            ] {
+                let url = cell_document_url(&format!(
+                    "{ORIGIN}{route}{separator}{selection}&commentId=c1#notes"
+                ))
+                .unwrap();
+                match BlockLink::parse(&url).unwrap() {
+                    ParsedBlockLink::Page { link, block_ids } => {
+                        assert_eq!(expected_mode, DocViewMode::Page);
+                        assert_eq!(link.doc_id, "doc-a");
+                        assert_eq!(block_ids, ["b"]);
+                    }
+                    ParsedBlockLink::Edgeless {
+                        doc_id,
+                        element_ids,
+                        ..
+                    } => {
+                        assert_eq!(expected_mode, DocViewMode::Edgeless);
+                        assert_eq!(doc_id, "doc-a");
+                        assert_eq!(element_ids, ["e"]);
+                    }
+                }
+            }
         }
     }
 

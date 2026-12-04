@@ -173,6 +173,7 @@ impl DesktopShellView {
                 }
             }),
         });
+        self.sync_explorer_prefs(cx);
         cx.notify();
         Ok(())
     }

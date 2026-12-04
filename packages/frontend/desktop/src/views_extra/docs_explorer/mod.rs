@@ -45,10 +45,7 @@ use super::{
 };
 use crate::{
     DesktopFlexExt as _, DesktopPalette,
-    doc_store::{
-        DesktopDocMeta, ExplorerOrder, ExplorerPrefsStore, ExplorerRouteScope, ExplorerViewMode,
-        PageWidth,
-    },
+    doc_store::{DesktopDocMeta, ExplorerOrder, ExplorerRouteScope, ExplorerViewMode, PageWidth},
     split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
@@ -87,9 +84,7 @@ impl RenderOnce for DocsExplorer {
         let state = window.use_keyed_state(location.key("desktop.explorer.state"), app, |_, _| {
             ExplorerState::default()
         });
-        let prefs_entity = window.use_keyed_state("desktop.explorer.prefs", app, |_, _| {
-            ExplorerPrefsStore::default()
-        });
+        let prefs_entity = self.shell.read(app).explorer_prefs.clone();
         let display_menu = window.use_keyed_state(
             location.key("desktop.explorer.display_menu"),
             app,

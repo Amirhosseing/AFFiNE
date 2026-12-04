@@ -607,7 +607,7 @@ fn database_backlink_link_cells_edit_and_open_only_links_of_the_workspace_origin
     // Document links at the workspace origin, with and without a view mode, and the same
     // paths at another origin. A mode of `None` keeps the mode the document opens in.
     let edgeless = Some(DocViewMode::Edgeless);
-    let cases: [(&str, Option<&str>, Option<DocViewMode>); 8] = [
+    let cases = [
         (
             "https://app.affine.pro/workspace/{ws}/{parent}",
             Some(PARENT),
@@ -623,8 +623,39 @@ fn database_backlink_link_cells_edit_and_open_only_links_of_the_workspace_origin
             Some(PARENT),
             edgeless,
         ),
+        ("/workspace/{ws}/{parent}#notes", Some(PARENT), None),
+        (
+            "/workspace/{ws}/{parent}?mode=edgeless#notes",
+            Some(PARENT),
+            edgeless,
+        ),
+        ("/workspace/{ws}/{parent}?commentId=c1", Some(PARENT), None),
+        (
+            "/desktop/?workspace={ws}&doc={parent}#notes",
+            Some(PARENT),
+            None,
+        ),
+        (
+            "/desktop/?workspace={ws}&doc={parent}&mode=edgeless#notes",
+            Some(PARENT),
+            edgeless,
+        ),
+        (
+            "/desktop/?workspace={ws}&doc={parent}&commentId=c1",
+            Some(PARENT),
+            None,
+        ),
+        (
+            "https://example.org/workspace/{ws}/{parent}?commentId=c1#notes",
+            None,
+            None,
+        ),
         ("/workspace/{ws}/doc-board", Some("doc-board"), None),
-        ("/workspace/{ws}/{parent}?blockIds={db}", Some(PARENT), None),
+        (
+            "/workspace/{ws}/{parent}?blockIds={db}&commentId=c1#notes",
+            Some(PARENT),
+            Some(DocViewMode::Page),
+        ),
         ("https://example.org/workspace/{ws}/{parent}", None, None),
         (
             "https://example.org/workspace/{ws}/{parent}?blockIds={db}",
