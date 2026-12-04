@@ -5,7 +5,7 @@ use std::{
 
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use llm_adapter::{
-  backend::{BackendError, CredentialPlan, DefaultHttpClient},
+  backend::{BackendError, BackendProvider, BackendRequestLayer, CredentialPlan, DefaultHttpClient},
   capability::{AttachmentKind, AttachmentSource},
   core::{CoreContent, ImageInput, ImageRequest},
   router::{ExecutableRequest, ExecutableResponse},
@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use super::{COPILOT_REQUEST_TIMEOUT, RuntimeError, RuntimeResult};
 use crate::{
   llm::{
-    LlmImageRequestContract,
+    LlmImageRequestContract, built_in_prompt_spec,
     byok::{ByokEndpoint, CredentialEnvelopeKey},
     route::{
       AuthorizedProviderProfile, AuthorizedRouteTargets, CatalogSlot, CredentialRef, RouteOperation,
@@ -96,6 +96,39 @@ pub(super) fn request_and_slot(
     with_request_requirements(slot, needs_tools, attachment_kinds, attachment_sources),
     executable,
   ))
+}
+
+pub(super) fn apply_prompt_reasoning_default(
+  request: &mut ExecutableRequest,
+  targets: &AuthorizedRouteTargets,
+  prompt_name: Option<&str>,
+) {
+  let AuthorizedRouteTargets::Managed(managed) = targets else {
+    return;
+  };
+  if managed.target.wire_model() != "gemini-4-hydrogen"
+    || !matches!(
+      (managed.provider, managed.target.request_layer()),
+      (BackendProvider::Gemini, BackendRequestLayer::GeminiApi)
+        | (BackendProvider::GeminiVertex, BackendRequestLayer::GeminiVertex)
+    )
+  {
+    return;
+  }
+  let reasoning = match request {
+    ExecutableRequest::Chat(request) => &mut request.reasoning,
+    ExecutableRequest::Structured(request) => &mut request.reasoning,
+    _ => return,
+  };
+  if reasoning.is_none()
+    && prompt_name
+      .and_then(built_in_prompt_spec)
+      .and_then(|prompt| prompt.config.as_ref())
+      .and_then(|config| config["reasoningEffort"].as_str())
+      == Some("low")
+  {
+    *reasoning = Some(serde_json::json!({ "effort": "low" }));
+  }
 }
 
 pub(super) fn execute(
@@ -426,6 +459,153 @@ mod tests {
 
   use super::*;
   use crate::llm::route::slot;
+
+  #[test]
+  fn prompt_reasoning_defaults_use_only_resolved_managed_gemini_and_preserve_explicit_effort() {
+    use llm_adapter::{
+      backend::{HttpRequest, HttpResponse},
+      router::dispatch_prepared_route,
+      target::{BackendOperation, EgressPolicy},
+    };
+
+    struct CaptureBody(std::cell::RefCell<Option<serde_json::Value>>);
+    impl llm_adapter::backend::BackendHttpClient for CaptureBody {
+      fn post_json(&self, request: HttpRequest) -> Result<HttpResponse, BackendError> {
+        *self.0.borrow_mut() = request.body.as_json().cloned();
+        Ok(HttpResponse {
+          status: 400,
+          body: json!({"error": "fixture"}),
+        })
+      }
+
+      fn post_sse(
+        &self,
+        _: HttpRequest,
+        _: &mut dyn FnMut(&str) -> Result<(), BackendError>,
+      ) -> Result<(), BackendError> {
+        unreachable!("non-streaming fixture");
+      }
+    }
+
+    let gemini = "gemini-4-hydrogen";
+    let edit = "Translate to";
+    let cases = [
+      (Some(BackendRequestLayer::GeminiApi), gemini, edit, None, Some("low")),
+      (Some(BackendRequestLayer::GeminiVertex), gemini, edit, None, Some("low")),
+      (
+        Some(BackendRequestLayer::GeminiApi),
+        gemini,
+        edit,
+        Some("medium"),
+        Some("medium"),
+      ),
+      (
+        Some(BackendRequestLayer::GeminiApi),
+        gemini,
+        "Continue writing",
+        None,
+        None,
+      ),
+      (
+        Some(BackendRequestLayer::GeminiApi),
+        gemini,
+        "Chat With AFFiNE AI",
+        None,
+        None,
+      ),
+      (
+        Some(BackendRequestLayer::GeminiApi),
+        "gemini-2.0-flash",
+        edit,
+        None,
+        None,
+      ),
+      (
+        Some(BackendRequestLayer::Anthropic),
+        "claude-sonnet-5-5",
+        edit,
+        None,
+        None,
+      ),
+      (Some(BackendRequestLayer::ChatCompletions), gemini, edit, None, None),
+      (
+        Some(BackendRequestLayer::ChatCompletions),
+        "gpt-4o-mini",
+        edit,
+        None,
+        None,
+      ),
+      (None, gemini, edit, None, None),
+      (None, gemini, edit, Some("medium"), Some("medium")),
+    ];
+
+    for (layer, model, prompt, explicit, expected) in cases {
+      let targets = if let Some(layer) = layer {
+        AuthorizedRouteTargets::Managed(crate::llm::route::ResolvedManagedTarget {
+          profile_id: "fixture".into(),
+          provider: match layer {
+            BackendRequestLayer::GeminiApi => BackendProvider::Gemini,
+            BackendRequestLayer::GeminiVertex => BackendProvider::GeminiVertex,
+            BackendRequestLayer::Anthropic => BackendProvider::Anthropic,
+            _ => BackendProvider::OpenAi,
+          },
+          target: prepare_backend_target(
+            layer,
+            BackendOperation::Chat,
+            model.into(),
+            "https://provider.example.com",
+            None,
+            EgressPolicy::PublicOnly,
+          )
+          .unwrap(),
+          capabilities: Vec::new(),
+          credential_plan: Arc::new(CredentialPlan::Field { field: "apiKey".into() }),
+          credential_config: Arc::new(json!({})),
+        })
+      } else {
+        AuthorizedRouteTargets::Byok(Vec::new())
+      };
+      let (_, mut request) = request_and_slot(
+        slot("chat.default").unwrap(),
+        json!({
+          "model": "route-selected",
+          "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+          "reasoning": explicit.map(|effort| json!({"effort": effort})),
+        }),
+      )
+      .unwrap();
+      apply_prompt_reasoning_default(&mut request, &targets, Some(prompt));
+      let ExecutableRequest::Chat(chat) = &request else {
+        panic!("expected chat request");
+      };
+      assert_eq!(
+        chat
+          .reasoning
+          .as_ref()
+          .and_then(|reasoning| reasoning["effort"].as_str()),
+        expected,
+        "{layer:?} {model} {prompt}"
+      );
+
+      if let AuthorizedRouteTargets::Managed(managed) = targets {
+        let client = CaptureBody(Default::default());
+        let route = managed
+          .target
+          .bind(BackendCredential::new("fixture".into()), request)
+          .unwrap();
+        assert!(dispatch_prepared_route(&client, &route).is_err());
+        let body = client.0.into_inner().expect("upstream request body");
+        assert_eq!(
+          body
+            .pointer("/generationConfig/thinkingConfig/thinkingLevel")
+            .and_then(serde_json::Value::as_str),
+          expected
+        );
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
+      }
+    }
+  }
 
   #[tokio::test]
   async fn dispatch_keeps_managed_and_byok_targets_and_credentials_bound() {

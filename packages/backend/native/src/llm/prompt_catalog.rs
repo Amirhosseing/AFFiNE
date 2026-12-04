@@ -463,6 +463,49 @@ mod tests {
   use super::*;
 
   #[test]
+  fn gemini_actions_and_chat_use_the_expected_prompt_reasoning_defaults() {
+    let cases = [
+      ("Improve writing for it", Some("low")),
+      ("Fix spelling for it", Some("low")),
+      ("Translate to", Some("low")),
+      ("Change tone to", Some("low")),
+      ("Make it shorter", Some("low")),
+      ("Create headings", Some("low")),
+      ("Generate a caption", Some("low")),
+      ("Write a twitter about this", Some("low")),
+      ("Explain this image", None),
+      ("Explain this code", None),
+      ("Write a poem about this", None),
+      ("Write outline", None),
+      ("Brainstorm ideas about this", None),
+      ("Make it longer", None),
+      ("Continue writing", None),
+      ("Chat With AFFiNE AI", None),
+    ];
+    for (name, expected) in cases {
+      let prompt = built_in_prompt(name).expect(name);
+      assert_eq!(
+        prompt
+          .config
+          .as_ref()
+          .and_then(|config| config["reasoningEffort"].as_str()),
+        expected,
+        "{name}"
+      );
+    }
+    assert_eq!(
+      built_in_prompt_specs()
+        .iter()
+        .filter(|spec| spec
+          .config
+          .as_ref()
+          .is_some_and(|config| config.get("reasoningEffort").is_some()))
+        .count(),
+      8
+    );
+  }
+
+  #[test]
   fn should_load_prompt_catalog() {
     let prompt = built_in_prompt("Translate to").expect("translate prompt");
     let user_message = prompt

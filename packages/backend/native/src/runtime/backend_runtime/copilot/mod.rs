@@ -267,12 +267,12 @@ impl BackendRuntime {
       request,
     } = input;
     let base_slot = route::slot(&slot).ok_or_else(|| RuntimeError::invalid_input("unknown copilot route slot"))?;
-    let (slot, request) = dispatch::request_and_slot(base_slot, request)?;
+    let (slot, mut request) = dispatch::request_and_slot(base_slot, request)?;
     let authorized = self
       .authorize_copilot_route(
         CopilotRouteCheckInput {
           slot: slot.id.to_string(),
-          built_in_route_id,
+          built_in_route_id: built_in_route_id.clone(),
           workspace_id,
           user_id,
           local_lease_id,
@@ -283,6 +283,7 @@ impl BackendRuntime {
         slot,
       )
       .await?;
+    dispatch::apply_prompt_reasoning_default(&mut request, &authorized.targets, built_in_route_id.as_deref());
     let managed_credential = resolve_managed_credential(&authorized.targets, &self.managed_token_providers).await?;
     Ok((
       authorized.config,

@@ -41,7 +41,7 @@ pub(crate) use ffi::{
 };
 pub(crate) use prompt_catalog::{
   BuiltInManagedTargetTier, BuiltInRouteOptions, built_in_managed_operations, built_in_managed_target,
-  llm_get_built_in_route_options,
+  built_in_prompt_spec, llm_get_built_in_route_options,
 };
 pub use route::{
   CopilotAccessProjection, CopilotExecuteInput, CopilotManagedTier, CopilotRouteCheckInput, CopilotTargetOverrideInput,
