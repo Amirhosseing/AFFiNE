@@ -133,18 +133,7 @@ impl DesktopShellView {
     ) {
         let key = event.keystroke.key.as_str();
         if self.header_overlay.is_some() {
-            if self.header_focus.contains_focused(window, cx)
-                && !self.header_focus.is_focused(window)
-            {
-                return;
-            }
-            if key == "escape" {
-                self.close_header_overlay(window, cx);
-            } else if key == "tab" || key == "enter" || key == "space" {
-                return;
-            }
-            window.prevent_default();
-            cx.stop_propagation();
+            self.capture_header_overlay_key(event, window, cx);
         } else if self.title_edit.is_some() {
             if matches!(key, "escape" | "enter") && !self.title_is_composing(cx) {
                 self.finish_title_edit(key == "enter", cx);

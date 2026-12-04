@@ -59,6 +59,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod prompts;
+mod tab_focus;
 
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
@@ -2454,17 +2455,6 @@ impl Window {
         }
         self.focus = None;
         self.refresh();
-    }
-
-    /// Move focus to next tab stop.
-    pub fn focus_next(&mut self, cx: &mut App) {
-        if !self.focus_enabled {
-            return;
-        }
-
-        if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
-        }
     }
 
     /// Accessor for the text system.

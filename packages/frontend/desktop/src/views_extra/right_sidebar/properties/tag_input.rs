@@ -7,13 +7,16 @@ use blocksuite_editor::{
     scroll::{ScrollAxis, wheel_delta},
 };
 use ui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
-    Render, ScrollEvent, ShapedLine, Styled, TextAlign, TextRun, UTF16Selection, WeakEntity,
-    Window, canvas, div, fill, point, px, size,
+    App, AppContext as _, Bounds, ClipboardItem, Context, Div, ElementInputHandler, Entity,
+    EntityInputHandler, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Pixels, Point, Render, ScrollEvent, ShapedLine, Stateful, StatefulInteractiveElement, Styled,
+    TextAlign, TextRun, UTF16Selection, WeakEntity, Window, canvas, div, fill, point, px, size,
 };
 
-use super::{PropertiesLocation, PropertiesScrollState, TagEdit, Tags, apply_tag_edit};
+use super::{
+    Properties, PropertiesLocation, PropertiesScrollState, PropertyFocusStop, TagEdit, Tags,
+    apply_tag_edit, button,
+};
 use crate::{DesktopPalette, doc_store::DesktopDocStore, workbench::DesktopShellView};
 
 const PLACEHOLDER: &str = "Search or create tag…";
@@ -27,18 +30,12 @@ const TAG_LIST_MAX_HEIGHT: f32 = 200.0;
 pub(super) enum TagOption {
     /// Creates a tag with this name and adds it to the document.
     Create(String),
-    /// Adds this existing tag to the document.
+    /// Toggles this workspace tag on the document.
     Existing(String),
 }
 
-/// Rows of the picker for `query`, as in Web `tags-editor.tsx`: the tags that are not on the
-/// document and whose name contains the trimmed query (case-insensitive), after a `Create` row
-/// when no workspace tag has exactly that name.
-pub(super) fn tag_options(
-    store: &DesktopDocStore,
-    attached: &[String],
-    query: &str,
-) -> Vec<TagOption> {
+/// Show matching workspace tags. Offer Create when there is no exact match.
+pub(super) fn tag_options(store: &DesktopDocStore, query: &str) -> Vec<TagOption> {
     let query = query.trim();
     let needle = query.to_lowercase();
     let mut exact = false;
@@ -46,7 +43,7 @@ pub(super) fn tag_options(
     for (tag, _, _) in store.all_tags_with_counts() {
         let label = store.tag_label(&tag);
         exact |= label == query;
-        if !attached.contains(&tag) && label.to_lowercase().contains(&needle) {
+        if label.to_lowercase().contains(&needle) {
             options.push(TagOption::Existing(tag));
         }
     }
@@ -58,11 +55,11 @@ pub(super) fn tag_options(
 
 pub(super) struct TagInput {
     buffer: Utf16ImeBuffer,
-    focus: FocusHandle,
+    pub(super) focus: PropertyFocusStop,
     focus_on_mount: bool,
     bounds: Option<Bounds<Pixels>>,
     /// Picker row that `Enter` takes.
-    pub(super) highlighted: Option<usize>,
+    highlighted: Option<usize>,
     focused_tag: Option<usize>,
     list_offset: f32,
     shell: Entity<DesktopShellView>,
@@ -73,9 +70,78 @@ pub(super) struct TagInput {
     location: PropertiesLocation,
 }
 
+impl Properties {
+    pub(super) fn add_tag_button(
+        &self,
+        picker: &Entity<Tags>,
+        scroll: &Entity<PropertiesScrollState>,
+        window: &Window,
+        app: &App,
+    ) -> Stateful<Div> {
+        let is_closed = picker.read(app).input.is_none();
+        let picker = picker.clone();
+        let stop = &scroll.read(app).add_tag;
+        let focus = stop.handle.clone();
+        let weak_scroll = scroll.downgrade();
+        let shell = self.shell.clone();
+        let (doc, workspace) = (self.doc.clone(), self.workspace.clone());
+        let location = self.location.clone();
+        let id = match location {
+            PropertiesLocation::Inspector => "desktop.inspector.tag.add",
+            PropertiesLocation::PageInformation(_) => "desktop.header.info.tag.add",
+        };
+        let toggle = move |window: &mut Window, app: &mut App| {
+            let input = if picker.read(app).input.is_none() {
+                let weak_picker = picker.downgrade();
+                Some(app.new(|app| {
+                    TagInput::new(
+                        PropertyFocusStop::new(app),
+                        shell.clone(),
+                        weak_picker,
+                        weak_scroll.clone(),
+                        doc.clone(),
+                        workspace.clone(),
+                        location.clone(),
+                    )
+                }))
+            } else {
+                focus.focus(window, app);
+                None
+            };
+            picker.update(app, |picker, cx| {
+                picker.input = input;
+                picker.error = false;
+                cx.notify();
+            });
+        };
+        let click = toggle.clone();
+        let palette = self.palette;
+        button(id, "Add tag", palette, true)
+            .snapshot(id, Some(self.location.parent_snapshot()))
+            .snapshot_focused(stop.handle.is_focused(window))
+            .track_focus(&stop.handle.clone().tab_stop(is_closed))
+            .tab_stop(is_closed)
+            .relative()
+            .border(px(PropertyFocusStop::BORDER_WIDTH))
+            .border_color(ui::transparent_black())
+            .focus_visible(move |style| style.border_color(palette.text_primary))
+            .child(stop.measure())
+            .on_click(move |_, window, app| click(window, app))
+            .on_key_down(move |event, window, app| {
+                let key = &event.keystroke;
+                if matches!(key.key.as_str(), "enter" | "space" | " ") && !key.modifiers.modified()
+                {
+                    toggle(window, app);
+                    window.prevent_default();
+                    app.stop_propagation();
+                }
+            })
+    }
+}
+
 impl TagInput {
     pub(super) fn new(
-        focus: FocusHandle,
+        focus: PropertyFocusStop,
         shell: Entity<DesktopShellView>,
         picker: WeakEntity<Tags>,
         scroll: WeakEntity<PropertiesScrollState>,
@@ -109,32 +175,45 @@ impl TagInput {
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut ui::App) {
-        self.focus.focus(window, cx);
+        self.focus.handle.focus(window, cx);
     }
 
-    pub(super) fn clear(&mut self, window: &Window) {
+    fn clear(&mut self, window: &Window) {
         self.buffer = Utf16ImeBuffer::new(String::new(), false);
         self.highlighted = None;
         self.focused_tag = None;
         self.list_offset = 0.0;
-        window.notify_text_input_changed(&self.focus);
-        window.notify_text_selection_changed(&self.focus);
+        window.notify_text_input_changed(&self.focus.handle);
+        window.notify_text_selection_changed(&self.focus.handle);
     }
 
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.highlighted = (!self.buffer.text().trim().is_empty()).then_some(0);
         self.focused_tag = None;
-        self.list_offset = 0.0;
-        if let Some(index) = self.highlighted {
-            self.reveal_highlighted_in_outer(index, cx);
+        if self.highlighted.is_some() {
+            let count = self.options(cx).len();
+            if let Some(index) = self.effective_highlighted(count) {
+                self.reveal_candidate(index, count, cx);
+            } else {
+                self.list_offset = 0.0;
+            }
+        } else {
+            self.list_offset = 0.0;
         }
-        window.notify_text_input_changed(&self.focus);
-        window.notify_text_selection_changed(&self.focus);
+        window.notify_text_input_changed(&self.focus.handle);
+        window.notify_text_selection_changed(&self.focus.handle);
         cx.notify();
         self.notify_picker(cx);
     }
 
-    fn reveal_highlighted_in_outer(&self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn effective_highlighted(&self, count: usize) -> Option<usize> {
+        let last = count.checked_sub(1)?;
+        self.highlighted.map(|index| index.min(last))
+    }
+
+    fn reveal_candidate(&mut self, index: usize, count: usize, cx: &mut Context<Self>) {
+        let (offset, height) = self.list_viewport(count);
+        let top = index as f32 * TAG_ROW_STRIDE;
+        self.list_offset = offset.max(top + TAG_ROW_HEIGHT - height).min(top);
         let row_top_in_list = index as f32 * TAG_ROW_STRIDE - self.list_offset;
         if let Some(scroll) = self.scroll.upgrade() {
             scroll.update(cx, |state, cx| {
@@ -153,13 +232,12 @@ impl TagInput {
 
     fn options(&self, cx: &Context<Self>) -> Vec<TagOption> {
         let store = &self.shell.read(cx).state.store;
-        store.get_doc(&self.doc).map_or_else(Vec::new, |entry| {
-            tag_options(store, &entry.meta.tags, self.buffer.text())
-        })
+        tag_options(store, self.query())
     }
 
     pub(super) fn focused_tag(&self, window: &Window) -> Option<usize> {
-        self.focused_tag.filter(|_| self.focus.is_focused(window))
+        self.focused_tag
+            .filter(|_| self.focus.handle.is_focused(window))
     }
 
     pub(super) fn list_viewport(&self, count: usize) -> (f32, f32) {
@@ -189,6 +267,20 @@ impl TagInput {
         self.shell.update(cx, |shell, cx| {
             apply_tag_edit(shell, &self.picker, &self.doc, &self.workspace, edit, cx);
         });
+    }
+
+    pub(super) fn highlight(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.highlighted != Some(index) || self.focused_tag.is_some() {
+            self.highlighted = Some(index);
+            self.focused_tag = None;
+            self.notify_picker(cx);
+        }
+    }
+
+    pub(super) fn select(&mut self, option: TagOption, window: &Window, cx: &mut Context<Self>) {
+        self.edit_tag(TagEdit::Select(option), cx);
+        self.clear(window);
+        cx.notify();
     }
 
     fn attached_tag_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
@@ -256,31 +348,27 @@ impl TagInput {
             "up" | "down" => {
                 let count = self.options(cx).len();
                 self.focused_tag = None;
-                self.highlighted = count
-                    .checked_sub(1)
-                    .map(|last| match (self.highlighted, key) {
-                        (None, _) => 0,
-                        (Some(index), "up") => index.min(last).saturating_sub(1),
-                        (Some(index), _) => (index.min(last) + 1).min(last),
-                    });
-                if let Some(index) = self.highlighted {
-                    let (offset, height) = self.list_viewport(count);
-                    let top = index as f32 * TAG_ROW_STRIDE;
-                    let bottom = top + TAG_ROW_HEIGHT;
-                    self.list_offset = offset.max(bottom - height).min(top);
-                    self.reveal_highlighted_in_outer(index, cx);
+                let current = self.effective_highlighted(count);
+                self.highlighted = count.checked_sub(1).map(|last| match (current, key) {
+                    (None, _) => 0,
+                    (Some(index), "up") => index.saturating_sub(1),
+                    (Some(index), _) => (index + 1).min(last),
+                });
+                if let Some(index) = self.effective_highlighted(count) {
+                    self.reveal_candidate(index, count, cx);
                 }
                 cx.notify();
                 self.notify_picker(cx);
             }
             "enter" => {
-                if let Some(option) = self
-                    .highlighted
-                    .and_then(|index| self.options(cx).into_iter().nth(index))
-                {
-                    self.edit_tag(TagEdit::Add(option), cx);
-                    self.clear(window);
-                    cx.notify();
+                if self.highlighted.is_some() {
+                    let options = self.options(cx);
+                    if let Some(option) = self
+                        .effective_highlighted(options.len())
+                        .and_then(|index| options.into_iter().nth(index))
+                    {
+                        self.select(option, window, cx);
+                    }
                 }
             }
             "c" | "x" if command => {
@@ -400,7 +488,7 @@ impl Render for TagInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Set focus after the shell renders the dialog focus scope.
         if std::mem::take(&mut self.focus_on_mount) {
-            self.focus.focus(window, cx);
+            self.focus.handle.focus(window, cx);
             window.request_virtual_keyboard();
         }
         let id = match self.location {
@@ -411,17 +499,20 @@ impl Render for TagInput {
         let marked = self.buffer.marked_range();
         let entity = cx.entity();
         let layout_entity = entity.clone();
-        let focus = self.focus.clone();
+        let focus = self.focus.handle.clone();
         let palette = self.palette(cx);
         div()
             .id(id)
             .snapshot(id, Some(self.location.parent_snapshot()))
-            .track_focus(&self.focus)
+            .snapshot_focused(self.focus.handle.is_focused(window))
+            .track_focus(&self.focus.handle)
+            .tab_stop(true)
+            .child(self.focus.measure())
             .relative()
             .w_full()
             .h(px(28.0))
             .rounded(px(6.0))
-            .border_1()
+            .border(px(PropertyFocusStop::BORDER_WIDTH))
             .border_color(palette.border)
             .bg(palette.bg_canvas)
             .cursor(ui::CursorStyle::IBeam)
@@ -481,7 +572,7 @@ impl Render for TagInput {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &ui::MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
+                    this.focus(window, cx);
                     if this.focused_tag.take().is_some() {
                         this.notify_picker(cx);
                     }
@@ -492,7 +583,7 @@ impl Render for TagInput {
                             .index_at_x(event.position.x);
                         this.buffer.unmark();
                         this.buffer.move_caret(index, event.modifiers.shift);
-                        window.notify_text_selection_changed(&this.focus);
+                        window.notify_text_selection_changed(&this.focus.handle);
                         cx.notify();
                     }
                     window.request_virtual_keyboard();

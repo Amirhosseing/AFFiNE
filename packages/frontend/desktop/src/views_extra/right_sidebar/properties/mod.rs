@@ -1,13 +1,13 @@
 mod links;
 mod tag_input;
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement,
+    App, Context, Div, ElementId, Entity, EntityId, FocusHandle, Global, InteractiveElement,
     IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, canvas, div, px,
+    WeakEntity, Window, canvas, div, px, svg,
 };
 use ui_kit::VirtualList;
 
@@ -18,7 +18,7 @@ use crate::{
     DesktopFlexExt, DesktopPalette, settings_modal::page_width_picker, state::DesktopAppState,
     workbench::DesktopShellView,
 };
-use links::backlinks_height;
+use links::{LinkSection, backlinks_height};
 use tag_input::{TAG_ROW_GAP, TAG_ROW_HEIGHT, TAG_ROW_STRIDE, TagInput, TagOption, tag_options};
 
 #[derive(Clone)]
@@ -123,7 +123,7 @@ struct Tags {
 }
 
 enum TagEdit {
-    Add(TagOption),
+    Select(TagOption),
     Remove(String),
 }
 
@@ -139,8 +139,15 @@ fn apply_tag_edit(
         return;
     }
     let success = match edit {
-        TagEdit::Add(TagOption::Existing(tag)) => update_tag(&mut shell.state, doc, &tag, true),
-        TagEdit::Add(TagOption::Create(name)) => create_doc_tag(&mut shell.state, doc, &name),
+        TagEdit::Select(TagOption::Existing(tag)) => {
+            let add = shell
+                .state
+                .store
+                .get_doc(doc)
+                .is_some_and(|entry| !entry.meta.tags.contains(&tag));
+            update_tag(&mut shell.state, doc, &tag, add)
+        }
+        TagEdit::Select(TagOption::Create(name)) => create_doc_tag(&mut shell.state, doc, &name),
         TagEdit::Remove(tag) => update_tag(&mut shell.state, doc, &tag, false),
     };
     if let Some(picker) = picker.upgrade() {
@@ -168,9 +175,94 @@ fn create_doc_tag(state: &mut DesktopAppState, doc: &str, name: &str) -> bool {
     created.is_some_and(|id| update_tag(state, doc, &id, true))
 }
 
+#[derive(Clone)]
+struct PropertyFocusStop {
+    handle: FocusHandle,
+    bounds: Rc<Cell<(f32, f32)>>,
+}
+
+impl PropertyFocusStop {
+    const BORDER_WIDTH: f32 = 1.0;
+
+    fn new(app: &App) -> Self {
+        Self {
+            handle: app.focus_handle().tab_stop(true),
+            bounds: Rc::default(),
+        }
+    }
+
+    fn measure(&self) -> impl IntoElement + use<> {
+        let position = self.bounds.clone();
+        canvas(
+            move |bounds, _, _| position.set((bounds.origin.y.into(), bounds.size.height.into())),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        // The probe starts inside the control border. Measure its outer edges.
+        .top(px(-Self::BORDER_WIDTH))
+        .bottom(px(-Self::BORDER_WIDTH))
+    }
+}
+
+struct MountedProperties {
+    scroll: WeakEntity<PropertiesScrollState>,
+    stops: Vec<PropertyFocusStop>,
+}
+
 #[derive(Default)]
+struct PropertiesFocus(HashMap<(EntityId, bool), MountedProperties>);
+
+impl Global for PropertiesFocus {}
+
+impl DesktopShellView {
+    pub(crate) fn move_properties_focus(
+        &self,
+        anchor: &FocusHandle,
+        dialog: bool,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !cx.has_global::<PropertiesFocus>() {
+            return false;
+        }
+        let Some(properties) = cx
+            .global::<PropertiesFocus>()
+            .0
+            .get(&(cx.entity_id(), dialog))
+        else {
+            return false;
+        };
+        let stops = &properties.stops;
+        // Check the current frame so a closed dialog cannot keep its old stops.
+        if stops.is_empty() || !anchor.contains(&stops[0].handle, window) {
+            return false;
+        }
+        let current = dialog
+            .then(|| stops.iter().position(|stop| stop.handle.is_focused(window)))
+            .flatten();
+        let target = match (current, reverse) {
+            (Some(index), false) => stops.get(index + 1),
+            (Some(index), true) => index.checked_sub(1).and_then(|index| stops.get(index)),
+            (None, false) => stops.first(),
+            (None, true) => stops.last(),
+        };
+        target
+            .map_or(anchor, |stop| &stop.handle)
+            .clone()
+            .focus(window, cx);
+        true
+    }
+}
+
 pub(super) struct PropertiesScrollState {
     pub(super) offset: f32,
+    focused_stop: Cell<Option<FocusHandle>>,
+    content_y: Rc<Cell<f32>>,
+    add_tag: PropertyFocusStop,
+    outgoing: LinkSection,
+    backlinks: LinkSection,
     pub(super) viewport_height: Rc<Cell<Option<f32>>>,
     pub(super) max_offset: Rc<Cell<Option<f32>>>,
     pub(super) tag_list_top: Rc<Cell<Option<f32>>>,
@@ -179,31 +271,42 @@ pub(super) struct PropertiesScrollState {
 }
 
 impl PropertiesScrollState {
+    fn new(app: &App) -> Self {
+        Self {
+            offset: 0.0,
+            focused_stop: Cell::default(),
+            content_y: Rc::default(),
+            add_tag: PropertyFocusStop::new(app),
+            outgoing: LinkSection::new(app),
+            backlinks: LinkSection::new(app),
+            viewport_height: Rc::default(),
+            max_offset: Rc::default(),
+            tag_list_top: Rc::default(),
+            backlinks_top: Rc::default(),
+            non_backlinks_height: Rc::default(),
+        }
+    }
+
     pub(super) fn reveal_tag_row(&mut self, row_top_in_list: f32, row_height: f32) -> bool {
-        let (Some(list_top), Some(viewport_height)) =
-            (self.tag_list_top.get(), self.viewport_height.get())
-        else {
+        let Some(top) = self.tag_list_top.get() else {
             return false;
         };
-        if viewport_height <= 0.0 {
+        let target = self.offset_to_reveal(self.offset, top + row_top_in_list, row_height);
+        if (self.offset - target).abs() <= 0.01 {
             return false;
         }
-        let row_top = list_top + row_top_in_list;
-        let row_bottom = row_top + row_height;
-        let mut target = self
-            .offset
-            .max(row_bottom - viewport_height)
-            .min(row_top)
-            .max(0.0);
-        if let Some(limit) = self.max_offset.get() {
-            target = target.min(limit);
-        }
-        if (self.offset - target).abs() > 0.01 {
-            self.offset = target;
-            true
-        } else {
-            false
-        }
+        self.offset = target;
+        true
+    }
+
+    fn offset_to_reveal(&self, offset: f32, top: f32, height: f32) -> f32 {
+        let Some(viewport) = self.viewport_height.get().filter(|height| *height > 0.0) else {
+            return offset;
+        };
+        let target = offset.max(top + height - viewport).min(top).max(0.0);
+        self.max_offset
+            .get()
+            .map_or(target, |limit| target.min(limit))
     }
 }
 
@@ -225,7 +328,7 @@ impl RenderOnce for Properties {
                 ui::hash(&(&self.workspace, &self.doc, parent_snapshot)),
             ),
             app,
-            |_, _| PropertiesScrollState::default(),
+            |_, cx| PropertiesScrollState::new(cx),
         );
         let palette = self.palette;
         let state_ref = self.shell.read(app);
@@ -286,57 +389,25 @@ impl RenderOnce for Properties {
                 chip
             });
         }
+        let scroll_read = scroll.read(app);
         if writable {
-            let picker = picker.clone();
-            let scroll = scroll.downgrade();
-            let shell = self.shell.clone();
-            let (doc, workspace) = (self.doc.clone(), self.workspace.clone());
-            let location = self.location.clone();
-            let add = match location {
-                PropertiesLocation::Inspector => "desktop.inspector.tag.add",
-                PropertiesLocation::PageInformation(_) => "desktop.header.info.tag.add",
-            };
-            tags = tags.child(
-                button(add, "Add tag", palette, true)
-                    .snapshot(add, parent_snapshot)
-                    .on_click(move |_, window, app| {
-                        let input = if picker.read(app).input.is_none() {
-                            let weak = picker.downgrade();
-                            let focus = app.focus_handle();
-                            Some(app.new(|_| {
-                                TagInput::new(
-                                    focus,
-                                    shell.clone(),
-                                    weak,
-                                    scroll.clone(),
-                                    doc.clone(),
-                                    workspace.clone(),
-                                    location.clone(),
-                                )
-                            }))
-                        } else {
-                            location.restore_focus(window, app);
-                            None
-                        };
-                        picker.update(app, |picker, cx| {
-                            picker.input = input;
-                            picker.error = false;
-                            cx.notify();
-                        });
-                    }),
-            );
+            tags = tags.child(self.add_tag_button(&picker, &scroll, window, app));
         }
         if meta.tags.is_empty() && !writable {
             tags = tags.child(div().text_color(palette.text_muted).child("Empty"));
         }
-        let outgoing = meta
+        let outgoing: Vec<_> = meta
             .outgoing_refs
             .iter()
-            .filter_map(|id| store.get_doc(id).map(|entry| &entry.meta));
+            .filter_map(|id| store.get_doc(id).map(|entry| &entry.meta))
+            .filter(|doc| !doc.trashed)
+            .collect();
         let backlinks = store.backlinks_for(&self.doc);
-        let backlinks_height = backlinks_height(backlinks.len());
-
-        let scroll_read = scroll.read(app);
+        let backlinks_height = if scroll_read.backlinks.collapsed {
+            0.0
+        } else {
+            backlinks_height(backlinks.len())
+        };
         let raw_offset = scroll_read.offset;
         let measured_viewport = scroll_read.viewport_height.get();
         let measured_backlinks_top = scroll_read.backlinks_top.get();
@@ -344,13 +415,39 @@ impl RenderOnce for Properties {
         let viewport_cell = Rc::clone(&scroll_read.viewport_height);
         let max_offset_cell = Rc::clone(&scroll_read.max_offset);
         let tag_list_top_cell = Rc::clone(&scroll_read.tag_list_top);
-        let backlinks_top_cell = Rc::clone(&scroll_read.backlinks_top);
         let non_backlinks_cell = Rc::clone(&scroll_read.non_backlinks_height);
+        let content_y = Rc::clone(&scroll_read.content_y);
 
+        let state = picker.read(app);
+        let input = state.input.as_ref().filter(|_| writable);
+        let mut stops = Vec::with_capacity(3);
+        if writable {
+            stops.push(
+                input
+                    .map_or(&scroll_read.add_tag, |input| &input.read(app).focus)
+                    .clone(),
+            );
+        }
+        if !outgoing.is_empty() {
+            stops.push(scroll_read.outgoing.focus.clone());
+        }
+        if !backlinks.is_empty() {
+            stops.push(scroll_read.backlinks.focus.clone());
+        }
         let offset = match (measured_viewport, measured_non_backlinks) {
             (Some(vp), Some(non_bl)) => raw_offset.min((non_bl + backlinks_height - vp).max(0.0)),
             _ => raw_offset,
         };
+        let focused = stops.iter().find(|stop| stop.handle.is_focused(window));
+        let previous = scroll_read
+            .focused_stop
+            .replace(focused.map(|stop| stop.handle.clone()));
+        let offset = focused
+            .filter(|stop| Some(&stop.handle) != previous.as_ref())
+            .map_or(offset, |stop| {
+                let (y, height) = stop.bounds.get();
+                scroll_read.offset_to_reveal(offset, y - content_y.get(), height)
+            });
         let viewport_height = measured_viewport
             .unwrap_or_else(|| f32::from(window.viewport_size().height).max(800.0));
         let backlinks_top = measured_backlinks_top.unwrap_or(0.0);
@@ -372,11 +469,9 @@ impl RenderOnce for Properties {
                 palette,
             ))
             .child(property("Tags", tags, palette));
-        let state = picker.read(app);
-        if let Some(input) = state.input.clone().filter(|_| writable) {
+        if let Some(input) = input {
             properties = properties.child(self.tag_picker(
-                &input,
-                &picker,
+                input,
                 &meta.tags,
                 offset,
                 &viewport_cell,
@@ -414,17 +509,27 @@ impl RenderOnce for Properties {
         }
 
         properties = properties
-            .child(self.links("Outgoing links", outgoing, palette))
-            .child(self.backlinks_section(
+            .children(self.outgoing_section(outgoing, &scroll, window, app))
+            .children(self.backlinks_section(
                 &backlinks,
                 offset,
                 viewport_height,
                 backlinks_top,
                 &scroll,
-                &viewport_cell,
-                &backlinks_top_cell,
-                palette,
+                window,
+                app,
             ));
+
+        let dialog = matches!(self.location, PropertiesLocation::PageInformation(_));
+        let mounted = &mut app.default_global::<PropertiesFocus>().0;
+        mounted.retain(|_, properties| properties.scroll.upgrade().is_some());
+        mounted.insert(
+            (self.shell.entity_id(), dialog),
+            MountedProperties {
+                scroll: scroll.downgrade(),
+                stops,
+            },
+        );
 
         let measured_limit = Rc::new(Cell::new(0.0_f32));
         let wheel_scroll = scroll.clone();
@@ -439,11 +544,13 @@ impl RenderOnce for Properties {
                 let limit = (content_height - visible_height).max(0.0);
                 measured_limit.set(limit);
                 max_offset_cell.set(Some(limit));
-                if raw_offset > limit {
+                content_y.set(bounds.origin.y.into());
+                let target = offset.min(limit);
+                if raw_offset != target {
                     window.defer(app, move |_, app| {
                         scroll_for_limit.update(app, |state, cx| {
-                            if state.offset > limit {
-                                state.offset = limit;
+                            if state.offset == raw_offset {
+                                state.offset = target;
                                 cx.notify();
                             }
                         });
@@ -493,7 +600,6 @@ impl Properties {
     fn tag_picker(
         &self,
         input: &Entity<TagInput>,
-        picker: &Entity<Tags>,
         attached: &[String],
         outer_offset: f32,
         viewport_cell: &Rc<Cell<Option<f32>>>,
@@ -505,8 +611,8 @@ impl Properties {
         let store = &shell.state.store;
         let theme = shell.state.theme;
         let field = input.read(app);
-        let options = tag_options(store, attached, field.query());
-        let highlighted = field.highlighted;
+        let options = tag_options(store, field.query());
+        let highlighted = field.effective_highlighted(options.len());
         let prefix = self.location.snapshot_prefix();
         let list_snapshot = self.location.tag_list_snapshot();
         let count = options.len();
@@ -536,8 +642,7 @@ impl Properties {
                 .flex_shrink(0.0)
                 .px(px(8.0))
                 .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(move |style| style.bg(palette.hover_color));
+                .cursor_pointer();
             if highlighted == Some(index) {
                 row = row.bg(palette.hover_color);
             }
@@ -566,29 +671,34 @@ impl Properties {
                             .rounded(px(3.0))
                             .bg(ui::rgb(resolve_tag_color(tag, store, theme) & 0x00ff_ffff)),
                     )
-                    .child(div().min_w_0().truncate().child(store.tag_label(tag))),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(store.tag_label(tag)),
+                    )
+                    .children(attached.contains(tag).then(|| {
+                        svg()
+                            .data(ui_tokens::icons::DONE.svg.as_bytes())
+                            .size(px(16.0))
+                            .flex_shrink(0.0)
+                            .text_color(palette.text_primary)
+                    })),
             };
-            let shell = self.shell.clone();
-            let picker = picker.downgrade();
-            let input = input.clone();
-            let (doc, workspace) = (self.doc.clone(), self.workspace.clone());
-            rows = rows.child(row.on_click(move |_, window, app| {
-                shell.update(app, |shell, cx| {
-                    apply_tag_edit(
-                        shell,
-                        &picker,
-                        &doc,
-                        &workspace,
-                        TagEdit::Add(option.clone()),
-                        cx,
-                    );
-                });
-                input.update(app, |input, cx| {
-                    input.clear(window);
-                    input.focus(window, cx);
-                    cx.notify();
-                });
-            }));
+            let highlight_input = input.clone();
+            let select_input = input.clone();
+            rows = rows.child(
+                row.on_mouse_move(move |_, _, app| {
+                    highlight_input.update(app, |input, cx| input.highlight(index, cx));
+                })
+                .on_click(move |_, window, app| {
+                    select_input.update(app, |input, cx| {
+                        input.select(option.clone(), window, cx);
+                        input.focus(window, cx);
+                    });
+                }),
+            );
         }
         let list = if count == 0 {
             tag_list_top_cell.set(None);
@@ -596,7 +706,7 @@ impl Properties {
                 .px(px(8.0))
                 .py(px(4.0))
                 .text_color(palette.text_muted)
-                .child("No other workspace tags")
+                .child("No matching workspace tags")
                 .into_any_element()
         } else {
             let field = input.clone();

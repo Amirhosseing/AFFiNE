@@ -1,13 +1,14 @@
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use ui::{
-    Div, ElementId, Entity, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, canvas, div, px, svg,
+    App, Div, ElementId, Entity, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, svg,
 };
 use ui_kit::{VirtualList, VirtualWindow};
+use ui_tokens::icons;
 
-use super::{Properties, PropertiesLocation, PropertiesScrollState, section_title};
-use crate::{DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, doc_store::DesktopDocMeta};
+use super::{Properties, PropertiesLocation, PropertiesScrollState, PropertyFocusStop};
+use crate::{DOC_ICON_SVG, DesktopFlexExt, doc_store::DesktopDocMeta};
 
 const LINK_ROW_HEIGHT: f32 = 28.0;
 const LINK_ROW_GAP: f32 = 2.0;
@@ -34,13 +35,45 @@ fn backlinks_window(
     VirtualList::fixed(count, LINK_ROW_STRIDE).window(vis_height, vis_top, BACKLINKS_OVERSCAN)
 }
 
+#[derive(Clone, Copy)]
+enum LinkDirection {
+    Outgoing,
+    Backlinks,
+}
+
+impl LinkDirection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Outgoing => "Outgoing links",
+            Self::Backlinks => "Backlinks",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Outgoing => "outgoing",
+            Self::Backlinks => "backlink",
+        }
+    }
+}
+
+pub(super) struct LinkSection {
+    pub(super) collapsed: bool,
+    pub(super) focus: PropertyFocusStop,
+}
+
+impl LinkSection {
+    pub(super) fn new(app: &App) -> Self {
+        Self {
+            collapsed: false,
+            focus: PropertyFocusStop::new(app),
+        }
+    }
+}
+
 impl Properties {
-    fn link_row(
-        &self,
-        title: &'static str,
-        doc: &DesktopDocMeta,
-        palette: DesktopPalette,
-    ) -> ui::Stateful<Div> {
+    fn link_row(&self, direction: LinkDirection, doc: &DesktopDocMeta) -> ui::Stateful<Div> {
+        let palette = self.palette;
         let shell = self.shell.clone();
         let workspace = self.workspace.clone();
         let id = doc.id.clone();
@@ -49,7 +82,7 @@ impl Properties {
         let row = div()
             .id(ElementId::NamedInteger(
                 SharedString::new_static("inspector-link"),
-                ui::hash(&(title, id.as_str())),
+                ui::hash(&(direction.key(), id.as_str())),
             ))
             .flex()
             .items_center()
@@ -88,13 +121,19 @@ impl Properties {
                     cx.notify();
                 });
             });
-        let prefix = match (&self.location, title) {
-            (PropertiesLocation::Inspector, "Backlinks") => "desktop.inspector.backlink.",
-            (PropertiesLocation::Inspector, _) => "desktop.inspector.outgoing.",
-            (PropertiesLocation::PageInformation(_), "Backlinks") => {
+        let prefix = match (&self.location, direction) {
+            (PropertiesLocation::Inspector, LinkDirection::Backlinks) => {
+                "desktop.inspector.backlink."
+            }
+            (PropertiesLocation::Inspector, LinkDirection::Outgoing) => {
+                "desktop.inspector.outgoing."
+            }
+            (PropertiesLocation::PageInformation(_), LinkDirection::Backlinks) => {
                 "desktop.header.info.backlink."
             }
-            (PropertiesLocation::PageInformation(_), _) => "desktop.header.info.outgoing.",
+            (PropertiesLocation::PageInformation(_), LinkDirection::Outgoing) => {
+                "desktop.header.info.outgoing."
+            }
         };
         let id = &doc.id;
         row.snapshot(
@@ -104,22 +143,24 @@ impl Properties {
         .snapshot_text(label)
     }
 
-    pub(super) fn links<'a>(
+    pub(super) fn outgoing_section(
         &self,
-        title: &'static str,
-        docs: impl Iterator<Item = &'a DesktopDocMeta>,
-        palette: DesktopPalette,
-    ) -> Div {
-        let mut section = links_section_shell(title, palette);
-        let mut empty = true;
-        for doc in docs.filter(|doc| !doc.trashed) {
-            empty = false;
-            section = section.child(self.link_row(title, doc, palette));
+        docs: Vec<&DesktopDocMeta>,
+        scroll: &Entity<PropertiesScrollState>,
+        window: &Window,
+        app: &App,
+    ) -> Option<Div> {
+        if docs.is_empty() {
+            return None;
         }
-        if empty {
-            section = section.child(empty_links_label(palette));
+        let direction = LinkDirection::Outgoing;
+        let collapsed = scroll.read(app).outgoing.collapsed;
+        let mut section =
+            self.link_section_header(direction, docs.len(), collapsed, scroll, window, app);
+        if !collapsed {
+            section = section.children(docs.into_iter().map(|doc| self.link_row(direction, doc)));
         }
-        section
+        Some(section)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -130,15 +171,21 @@ impl Properties {
         viewport_height: f32,
         backlinks_top: f32,
         scroll: &Entity<PropertiesScrollState>,
-        viewport_cell: &Rc<Cell<Option<f32>>>,
-        backlinks_top_cell: &Rc<Cell<Option<f32>>>,
-        palette: DesktopPalette,
-    ) -> Div {
-        let section = links_section_shell("Backlinks", palette);
+        window: &Window,
+        app: &App,
+    ) -> Option<Div> {
+        let state = scroll.read(app);
         let count = backlinks.len();
         if count == 0 {
-            backlinks_top_cell.set(None);
-            return section.child(empty_links_label(palette));
+            state.backlinks_top.set(None);
+            return None;
+        }
+        let direction = LinkDirection::Backlinks;
+        let collapsed = state.backlinks.collapsed;
+        let section = self.link_section_header(direction, count, collapsed, scroll, window, app);
+        if collapsed {
+            state.backlinks_top.set(None);
+            return Some(section);
         }
         let slice = backlinks_window(count, offset, viewport_height, backlinks_top);
         let rendered_range = slice.visible_range.clone();
@@ -148,7 +195,7 @@ impl Properties {
         }
         for (idx_in_slice, doc) in backlinks[slice.visible_range.clone()].iter().enumerate() {
             let index = slice.visible_range.start + idx_in_slice;
-            let mut row = self.link_row("Backlinks", doc, palette);
+            let mut row = self.link_row(direction, doc);
             if index + 1 < count {
                 row = row.mb(px(LINK_ROW_GAP));
             }
@@ -164,8 +211,8 @@ impl Properties {
         }
 
         let scroll_for_top = scroll.clone();
-        let viewport_cell = Rc::clone(viewport_cell);
-        let backlinks_top_cell = Rc::clone(backlinks_top_cell);
+        let viewport_cell = Rc::clone(&state.viewport_height);
+        let backlinks_top_cell = Rc::clone(&state.backlinks_top);
         let measure_top = canvas(
             move |bounds, window, app| {
                 let mask = window.content_mask().bounds;
@@ -185,24 +232,98 @@ impl Properties {
         )
         .absolute()
         .inset_0();
-        section.child(items.child(measure_top))
+        Some(section.child(items.child(measure_top)))
     }
-}
 
-fn links_section_shell(title: &'static str, palette: DesktopPalette) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .pt(px(12.0))
-        .border_t_1()
-        .border_color(palette.border)
-        .child(section_title(title, palette))
-}
-
-fn empty_links_label(palette: DesktopPalette) -> Div {
-    div()
-        .text_size(px(12.0))
-        .text_color(palette.text_muted)
-        .child("None")
+    fn link_section_header(
+        &self,
+        direction: LinkDirection,
+        count: usize,
+        collapsed: bool,
+        scroll: &Entity<PropertiesScrollState>,
+        window: &Window,
+        app: &App,
+    ) -> Div {
+        let palette = self.palette;
+        let prefix = self.location.snapshot_prefix();
+        let key = direction.key();
+        let label = format!("{} · {count}", direction.label());
+        let state = scroll.read(app);
+        let focus = match direction {
+            LinkDirection::Outgoing => &state.outgoing.focus,
+            LinkDirection::Backlinks => &state.backlinks.focus,
+        };
+        let toggle = {
+            let scroll = scroll.clone();
+            move |app: &mut App| {
+                scroll.update(app, |state, cx| {
+                    let section = match direction {
+                        LinkDirection::Outgoing => &mut state.outgoing,
+                        LinkDirection::Backlinks => &mut state.backlinks,
+                    };
+                    section.collapsed = !section.collapsed;
+                    cx.notify();
+                });
+            }
+        };
+        let click = toggle.clone();
+        let icon = if collapsed {
+            icons::TOGGLE_RIGHT
+        } else {
+            icons::TOGGLE_DOWN
+        };
+        let header = div()
+            .id(&focus.handle)
+            .snapshot(
+                ui::snap_id!("{prefix}.links.{key}"),
+                Some(self.location.parent_snapshot()),
+            )
+            .snapshot_text(label.clone())
+            .snapshot_focused(focus.handle.is_focused(window))
+            .track_focus(&focus.handle)
+            .tab_stop(true)
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_h(px(28.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .border(px(PropertyFocusStop::BORDER_WIDTH))
+            .border_color(ui::transparent_black())
+            .text_size(px(13.0))
+            .text_color(palette.text_primary)
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_overlay))
+            .focus_visible(move |style| style.border_color(palette.text_primary))
+            .child(div().min_w_0().truncate().child(label))
+            .child(
+                svg()
+                    .data(icon.svg.as_bytes())
+                    .size(px(16.0))
+                    .flex_shrink(0.0)
+                    .text_color(palette.text_muted),
+            )
+            .child(focus.measure())
+            .on_click(move |_, _, app| click(app))
+            .on_key_down(move |event, window, app| {
+                let key = &event.keystroke;
+                if matches!(key.key.as_str(), "enter" | "space" | " ") && !key.modifiers.modified()
+                {
+                    toggle(app);
+                } else {
+                    return;
+                }
+                window.prevent_default();
+                app.stop_propagation();
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(LINK_ROW_GAP))
+            .pt(px(12.0))
+            .border_t_1()
+            .border_color(palette.border)
+            .child(header)
+    }
 }

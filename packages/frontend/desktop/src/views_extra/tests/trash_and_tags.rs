@@ -31,7 +31,7 @@ fn trash_shell(width: u32) -> Shell {
     Shell::with_state(width, state)
 }
 
-fn inspector_shell(doc: &str) -> Shell {
+pub(super) fn inspector_shell(doc: &str) -> Shell {
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
     state.open_doc_in_active_pane(doc);
     state.inspector_tab = Some(DocInspectorTab::Info);
@@ -39,7 +39,7 @@ fn inspector_shell(doc: &str) -> Shell {
 }
 
 impl Shell {
-    fn with_size(width: u32, height: u32, state: DesktopAppState) -> Self {
+    pub(super) fn with_size(width: u32, height: u32, state: DesktopAppState) -> Self {
         let platform = HeadlessPlatform::new(width, height, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let handle = app.update(|cx| {
@@ -69,7 +69,7 @@ impl Shell {
         }
     }
 
-    fn evidence(&self, file: &str) {
+    pub(super) fn evidence(&self, file: &str) {
         let Some(dir) = std::env::var_os("DESKTOP_25E_EVIDENCE") else {
             return;
         };
@@ -103,7 +103,7 @@ impl Shell {
         self.update(|shell, _, _| shell.state.store.get_doc(id).map(|e| e.meta.trashed))
     }
 
-    fn doc_tags(&self, id: &str) -> Vec<String> {
+    pub(super) fn doc_tags(&self, id: &str) -> Vec<String> {
         self.update(|shell, _, _| {
             let store = &shell.state.store;
             store.get_doc(id).map_or_else(Vec::new, |entry| {
@@ -112,7 +112,7 @@ impl Shell {
         })
     }
 
-    fn set_query(&self, previous: &str, query: &str) {
+    pub(super) fn set_query(&self, previous: &str, query: &str) {
         let len = previous.encode_utf16().count();
         self.input(|input| input.replace_text_in_range(Some(0..len), query));
     }
@@ -215,23 +215,25 @@ fn trash_footer_icon_buttons_fit_inside_narrow_split_panes_and_open_delete_confi
 }
 
 #[test]
-fn inspector_tag_picker_filters_tags_creates_a_tag_and_takes_keyboard_and_ime_keys() {
+fn inspector_tag_picker_filters_creates_and_toggles_tags_with_pointer_keyboard_and_ime() {
     const DOC: &str = "doc-sync";
+    const RUST: &str = "desktop.inspector.tag.option.rust";
     let app = inspector_shell(DOC);
     assert_eq!(app.doc_tags(DOC), ["rust", "release"]);
     app.click("desktop.inspector.tag.add");
     assert!(app.contains("desktop.inspector.tag.input"));
+    assert!(!app.is_highlighted("desktop.inspector.tag.option.architecture"));
 
     // (query, shows Create, offered tags, hidden tags)
     let cases: [(&str, bool, &[&str], &[&str]); 4] = [
         ("ARCH", true, &["architecture"], &["design"]),
         ("  design ", false, &["design"], &["architecture"]),
-        ("rust", false, &[], &["rust"]),
+        ("rust", false, &["rust"], &["release"]),
         (
             "",
             false,
-            &["architecture", "design", "journal"],
-            &["rust", "release"],
+            &["architecture", "design", "journal", "rust", "release"],
+            &[],
         ),
     ];
     let mut previous = String::new();
@@ -257,19 +259,38 @@ fn inspector_tag_picker_filters_tags_creates_a_tag_and_takes_keyboard_and_ime_ke
         }
     }
 
-    app.set_query(&previous, " Roadmap ");
+    app.set_query(&previous, "rust");
+    assert!(!app.is_highlighted(RUST));
     app.key("enter");
-    assert_eq!(app.doc_tags(DOC), ["rust", "release", "Roadmap"]);
+    assert_eq!(app.doc_tags(DOC), ["rust", "release"]);
+    app.key("up");
+    assert!(app.is_highlighted(RUST));
+    app.key("enter");
+    assert_eq!(app.doc_tags(DOC), ["release"]);
+    app.click(RUST);
+    assert_eq!(app.doc_tags(DOC), ["release", "rust"]);
+    app.hover(RUST);
+    assert!(app.is_highlighted(RUST));
+    app.click(RUST);
+    assert_eq!(app.doc_tags(DOC), ["release"]);
+    app.click(RUST);
+    assert_eq!(app.doc_tags(DOC), ["release", "rust"]);
+
+    app.set_query("", " Roadmap ");
+    assert!(!app.is_highlighted("desktop.inspector.tag.create"));
+    app.key("down");
+    app.key("enter");
+    assert_eq!(app.doc_tags(DOC), ["release", "rust", "Roadmap"]);
     assert!(app.contains("desktop.inspector.tag.input"));
     assert!(!app.contains("desktop.inspector.tag.create"));
 
-    // Rows: Create "a", architecture, journal. `Down` moves past the Create row.
     app.set_query("", "a");
+    app.key("down");
     app.key("down");
     app.key("enter");
     assert_eq!(
         app.doc_tags(DOC),
-        ["rust", "release", "Roadmap", "architecture"]
+        ["release", "rust", "Roadmap", "architecture"]
     );
 
     app.input(|input| input.replace_and_mark_text_in_range(None, "路", None));
@@ -284,12 +305,12 @@ fn inspector_tag_picker_filters_tags_creates_a_tag_and_takes_keyboard_and_ime_ke
     assert!(!app.contains("desktop.inspector.tag.input"));
     assert_eq!(
         app.doc_tags(DOC),
-        ["rust", "release", "Roadmap", "architecture"]
+        ["release", "rust", "Roadmap", "architecture"]
     );
 }
 
 #[test]
-fn backlink_rows_open_in_the_pane_peek_or_new_tab_that_their_modifiers_choose() {
+fn backlinks_collapse_and_open_in_the_pane_peek_or_tab_that_their_modifiers_choose() {
     const DOC: &str = "doc-sync";
     const SOURCE: &str = "doc-arch";
     // (modifiers, active route, peek target, new tab)
@@ -297,15 +318,33 @@ fn backlink_rows_open_in_the_pane_peek_or_new_tab_that_their_modifiers_choose() 
         (Modifiers::default(), SOURCE, None, false),
         (shift(), DOC, Some(SOURCE), false),
         (platform(), SOURCE, None, true),
+        (
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            SOURCE,
+            None,
+            true,
+        ),
     ];
     for (modifiers, route, peek, new_tab) in cases {
         let app = inspector_shell(DOC);
         let tabs = app.tab_count();
-        app.press(
-            &format!("desktop.inspector.backlink.{SOURCE}"),
-            MouseButton::Left,
-            modifiers,
-        );
+        let header = "desktop.inspector.links.backlink";
+        let row = format!("desktop.inspector.backlink.{SOURCE}");
+        app.click("desktop.inspector.links.outgoing");
+        app.key("tab");
+        assert!(app.is_highlighted(header));
+        app.key("space");
+        assert!(!app.contains(&row));
+        app.key("enter");
+        assert!(app.contains(&row));
+        app.key("space");
+        assert!(!app.contains(&row));
+        app.click(header);
+        assert!(app.contains(&row));
+        app.press(&row, MouseButton::Left, modifiers);
         assert_eq!(
             app.route(),
             DesktopRoute::Doc(route.into()),
@@ -325,13 +364,13 @@ fn backlink_rows_open_in_the_pane_peek_or_new_tab_that_their_modifiers_choose() 
 }
 
 impl Shell {
-    fn open_page_information(&self) {
+    pub(super) fn open_page_information(&self) {
         self.click("desktop.topbar.more");
         self.click("desktop.header.menu.doc_info");
         assert!(self.contains("desktop.header.dialog"));
     }
 
-    fn is_highlighted(&self, id: &str) -> bool {
+    pub(super) fn is_highlighted(&self, id: &str) -> bool {
         self.update(|_, window, _| {
             window
                 .frame_snapshot()
@@ -352,6 +391,7 @@ fn page_information_edits_tags_and_closes_on_escape_or_link_navigation() {
     app.key("backspace");
     app.key("ctrl-k");
     app.update(|shell, _, _| assert!(!shell.state.quick_search.open));
+    app.key("down");
     app.key("enter");
     assert_eq!(app.doc_tags("doc-sync"), ["rust", "release", "Roadmap"]);
 
@@ -370,6 +410,16 @@ fn page_information_edits_tags_and_closes_on_escape_or_link_navigation() {
         ("desktop.header.info.outgoing.doc-sync", "doc-sync"),
     ] {
         app.open_page_information();
+        let kind = if target == "doc-arch" {
+            "backlink"
+        } else {
+            "outgoing"
+        };
+        let header = format!("desktop.header.info.links.{kind}");
+        app.click(&header);
+        assert!(!app.contains(id));
+        app.key("space");
+        assert!(app.contains(id));
         app.click("desktop.header.info.tag.add");
         app.click(id);
         assert!(!app.contains("desktop.header.dialog"), "{id}");
@@ -386,12 +436,10 @@ fn tag_candidates_scroll_into_view_on_arrow_keys_and_enter_selects_the_highlight
     for index in 0..12 {
         assert!(state.store.create_tag(&format!("Candidate {index:02}")));
     }
-    let attached = &state.store.get_doc(DOC).unwrap().meta.tags;
     let options: Vec<_> = state
         .store
         .all_tags_with_counts()
         .into_iter()
-        .filter(|(id, _, _)| !attached.contains(id))
         .map(|(id, _, _)| {
             let label = state.store.tag_label(&id);
             (format!("desktop.header.info.tag.option.{id}"), label)
@@ -446,6 +494,7 @@ fn tag_input_moves_and_removes_attached_tags_only_with_an_empty_query() {
     app.key("backspace");
     assert_eq!(app.doc_tags(DOC), ["rust"]);
     app.set_query("", "release");
+    app.key("down");
     app.key("enter");
     assert_eq!(app.doc_tags(DOC), ["rust", "release"]);
 
@@ -504,6 +553,7 @@ fn copying_a_tag_query_preserves_the_candidate_highlight() {
         app.click("desktop.header.info.tag.add");
         app.set_query("", "a");
         app.key(select_all);
+        app.key("down");
         app.key("down");
         assert!(app.is_highlighted(MATCH));
         app.key(copy);
@@ -655,7 +705,6 @@ fn page_information_tag_candidates_stay_fully_visible_across_short_windows() {
         for index in 0..28 {
             assert!(state.store.create_tag(&format!("Match {index:02}")));
         }
-        let attached = &state.store.get_doc(DOC).unwrap().meta.tags;
         let mut options = vec![(
             "desktop.header.info.tag.create".to_owned(),
             "Match".to_owned(),
@@ -665,7 +714,6 @@ fn page_information_tag_candidates_stay_fully_visible_across_short_windows() {
                 .store
                 .all_tags_with_counts()
                 .into_iter()
-                .filter(|(id, _, _)| !attached.contains(id))
                 .filter(|(id, _, _)| state.store.tag_label(id).to_lowercase().contains("match"))
                 .map(|(id, _, _)| {
                     let label = state.store.tag_label(&id);
@@ -696,7 +744,9 @@ fn page_information_tag_candidates_stay_fully_visible_across_short_windows() {
             );
         };
 
-        assert_fully_visible("query", &options[0].0);
+        assert!(!app.is_highlighted(&options[0].0));
+        app.key("down");
+        assert_fully_visible("down-0", &options[0].0);
         for step in 1..=26 {
             app.key("down");
             assert_fully_visible(&format!("down-{step}"), &options[step].0);
@@ -718,5 +768,33 @@ fn page_information_tag_candidates_stay_fully_visible_across_short_windows() {
             Some(options[26].1.as_str()),
             "{width}x{height}"
         );
+    }
+}
+
+#[test]
+fn link_sections_show_counts_and_hide_empty_groups_in_both_properties_views() {
+    for (doc, expected) in [
+        (
+            "doc-arch",
+            [Some("Outgoing links · 2"), Some("Backlinks · 2")],
+        ),
+        ("doc-board", [None, Some("Backlinks · 1")]),
+        ("doc-journal-today", [Some("Outgoing links · 1"), None]),
+    ] {
+        let app = inspector_shell(doc);
+        app.open_page_information();
+        for prefix in ["desktop.inspector", "desktop.header.info"] {
+            for (kind, text) in ["outgoing", "backlink"].into_iter().zip(expected) {
+                let id = format!("{prefix}.links.{kind}");
+                let actual = app.update(|_, window, _| {
+                    window
+                        .frame_snapshot()
+                        .elements
+                        .get(&id)
+                        .map(|row| row.text.clone().unwrap())
+                });
+                assert_eq!(actual.as_deref(), text, "{doc} {id}");
+            }
+        }
     }
 }

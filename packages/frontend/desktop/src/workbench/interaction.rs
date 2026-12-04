@@ -5,13 +5,19 @@ use ui::{
 };
 
 use crate::{
-    CLOSE_ICON_SVG, DesktopFlexExt, DesktopModal, DesktopPalette, quick_search::QuickCommandId,
-    views_extra::capture_trash_confirm_key,
+    CLOSE_ICON_SVG, DesktopFlexExt, DesktopModal, DesktopPalette, DocInspectorTab,
+    quick_search::QuickCommandId, views_extra::capture_trash_confirm_key,
 };
 
 use super::DesktopShellView;
 
 const SIDEBAR_HOVER_MIN_WIDTH: f32 = 768.0;
+
+fn tab_direction(event: &KeyDownEvent) -> Option<bool> {
+    let key = &event.keystroke;
+    (key.key == "tab" && key.modifiers.number_of_modifiers() == u8::from(key.modifiers.shift))
+        .then_some(key.modifiers.shift)
+}
 
 impl DesktopShellView {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -262,6 +268,32 @@ impl DesktopShellView {
         true
     }
 
+    pub(super) fn capture_header_overlay_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only the information dialog mounts Properties under this focus scope.
+        if let Some(reverse) = tab_direction(event)
+            && self.move_properties_focus(&self.header_focus, true, reverse, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.header_focus.contains_focused(window, cx) && !self.header_focus.is_focused(window) {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_header_overlay(window, cx),
+            "tab" | "enter" | "space" => return,
+            _ => {}
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     pub(super) fn capture_modal_key(
         &mut self,
         event: &KeyDownEvent,
@@ -302,25 +334,19 @@ impl DesktopShellView {
             }
             window.prevent_default();
             cx.stop_propagation();
-        } else if event.keystroke.key == "tab"
-            && event.keystroke.modifiers.number_of_modifiers()
-                == u8::from(event.keystroke.modifiers.shift)
+        } else if let Some(reverse) = tab_direction(event)
             && !self.state.peek_view.is_open()
         {
             let pane = self.state.split.active();
+            let editor_focused = self
+                .editor_host
+                .pane_entity(pane.id)
+                .is_some_and(|editor| editor.read(cx).editor_input_is_focused(window));
             let from_preview = window.focused(cx).is_none()
                 || self.focus_handle.is_focused(window)
                 || self.peek_focus.active_pane_focus.is_focused(window)
-                || self
-                    .editor_host
-                    .pane_entity(pane.id)
-                    .is_some_and(|editor| editor.read(cx).editor_input_is_focused(window));
-            if self.move_trash_footer_focus(
-                event.keystroke.modifiers.shift,
-                from_preview,
-                window,
-                cx,
-            ) {
+                || editor_focused;
+            if self.move_trash_footer_focus(reverse, from_preview, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -333,6 +359,44 @@ impl DesktopShellView {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    fn tab_through_properties(
+        &self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pane = self.state.split.active();
+        let Some(entry) = pane
+            .active_route()
+            .doc_id()
+            .and_then(|id| self.state.store.get_doc(id))
+        else {
+            return false;
+        };
+        let editor_focused = self
+            .editor_host
+            .pane_entity(pane.id)
+            .is_some_and(|editor| editor.read(cx).editor_input_is_focused(window));
+        if editor_focused && !entry.meta.trashed && !self.state.store.is_readonly_sqlite() {
+            return false;
+        }
+        if (window.focused(cx).is_none()
+            || self.focus_handle.is_focused(window)
+            || self.peek_focus.active_pane_focus.is_focused(window)
+            || editor_focused)
+            && self.move_properties_focus(&self.focus_handle, false, reverse, window, cx)
+        {
+            return true;
+        }
+        // Child controls handle Tab before the workbench traverses the window.
+        if reverse {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        true
     }
 
     pub(super) fn handle_key_down(
@@ -355,6 +419,17 @@ impl DesktopShellView {
                 cx.stop_propagation();
                 cx.notify();
             }
+            return;
+        }
+
+        if let Some(reverse) = tab_direction(event)
+            && self.state.modal.is_none()
+            && self.state.inspector_tab == Some(DocInspectorTab::Info)
+            && self.state.sidebar.popup.is_none()
+            && self.tab_through_properties(reverse, window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
 
