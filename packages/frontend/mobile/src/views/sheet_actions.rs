@@ -217,9 +217,12 @@ pub(super) fn render_confirm_delete_content(
     let cancel_id = format!("app.sheet.{kind}_cancel.{scoped}");
     let confirm_id = format!("app.sheet.{kind}_confirm.{scoped}");
 
+    let cancel_probe_id = cancel_id.clone();
+    let confirm_probe_id = confirm_id.clone();
+
     let mut cancel_btn = div()
         .id(cancel_id.clone())
-        .snapshot(cancel_id.clone(), Some("mobile.sheet.panel"))
+        .snapshot(cancel_id, Some("mobile.sheet.panel"))
         .relative()
         .flex_1()
         .h(px(44.0))
@@ -234,7 +237,7 @@ pub(super) fn render_confirm_delete_content(
         .text_size(px(14.0))
         .text_color(palette.text_primary)
         .child(a11y_bounds_probe_border(
-            cancel_id,
+            cancel_probe_id,
             a11y_bounds.clone(),
             1.0,
         ))
@@ -249,7 +252,7 @@ pub(super) fn render_confirm_delete_content(
 
     let mut confirm_btn = div()
         .id(confirm_id.clone())
-        .snapshot(confirm_id.clone(), Some("mobile.sheet.panel"))
+        .snapshot(confirm_id, Some("mobile.sheet.panel"))
         .relative()
         .flex_1()
         .h(px(44.0))
@@ -261,7 +264,7 @@ pub(super) fn render_confirm_delete_content(
         .justify_center()
         .text_size(px(14.0))
         .text_color(ui::white())
-        .child(a11y_bounds_probe(confirm_id, a11y_bounds.clone()))
+        .child(a11y_bounds_probe(confirm_probe_id, a11y_bounds.clone()))
         .child(if trash {
             strings.confirm_trash_action
         } else {
@@ -296,20 +299,30 @@ pub(super) fn render_confirm_delete_content(
     if !trash {
         message = message.child(
             div()
+                .relative()
                 .w_full()
                 .text_size(px(15.0))
                 .font_weight(ui::FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .align_start_for(dir)
+                .child(a11y_bounds_probe(
+                    format!("app.sheet.delete_title.{scoped}"),
+                    a11y_bounds.clone(),
+                ))
                 .child(doc_title),
         );
     }
     message = message.child(
         div()
+            .relative()
             .w_full()
             .text_size(px(13.0))
             .text_color(palette.text_secondary)
             .align_start_for(dir)
+            .child(a11y_bounds_probe(
+                format!("app.sheet.{kind}_body.{scoped}"),
+                a11y_bounds.clone(),
+            ))
             .child(body),
     );
 

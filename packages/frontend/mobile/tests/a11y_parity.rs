@@ -1733,3 +1733,272 @@ fn empty_title_uses_localized_untitled_in_main_landmark_and_backlinks_sheet() {
         "backlinks sheet visual snapshot must contain the untitled source doc row"
     );
 }
+
+#[test]
+fn confirm_trash_and_delete_sheets_expose_target_doc_title_and_localized_body() {
+    for (vp_w, vp_h) in [(390u32, 844u32), (568u32, 320u32)] {
+        for locale in MobileLocale::ALL {
+            let tag = format!("{vp_w}x{vp_h}/{locale:?}");
+            let strings = locale.strings();
+            let mut init = seed_showcase_state(locale, ThemeMode::Light, "2026-11-25");
+            let ws = init.active_workspace_mut();
+            let mut twin = ws.doc("doc-journal").expect("doc-journal exists").clone();
+            twin.id = "doc-journal-twin".into();
+            twin.title = "Journal twin".into();
+            ws.docs_mut().push(twin);
+            init.open_doc("doc-journal", Origin::Direct(DirectKind::AllDocs));
+
+            let app = ParityApp::launch_with_state(vp_w, vp_h, init);
+            app.headless_win.request_frame();
+
+            let scoped =
+                affine_mobile::encode_scoped_doc_target("ws-mobile-rust", "doc-journal-twin");
+            let activate = |node_id: &str| {
+                app.app
+                    .update(|cx| {
+                        app.window_handle.update(cx, |v, _, cx| {
+                            v.perform_a11y_action(node_id, MobileA11yAction::Activate, cx)
+                        })
+                    })
+                    .unwrap()
+            };
+
+            // Open ConfirmTrashDoc for the second same-day journal ("Journal twin").
+            for step in [
+                "mobile.page.more_btn",
+                "mobile.sheet.doc_action.journal_conflicts",
+                "mobile.sheet.journal_conflict.edit.doc-journal-twin",
+                "mobile.sheet.journal_conflict.trash",
+            ] {
+                assert!(activate(step), "{tag}: failed step `{step}`");
+            }
+            app.platform.advance_clock(Duration::from_millis(400));
+            app.platform.run_until_parked();
+            app.headless_win.request_frame();
+
+            let expected_trash_body = strings
+                .confirm_trash_body
+                .replace("{title}", "Journal twin");
+            let trash_body_id = format!("app.sheet.trash_body.{scoped}");
+            let trash_cancel_id = format!("app.sheet.trash_cancel.{scoped}");
+            let trash_confirm_id = format!("app.sheet.trash_confirm.{scoped}");
+            app.app
+                .update(|cx| {
+                    app.window_handle.update(cx, |v, _, cx| {
+                        assert_eq!(v.state.active_sheet, MobileSheet::ConfirmTrashDoc);
+                        let tree = v.published_a11y_tree();
+                        assert!(
+                            validate_accessibility_tree(tree).is_empty(),
+                            "{tag}: invalid ConfirmTrashDoc a11y tree"
+                        );
+                        let dialog = &tree.nodes["app.sheet.dialog"];
+                        assert_eq!(dialog.role, AccessibilityRole::Dialog);
+                        assert_eq!(dialog.name, strings.confirm_trash_title);
+                        assert_eq!(dialog.value.as_deref(), Some(expected_trash_body.as_str()));
+                        assert!(
+                            dialog
+                                .value
+                                .as_deref()
+                                .unwrap_or_default()
+                                .contains("Journal twin"),
+                            "{tag}: dialog value must contain selected journal title"
+                        );
+
+                        let body_node = tree
+                            .nodes
+                            .get(&trash_body_id)
+                            .expect("trash body static a11y node");
+                        let cancel_node = tree
+                            .nodes
+                            .get(&trash_cancel_id)
+                            .expect("trash cancel a11y node");
+                        let confirm_node = tree
+                            .nodes
+                            .get(&trash_confirm_id)
+                            .expect("trash confirm a11y node");
+                        assert_eq!(body_node.role, AccessibilityRole::Document);
+                        assert_eq!(body_node.name, expected_trash_body);
+                        assert_eq!(
+                            dialog.children,
+                            vec![
+                                trash_body_id.clone(),
+                                trash_cancel_id.clone(),
+                                trash_confirm_id.clone(),
+                            ]
+                        );
+                        assert!(
+                            body_node.bounds.x >= dialog.bounds.x - 0.5
+                                && body_node.bounds.x + body_node.bounds.width
+                                    <= dialog.bounds.x + dialog.bounds.width + 0.5
+                                && body_node.bounds.y >= dialog.bounds.y - 0.5
+                                && body_node.bounds.y + body_node.bounds.height
+                                    <= dialog.bounds.y + dialog.bounds.height + 0.5,
+                            "{tag}: trash body bounds {:?} exceed dialog {:?}",
+                            body_node.bounds,
+                            dialog.bounds
+                        );
+                        assert!(
+                            body_node.bounds.y > dialog.bounds.y + 44.0,
+                            "{tag}: trash body {:?} must sit below dialog header {:?}",
+                            body_node.bounds,
+                            dialog.bounds
+                        );
+                        assert!(
+                            body_node.bounds.y + body_node.bounds.height
+                                <= cancel_node.bounds.y.min(confirm_node.bounds.y),
+                            "{tag}: trash body {:?} must sit above cancel {:?} / confirm {:?}",
+                            body_node.bounds,
+                            cancel_node.bounds,
+                            confirm_node.bounds
+                        );
+
+                        assert!(!v.perform_a11y_action(
+                            &trash_body_id,
+                            MobileA11yAction::Activate,
+                            cx
+                        ));
+                        assert!(v.perform_a11y_action(&trash_body_id, MobileA11yAction::Focus, cx));
+                    })
+                })
+                .unwrap();
+
+            // Confirm moving "Journal twin" to trash, open it in Trash, then open ConfirmDeleteDoc.
+            assert!(activate(&trash_confirm_id));
+            app.platform.advance_clock(Duration::from_millis(400));
+            app.platform.run_until_parked();
+            app.app
+                .update(|cx| {
+                    app.window_handle.update(cx, |v, _, cx| {
+                        assert!(v.state.doc_by_id("doc-journal-twin").unwrap().trashed);
+                        v.state
+                            .open_doc("doc-journal-twin", Origin::Direct(DirectKind::AllDocs));
+                        cx.notify();
+                    })
+                })
+                .unwrap();
+            app.platform.run_until_parked();
+            app.headless_win.request_frame();
+
+            let trash_del_btn = format!("mobile.page.trash_delete_btn.{scoped}");
+            assert!(activate(&trash_del_btn));
+            app.platform.advance_clock(Duration::from_millis(400));
+            app.platform.run_until_parked();
+            app.headless_win.request_frame();
+
+            let delete_title_id = format!("app.sheet.delete_title.{scoped}");
+            let delete_body_id = format!("app.sheet.delete_body.{scoped}");
+            let delete_cancel_id = format!("app.sheet.delete_cancel.{scoped}");
+            let delete_confirm_id = format!("app.sheet.delete_confirm.{scoped}");
+            app.app
+                .update(|cx| {
+                    app.window_handle.update(cx, |v, _, cx| {
+                        assert_eq!(v.state.active_sheet, MobileSheet::ConfirmDeleteDoc);
+                        let tree = v.published_a11y_tree();
+                        assert!(
+                            validate_accessibility_tree(tree).is_empty(),
+                            "{tag}: invalid ConfirmDeleteDoc a11y tree"
+                        );
+                        let dialog = &tree.nodes["app.sheet.dialog"];
+                        assert_eq!(dialog.role, AccessibilityRole::Dialog);
+                        assert_eq!(dialog.name, strings.confirm_delete_title);
+                        let dialog_val = dialog.value.as_deref().unwrap_or_default();
+                        assert!(
+                            dialog_val.contains("Journal twin")
+                                && dialog_val.contains(strings.confirm_delete_body),
+                            "{tag}: ConfirmDeleteDoc dialog value `{dialog_val}` must include title and body"
+                        );
+
+                        let title_node = tree
+                            .nodes
+                            .get(&delete_title_id)
+                            .expect("delete title static a11y node");
+                        assert_eq!(title_node.role, AccessibilityRole::Heading);
+                        assert_eq!(title_node.name, "Journal twin");
+
+                        let body_node = tree
+                            .nodes
+                            .get(&delete_body_id)
+                            .expect("delete body static a11y node");
+                        assert_eq!(body_node.role, AccessibilityRole::Document);
+                        assert_eq!(body_node.name, strings.confirm_delete_body);
+
+                        let cancel_node = tree
+                            .nodes
+                            .get(&delete_cancel_id)
+                            .expect("delete cancel a11y node");
+                        let confirm_node = tree
+                            .nodes
+                            .get(&delete_confirm_id)
+                            .expect("delete confirm a11y node");
+
+                        assert_eq!(
+                            dialog.children,
+                            vec![
+                                delete_title_id.clone(),
+                                delete_body_id.clone(),
+                                delete_cancel_id.clone(),
+                                delete_confirm_id.clone(),
+                            ]
+                        );
+                        for child_node in [title_node, body_node] {
+                            assert!(
+                                child_node.bounds.x >= dialog.bounds.x - 0.5
+                                    && child_node.bounds.x + child_node.bounds.width
+                                        <= dialog.bounds.x + dialog.bounds.width + 0.5
+                                    && child_node.bounds.y >= dialog.bounds.y - 0.5
+                                    && child_node.bounds.y + child_node.bounds.height
+                                        <= dialog.bounds.y + dialog.bounds.height + 0.5,
+                                "{tag}: delete child `{}` {:?} exceeds dialog {:?}",
+                                child_node.id,
+                                child_node.bounds,
+                                dialog.bounds
+                            );
+                        }
+                        assert!(
+                            title_node.bounds.y > dialog.bounds.y + 44.0,
+                            "{tag}: delete title {:?} must sit below dialog header {:?}",
+                            title_node.bounds,
+                            dialog.bounds
+                        );
+                        assert!(
+                            title_node.bounds.y + title_node.bounds.height
+                                <= body_node.bounds.y + 2.0,
+                            "{tag}: delete title {:?} must sit strictly above delete body {:?}",
+                            title_node.bounds,
+                            body_node.bounds
+                        );
+                        assert!(
+                            body_node.bounds.y + body_node.bounds.height
+                                <= cancel_node.bounds.y.min(confirm_node.bounds.y),
+                            "{tag}: delete body {:?} must sit above cancel {:?} / confirm {:?}",
+                            body_node.bounds,
+                            cancel_node.bounds,
+                            confirm_node.bounds
+                        );
+
+                        assert!(!v.perform_a11y_action(
+                            &delete_title_id,
+                            MobileA11yAction::Activate,
+                            cx
+                        ));
+                        assert!(v.perform_a11y_action(
+                            &delete_title_id,
+                            MobileA11yAction::Focus,
+                            cx
+                        ));
+                        assert!(!v.perform_a11y_action(
+                            &delete_body_id,
+                            MobileA11yAction::Activate,
+                            cx
+                        ));
+                        assert!(v.perform_a11y_action(
+                            &delete_body_id,
+                            MobileA11yAction::Focus,
+                            cx
+                        ));
+                    })
+                })
+                .unwrap();
+        }
+    }
+}
