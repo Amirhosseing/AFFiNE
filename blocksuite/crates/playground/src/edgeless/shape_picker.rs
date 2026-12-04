@@ -148,6 +148,13 @@ impl PlaygroundView {
             self.edgeless.authoring.toolbar_hitboxes.clear();
             None
         };
+        // The link picker goes over every canvas control, the creation toolbar included.
+        let link_picker =
+            self.edgeless_link_picker_layer(vp_size, palette, cx)
+                .map(|(el, rect)| {
+                    self.edgeless.authoring.toolbar_hitboxes.push(rect);
+                    el
+                });
         let canvas_controls = if let Some(element_toolbar) = element_toolbar {
             ui::div()
                 .absolute()
@@ -196,7 +203,18 @@ impl PlaygroundView {
                 creation
             }
         });
-        (canvas_controls, toolbar)
+        match (link_picker, toolbar) {
+            (Some(picker), toolbar) => {
+                let layer = ui::div()
+                    .absolute()
+                    .inset_0()
+                    .children(toolbar)
+                    .child(picker)
+                    .into_any_element();
+                (canvas_controls, Some(layer))
+            }
+            (None, toolbar) => (canvas_controls, toolbar),
+        }
     }
 
     /// Start or smoothly retarget a `170ms` ease-out camera transition on the scheduler clock.
