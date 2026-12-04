@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use serde_json::Value as JsonValue;
+
 use blocksuite_playground_doc::read::{
     BlockContent, ColorValue, ConnectorMode, EndpointStyle, NoteDisplayMode, PageSnapshot,
     ShapeStyle, ShapeType, StrokeStyle, SurfaceElementKind, TextAlign,
@@ -459,17 +461,20 @@ pub fn summarize_element_toolbar(
                 if super::prop_bool(node, "prop:lockedBySelf", false) {
                     is_locked = true;
                 }
-                if matches!(item.kind, SpatialItemKind::Note | SpatialItemKind::Frame)
-                    && !got_fill
-                    && let Some(bg) = node.props.get("prop:background")
+                if matches!(item.kind, SpatialItemKind::Note | SpatialItemKind::Frame) && !got_fill
                 {
-                    if let Some(c) = resolve_edgeless_color(bg, theme) {
-                        fill_color = Some(c);
+                    // A frame without a stored background is transparent (`FrameBlockModel`).
+                    let frame_default = (item.kind == SpatialItemKind::Frame)
+                        .then(|| JsonValue::String("transparent".into()));
+                    if let Some(bg) = node.props.get("prop:background").or(frame_default.as_ref()) {
+                        if let Some(c) = resolve_edgeless_color(bg, theme) {
+                            fill_color = Some(c);
+                        }
+                        if let Some(cv) = json_to_color_value(bg) {
+                            fill_color_value = Some(cv);
+                        }
+                        got_fill = true;
                     }
-                    if let Some(cv) = json_to_color_value(bg) {
-                        fill_color_value = Some(cv);
-                    }
-                    got_fill = true;
                 }
                 if matches!(
                     item.kind,

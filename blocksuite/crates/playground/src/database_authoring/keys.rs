@@ -286,7 +286,7 @@ impl PlaygroundView {
 
     /// Whether `block_id` has a focused Table cell or checked rows and no popover that takes
     /// the keys first.
-    fn database_navigation_ready(&self, block_id: &str) -> bool {
+    pub(super) fn database_navigation_ready(&self, block_id: &str) -> bool {
         let st = self.flow.database_state.state_for(block_id);
         let a = &st.authoring;
         self.flow.database_state.has_table_focus(block_id)

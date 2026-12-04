@@ -7,13 +7,13 @@ use crate::theme::Palette;
 
 use super::{
     EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot, ElementSubMenu,
-    ElementToolbarSummary, ShapePreset,
+    ElementToolbarSummary, ShapePreset, is_transparent_color,
     media_toolbar::append_media_toolbar_items,
     render::ToolbarRow,
     typography::font_trigger_widths,
     widgets::{
-        BTN_SIZE, align_action_btn, icon_action_btn, stroke_style_btn, swatch_btn, text_action_btn,
-        text_color_btn,
+        BTN_SIZE, ColorDotTokens, align_action_btn, icon_action_btn, paint_color_dot,
+        stroke_style_btn, swatch_btn, text_action_btn, text_color_btn,
     },
 };
 
@@ -52,7 +52,6 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
     compact: bool,
     palette: &Palette,
     panel_bg: Hsla,
-    border_col: Hsla,
     cx: &mut Context<V>,
 ) {
     let show_tooltips = open_sub.is_none() && open_color_picker.is_none();
@@ -227,6 +226,8 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
     if summary.has_fill {
         let active = open_color_picker == Some(ElementColorSlot::Fill);
         let fill = summary.fill_color;
+        let fill_transparent = is_transparent_color(&summary.fill_color_value);
+        let dot_tokens = ColorDotTokens::new(palette, palette.theme);
         row.color(
             ElementColorSlot::Fill,
             BTN_SIZE,
@@ -239,19 +240,7 @@ pub(super) fn append_per_type_items<V: EdgelessElementToolbarHost>(
                 palette,
                 ElementColorSlot::Fill,
                 move |bounds, window| {
-                    let inset = 3.0;
-                    let side = (f32::from(bounds.size.width) - 2.0 * inset).max(10.0);
-                    window.paint_quad(ui::quad(
-                        Bounds::new(
-                            point(bounds.origin.x + px(inset), bounds.origin.y + px(inset)),
-                            size(px(side), px(side)),
-                        ),
-                        Corners::all(px(side * 0.5)),
-                        fill,
-                        Edges::all(px(0.5)),
-                        border_col,
-                        BorderStyle::Solid,
-                    ));
+                    paint_color_dot(bounds, 16.0, fill, fill_transparent, dot_tokens, window);
                 },
                 cx,
             ),

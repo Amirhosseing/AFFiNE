@@ -362,3 +362,153 @@ fn cross_column_paste_matches_visible_labels_and_undoes_new_options() {
         assert_eq!(restored.columns, before.columns);
     }
 }
+
+/// Add a `source` column with `source_labels` (all set on `r1`) and an empty
+/// `target` column.
+fn comma_label_table(source_type: &str, target_type: &str, source_labels: &[&str]) -> Table {
+    let (mut doc, db) = fixture();
+    let page = doc.workspace.page_mut(HOME_PAGE_ID).unwrap();
+    let options: Vec<_> = source_labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| json!({"id": format!("o{i}"), "value": label, "color": "blue"}))
+        .collect();
+    for (index, (id, column_type, options)) in [
+        ("source", source_type, options),
+        ("target", target_type, Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        page.add_database_column(
+            &db,
+            Some("v-table"),
+            DatabaseColumnSpec {
+                id: id.into(),
+                column_type: column_type.into(),
+                name: id.into(),
+                data: json!({ "options": options }),
+            },
+            Some(index + 1),
+            24,
+        )
+        .unwrap();
+    }
+    let ids: Vec<String> = (0..source_labels.len()).map(|i| format!("o{i}")).collect();
+    let source = if source_type == "select" {
+        DatabaseCellSpec::Text(ids[0].clone())
+    } else {
+        DatabaseCellSpec::MultiSelect(ids)
+    };
+    page.set_database_cell_value(&db, "r1", "source", source, 25)
+        .unwrap();
+    page.stop_capturing().unwrap();
+    Table::open(doc, db, 800)
+}
+
+/// Read the labels of the `r2` `target` cell and the `target` option count.
+fn target_labels(table: &Table) -> (Vec<String>, usize) {
+    let data = table.read();
+    let options = data
+        .columns
+        .iter()
+        .find(|column| column.id == "target")
+        .unwrap()
+        .select_options();
+    let labels = data
+        .cells
+        .get(&("r2".into(), "target".into()))
+        .map(|cell| {
+            cell.as_string_list()
+                .iter()
+                .map(|id| {
+                    options
+                        .iter()
+                        .find(|option| option.id == *id)
+                        .unwrap()
+                        .value
+                        .clone()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (labels, options.len())
+}
+
+#[test]
+fn comma_labels_paste_into_columns_without_the_option_as_one_label() {
+    // (source type, target type, source labels)
+    for (source_type, target_type, source_labels) in [
+        ("select", "select", &["Sales, APAC"][..]),
+        ("select", "multi-select", &["Sales, APAC"][..]),
+        ("multi-select", "multi-select", &["Sales, APAC"][..]),
+        ("multi-select", "select", &["Sales, APAC"][..]),
+        ("multi-select", "multi-select", &["Design", "Rust"][..]),
+        ("multi-select", "multi-select", &["Sales, APAC", "Rust"][..]),
+    ] {
+        let table = comma_label_table(source_type, target_type, source_labels);
+        let before = table.read();
+        table.select_cell("r1", "source");
+        table.key("c", undo_modifiers());
+        table.select_cell("r2", "target");
+        table.key("v", undo_modifiers());
+        let expected = if target_type == "select" {
+            &source_labels[..1]
+        } else {
+            source_labels
+        };
+        assert_eq!(
+            target_labels(&table),
+            (
+                expected.iter().map(|label| label.to_string()).collect(),
+                expected.len()
+            ),
+            "{source_type} -> {target_type}"
+        );
+        table.undo();
+        let restored = table.read();
+        assert_eq!(restored.cells, before.cells);
+        assert_eq!(restored.columns, before.columns);
+    }
+}
+
+#[test]
+fn table_copy_keeps_a_comma_label_and_later_foreign_text_splits_it() {
+    let table = comma_label_table("select", "multi-select", &["Sales, APAC"]);
+    let before = table.read();
+    table.select_cell("r1", "source");
+    table.key("c", undo_modifiers());
+    let copied = table.clipboard(|cx| cx.read_from_clipboard().unwrap());
+    let one = (vec!["Sales, APAC".to_string()], 1);
+    let two = (vec!["Sales".to_string(), "APAC".to_string()], 2);
+    let foreign_html = ClipboardItem::new_string_with_json_metadata(
+        "Sales, APAC".into(),
+        json!({ "text/html": "<p>Sales, APAC</p>" }),
+    );
+    // Each step pastes into `r2` `target`, then one undo restores the table.
+    // A paste event is how the Web brings the clipboard item.
+    for (step, item, paste_event, expected) in [
+        ("table copy, key", copied.clone(), false, &one),
+        ("table copy, paste event", copied, true, &one),
+        (
+            "foreign text, key",
+            ClipboardItem::new_string("Sales, APAC".into()),
+            false,
+            &two,
+        ),
+        ("foreign HTML, paste event", foreign_html, true, &two),
+    ] {
+        table.select_cell("r2", "target");
+        if paste_event {
+            table.paste_event(item);
+        } else {
+            table.clipboard(|cx| cx.write_to_clipboard(item));
+            table.key("v", undo_modifiers());
+        }
+        assert_eq!(&target_labels(&table), expected, "{step}");
+        table.undo();
+        let restored = table.read();
+        assert_eq!(restored.cells, before.cells, "{step}");
+        assert_eq!(restored.columns, before.columns, "{step}");
+    }
+}

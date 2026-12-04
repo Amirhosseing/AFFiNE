@@ -50,6 +50,9 @@ impl EntityInputHandler for PlaygroundView {
             }
             return;
         }
+        if self.paste_into_focused_database_cell(&item, cx) {
+            return;
+        }
         if self.mode == crate::PlaygroundMode::Page && self.page_readonly {
             return;
         }

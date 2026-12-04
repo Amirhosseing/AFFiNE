@@ -86,6 +86,73 @@ pub(super) fn toolbar_chrome_tokens(
     (panel_bg, border_col, shadows)
 }
 
+/// Theme colors shared by every palette dot of the element toolbar and its color popovers.
+#[derive(Clone, Copy)]
+pub(super) struct ColorDotTokens {
+    panel_bg: Hsla,
+    border: Hsla,
+    dark_ring: Hsla,
+    slash: Hsla,
+    dark: bool,
+}
+
+impl ColorDotTokens {
+    pub(super) fn new(palette: &Palette, theme: PlaygroundTheme) -> Self {
+        let (panel_bg, border, _) = toolbar_chrome_tokens(palette, theme);
+        Self {
+            panel_bg,
+            border,
+            dark_ring: palette.text_secondary,
+            slash: theme
+                .css_color("--affine-error-color")
+                .unwrap_or(palette.brand),
+            dark: theme == PlaygroundTheme::Dark,
+        }
+    }
+}
+
+/// Paints a round palette dot of `diameter` centered in `bounds`. A dot that would merge into
+/// the dark panel gets a 1 px ring, and a transparent color shows the panel crossed by a
+/// diagonal slash.
+pub(super) fn paint_color_dot(
+    bounds: Bounds<ui::Pixels>,
+    diameter: f32,
+    color: Hsla,
+    transparent: bool,
+    tokens: ColorDotTokens,
+    window: &mut Window,
+) {
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let fill = if transparent { tokens.panel_bg } else { color };
+    let dark_dot = tokens.dark && fill.l < 0.3;
+    let (ring_w, ring) = if dark_dot {
+        (1.0, tokens.dark_ring)
+    } else {
+        (0.5, tokens.border)
+    };
+    window.paint_quad(ui::quad(
+        Bounds::new(
+            point(px(cx - diameter * 0.5), px(cy - diameter * 0.5)),
+            size(px(diameter), px(diameter)),
+        ),
+        Corners::all(px(diameter * 0.5)),
+        fill,
+        Edges::all(px(ring_w)),
+        ring,
+        BorderStyle::Solid,
+    ));
+    if transparent {
+        let half = diameter * 5.0 / 16.0;
+        let mut slash = ui::PathBuilder::stroke(px(1.25));
+        slash.move_to(point(px(cx - half), px(cy + half)));
+        slash.line_to(point(px(cx + half), px(cy - half)));
+        if let Ok(path) = slash.build() {
+            window.paint_path(path, tokens.slash);
+        }
+    }
+}
+
 /// Stop left/right/middle mouse presses and wheel scroll from leaking through floating chrome.
 pub(super) fn isolate_floating_chrome(el: ui::Div) -> ui::Div {
     el.cursor_default()

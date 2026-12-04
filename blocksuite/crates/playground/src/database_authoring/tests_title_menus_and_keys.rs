@@ -129,8 +129,8 @@ impl Table {
         self.key("z", undo_modifiers());
     }
 
-    pub(super) fn clipboard(&self, f: impl FnOnce(&mut App)) {
-        self.app.update(f);
+    pub(super) fn clipboard<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
+        self.app.update(f)
     }
 
     pub(super) fn select_cell(&self, row: &str, column: &str) {
@@ -139,6 +139,11 @@ impl Table {
             if row_id == row && column_id == column)
         });
         self.key("escape", Modifiers::default());
+    }
+
+    /// Paste `item` the way a browser `paste` event brings it.
+    pub(super) fn paste_event(&self, item: ClipboardItem) {
+        self.update(|view, window, cx| view.paste(item, window, cx));
     }
 
     pub(super) fn paste_text(&self, text: &str) {

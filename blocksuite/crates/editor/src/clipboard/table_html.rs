@@ -70,7 +70,7 @@ impl TableBlock {
     }
 }
 
-pub(super) fn table_area_html(rows: &[Vec<String>]) -> String {
+pub fn table_area_html(rows: &[Vec<String>]) -> String {
     let mut html = String::from("<table style=\"border-collapse: collapse;\"><tbody>");
     for row in rows {
         html.push_str("<tr>");

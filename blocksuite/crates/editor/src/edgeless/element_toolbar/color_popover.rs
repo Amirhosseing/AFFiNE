@@ -16,7 +16,7 @@ use super::{
     EDGELESS_VIEWPORT_ID, EdgelessAuthoringState, EdgelessElementAction,
     EdgelessElementToolbarHost, ElementColorSlot, ElementToolbarSummary,
     color_value_matches_swatch, palette_for_slot, parse_custom_hex_color,
-    widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
+    widgets::{ColorDotTokens, isolate_floating_chrome, paint_color_dot, toolbar_chrome_tokens},
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -63,9 +63,7 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
 
     let hover_bg = palette.hover;
     let brand_col = palette.brand;
-    let slash_col = theme
-        .css_color("--affine-error-color")
-        .unwrap_or(palette.brand);
+    let dot_tokens = ColorDotTokens::new(palette, theme);
     let slot_tag = match slot {
         ElementColorSlot::Fill => "fill",
         ElementColorSlot::Stroke => "stroke",
@@ -102,13 +100,6 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
             let selected = color_value_matches_swatch(current_val, swatch, theme, ignore_alpha);
             let wire_val = swatch.to_color_value();
             let el_id = SharedString::from(format!("el-tb-swatch-{slot_tag}-{}", swatch.key));
-            let swatch_bg = if is_transparent { panel_bg } else { color };
-            let dark_swatch = theme == PlaygroundTheme::Dark && color.l < 0.3;
-            let stroke = if dark_swatch {
-                palette.text_secondary
-            } else {
-                border_col
-            };
             row = row.child(
                 div()
                     .id(el_id)
@@ -161,26 +152,14 @@ pub(super) fn build_color_picker_pill<V: EdgelessElementToolbarHost>(
                                         BorderStyle::Solid,
                                     ));
                                 }
-                                let dot = 16.0_f32;
-                                window.paint_quad(ui::quad(
-                                    Bounds::new(
-                                        point(px(cx_b - dot * 0.5), px(cy_b - dot * 0.5)),
-                                        size(px(dot), px(dot)),
-                                    ),
-                                    Corners::all(px(dot * 0.5)),
-                                    swatch_bg,
-                                    Edges::all(px(if dark_swatch { 1.0 } else { 0.5 })),
-                                    stroke,
-                                    BorderStyle::Solid,
-                                ));
-                                if is_transparent {
-                                    let mut slash = ui::PathBuilder::stroke(px(1.25));
-                                    slash.move_to(point(px(cx_b - 5.0), px(cy_b + 5.0)));
-                                    slash.line_to(point(px(cx_b + 5.0), px(cy_b - 5.0)));
-                                    if let Ok(path) = slash.build() {
-                                        window.paint_path(path, slash_col);
-                                    }
-                                }
+                                paint_color_dot(
+                                    bounds,
+                                    16.0,
+                                    color,
+                                    is_transparent,
+                                    dot_tokens,
+                                    window,
+                                );
                             },
                         )
                         .w(px(cell))

@@ -271,7 +271,6 @@ pub fn build_edgeless_element_toolbar<V: EdgelessElementToolbarHost>(
         compact,
         palette,
         panel_bg,
-        border_col,
         cx,
     );
     if row.items.len() == type_start {

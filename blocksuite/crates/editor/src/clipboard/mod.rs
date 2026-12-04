@@ -18,6 +18,7 @@ use y_octo::{TextDeltaOp, TextInsert};
 
 use html::{blocks_html, parse_html_blocks};
 pub use html::{decode_html_snapshot, encode_html_snapshot};
+pub use table_html::table_area_html;
 
 pub const SNAPSHOT_MIME: &str = "application/x-blocksuite-snapshot";
 
@@ -634,11 +635,15 @@ fn table_area_tsv(rows: &[Vec<String>]) -> String {
         .join("\n")
 }
 
-pub fn write_table_area(rows: &[Vec<String>], _cx: &mut ui::App) {
-    let plain = table_area_tsv(rows);
-    let html = table_html::table_area_html(rows);
+pub fn write_table_area(rows: &[Vec<String>], cx: &mut ui::App) {
+    write_text_and_html(table_area_tsv(rows), table_area_html(rows), cx);
+}
+
+/// Write `text/plain` and `text/html`. A paste reads the HTML from the
+/// `text/html` key of the item metadata on every platform.
+pub fn write_text_and_html(plain: String, html: String, _cx: &mut ui::App) {
     #[cfg(target_family = "wasm")]
-    browser::write_table_area(&plain, &html);
+    browser::write_text_and_html(&plain, &html);
     #[cfg(not(target_family = "wasm"))]
     _cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
         plain,
@@ -675,7 +680,7 @@ export function writeSliceClipboard(plain, html, md, json) {
         #[wasm_bindgen(js_name=writeSliceClipboard)]
         fn write_slice(plain: &str, html: &str, md: &str, json: &str);
     }
-    pub(super) fn write_table_area(plain: &str, html: &str) {
+    pub(super) fn write_text_and_html(plain: &str, html: &str) {
         write_slice(plain, html, "", "");
     }
 

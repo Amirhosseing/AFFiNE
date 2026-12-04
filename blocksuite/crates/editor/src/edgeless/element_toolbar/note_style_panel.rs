@@ -22,7 +22,7 @@ use super::{
     EDGELESS_VIEWPORT_ID, EdgelessElementAction, EdgelessElementToolbarHost, ElementColorSlot,
     ElementToolbarSummary, NOTE_BACKGROUND_PALETTES, NOTE_BORDER_SIZES, NOTE_CORNER_RADII,
     NOTE_SCALE_PRESETS, NOTE_SHADOW_PRESETS, color_value_matches_swatch,
-    widgets::{isolate_floating_chrome, toolbar_chrome_tokens},
+    widgets::{ColorDotTokens, isolate_floating_chrome, paint_color_dot, toolbar_chrome_tokens},
 };
 
 fn section_title(label: &'static str, palette: &Palette) -> ui::Div {
@@ -46,9 +46,6 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
     let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
     let hover_bg = palette.hover;
     let brand = palette.brand;
-    let slash_col = theme
-        .css_color("--affine-error-color")
-        .unwrap_or(palette.brand);
 
     const PANEL_W: f32 = 274.0;
     const PANEL_H: f32 = 316.0;
@@ -84,22 +81,13 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
 
     // 1. Background color swatches (9 Note colors).
     panel = panel.child(section_title("Background", palette));
-    let swatch_border = if theme == PlaygroundTheme::Dark {
-        palette.text_secondary
-    } else {
-        border_col
-    };
+    let dot_tokens = ColorDotTokens::new(palette, theme);
     let mut color_row = div().flex().items_center().gap(px(4.0));
     for swatch in NOTE_BACKGROUND_PALETTES {
         let color = swatch.resolve_hsla(theme);
         let is_transparent = swatch.is_transparent();
         let selected = color_value_matches_swatch(&summary.fill_color_value, swatch, theme, false);
         let wire_val = swatch.to_color_value();
-        let swatch_bg = if is_transparent {
-            ui::Hsla::white()
-        } else {
-            color
-        };
         color_row = color_row.child(
             div()
                 .id(SharedString::from(format!("el-tb-note-bg-{}", swatch.key)))
@@ -153,25 +141,14 @@ pub(super) fn build_note_style_panel<V: EdgelessElementToolbarHost>(
                                     BorderStyle::Solid,
                                 ));
                             }
-                            window.paint_quad(ui::quad(
-                                Bounds::new(
-                                    point(px(ox + dx), px(oy + dy)),
-                                    size(px(side), px(side)),
-                                ),
-                                Corners::all(px(side * 0.5)),
-                                swatch_bg,
-                                Edges::all(px(1.0)),
-                                swatch_border,
-                                BorderStyle::Solid,
-                            ));
-                            if is_transparent {
-                                let mut pb = ui::PathBuilder::stroke(px(1.5));
-                                pb.move_to(point(px(ox + dx + 3.0), px(oy + dy + side - 3.0)));
-                                pb.line_to(point(px(ox + dx + side - 3.0), px(oy + dy + 3.0)));
-                                if let Ok(path) = pb.build() {
-                                    window.paint_path(path, slash_col);
-                                }
-                            }
+                            paint_color_dot(
+                                bounds,
+                                side,
+                                color,
+                                is_transparent,
+                                dot_tokens,
+                                window,
+                            );
                         },
                     )
                     .w(px(24.0))
