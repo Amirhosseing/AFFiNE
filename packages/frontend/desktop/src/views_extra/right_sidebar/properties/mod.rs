@@ -1,3 +1,4 @@
+mod cache;
 mod custom_rows;
 mod database_backlinks;
 mod focus;
@@ -8,7 +9,10 @@ mod property_input;
 mod row_order;
 mod tag_input;
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
@@ -186,6 +190,7 @@ fn create_doc_tag(state: &mut DesktopAppState, doc: &str, name: &str) -> bool {
 pub(super) struct PropertiesScrollState {
     pub(super) offset: f32,
     focused_stop: Cell<Option<FocusHandle>>,
+    cache: Rc<RefCell<cache::PanelCache>>,
     content_y: Rc<Cell<f32>>,
     add_tag: PropertyFocusStop,
     outgoing: LinkSection,
@@ -202,6 +207,7 @@ impl PropertiesScrollState {
         Self {
             offset: 0.0,
             focused_stop: Cell::default(),
+            cache: Rc::default(),
             content_y: Rc::default(),
             add_tag: PropertyFocusStop::new(app),
             outgoing: LinkSection::new(app),
@@ -258,8 +264,11 @@ impl RenderOnce for Properties {
             |_, cx| PropertiesScrollState::new(cx),
         );
         let palette = self.palette;
-        let custom_rows = self.shell.update(app, |shell, _| {
-            shell.state.store.custom_property_rows(&self.doc)
+        let cache = Rc::clone(&scroll.read(app).cache);
+        let (custom_rows, backlinks) = self.shell.update(app, |shell, _| {
+            cache
+                .borrow_mut()
+                .resolve(&mut shell.state.store, &self.doc)
         });
         let state_ref = self.shell.read(app);
         let store = &state_ref.state.store;
@@ -357,7 +366,6 @@ impl RenderOnce for Properties {
             .filter_map(|id| store.get_doc(id).map(|entry| &entry.meta))
             .filter(|doc| !doc.trashed)
             .collect();
-        let backlinks = store.backlinks_for(&self.doc);
         let backlinks_height = if scroll_read.backlinks.collapsed {
             0.0
         } else {
@@ -719,20 +727,40 @@ impl Properties {
     }
 }
 
-fn property(label: &str, value: Div, palette: DesktopPalette) -> Div {
+/// Name column width, row gap, and cell padding of Web `property.css.ts`.
+const NAME_WIDTH: f32 = 160.0;
+const ROW_GAP: f32 = 4.0;
+const CELL_PADDING: f32 = 4.0;
+const ROW_HEIGHT: f32 = 30.0;
+
+/// A property row: a fixed name column, then a value that wraps below the name when it
+/// does not fit beside it.
+fn property_row(name: Div, value: Div) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_start()
-        .gap(px(10.0))
+        .gap(px(ROW_GAP))
+        .min_h(px(ROW_HEIGHT))
         .w_full()
         .text_size(px(13.0))
+        .line_height(px(22.0))
         .child(
-            div()
-                .w(px(76.0))
+            name.w(px(NAME_WIDTH))
                 .flex_shrink(0.0)
-                .whitespace_nowrap()
-                .text_color(palette.text_muted)
-                .child(label.to_owned()),
+                .min_w_0()
+                .overflow_hidden(),
         )
-        .child(value.flex_1().min_w_0().text_color(palette.text_primary))
+        .child(value.flex_1())
+}
+
+fn property(label: &str, value: Div, palette: DesktopPalette) -> Div {
+    property_row(
+        div()
+            .p(px(CELL_PADDING))
+            .whitespace_nowrap()
+            .text_color(palette.text_muted)
+            .child(label.to_owned()),
+        value.p(px(CELL_PADDING)).text_color(palette.text_primary),
+    )
 }

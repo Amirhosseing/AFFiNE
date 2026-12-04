@@ -19,9 +19,9 @@ use super::{
 
 const KINDS: [(&str, &str, IconDef); 4] = [
     ("text", "Text", icons::TEXT),
-    ("number", "Number", icons::NUMBERED_LIST),
+    ("number", "Number", icons::NUMBER),
     ("checkbox", "Checkbox", icons::CHECKBOX_CHECKED_LINEAR),
-    ("date", "Date", icons::TODAY),
+    ("date", "Date", icons::DATE_TIME),
 ];
 
 const VISIBILITY: [(&str, &str); 3] = [
@@ -257,6 +257,8 @@ impl Panel<'_> {
         let id = &row.info.id;
         let palette = self.properties.palette;
         let name = if writable {
+            // The one-pixel focus border and three pixels of padding place the icon at the
+            // cell padding of a read-only name.
             div().child(
                 self.menu_trigger(
                     &format!("{id}.name"),
@@ -264,28 +266,21 @@ impl Panel<'_> {
                     row.icon,
                     Menu::Edit(id.clone()),
                 )
-                .w_full(),
+                .w_full()
+                .min_h(px(super::ROW_HEIGHT))
+                .px(px(super::CELL_PADDING - 1.0)),
             )
         } else {
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .p(px(super::CELL_PADDING))
                 .child(icon(row.icon, palette.text_muted))
                 .child(row.label.to_owned())
         };
-        let mut element = div()
-            .flex()
-            .items_start()
-            .gap(px(6.0))
-            .min_h(px(30.0))
-            .text_size(px(13.0))
-            .child(
-                name.w(ui::relative(0.4))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(palette.text_muted),
-            );
+        let name = name.text_color(palette.text_muted);
+        let mut value = div().flex().items_start().min_w_0();
         let value_id = format!("{id}.value");
         if row.kind == "Checkbox" {
             let checked = row.value == "true";
@@ -297,11 +292,11 @@ impl Panel<'_> {
             if writable {
                 let save = self.value_commit(id);
                 let (button, stop) = self.control(&value_id, "", Some(glyph));
-                element = element.child(activate(button, stop, move |_, app| {
+                value = value.child(activate(button, stop, move |_, app| {
                     save((!checked).to_string(), app);
                 }));
             } else {
-                element = element.child(icon(glyph, palette.text_muted));
+                value = value.child(icon(glyph, palette.text_muted));
             }
         } else if writable {
             let hint = if row.kind == "Date" {
@@ -316,13 +311,13 @@ impl Panel<'_> {
                 Some(self.value_commit(id)),
                 row.kind == "Text",
             );
-            element = element.child(div().flex_1().min_w_0().child(field));
+            value = value.child(div().flex_1().min_w_0().child(field));
             if row.kind == "Date" {
                 let today = &self.properties.shell.read(self.app).state.today_date;
                 let month = date_month(row.value)
                     .or_else(|| date_month(today))
                     .unwrap_or_default();
-                element = element.child(
+                value = value.child(
                     self.menu_trigger(
                         &format!("{id}.calendar"),
                         "",
@@ -332,11 +327,11 @@ impl Panel<'_> {
                             month,
                         },
                     )
-                    .px(px(4.0)),
+                    .px(px(2.0)),
                 );
             }
         } else {
-            element = element.child(div().flex_1().min_w_0().line_height(px(22.0)).child(
+            value = value.child(div().flex_1().min_w_0().line_height(px(22.0)).child(
                 if row.value.is_empty() {
                     "Empty".to_owned()
                 } else {
@@ -344,7 +339,7 @@ impl Panel<'_> {
                 },
             ));
         }
-        element
+        super::property_row(name, value)
     }
 
     fn value_commit(&self, id: &str) -> Commit {

@@ -166,7 +166,7 @@ impl Properties {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn backlinks_section(
         &self,
-        backlinks: &[&DesktopDocMeta],
+        backlinks: &[String],
         offset: f32,
         viewport_height: f32,
         backlinks_top: f32,
@@ -193,9 +193,13 @@ impl Properties {
         if slice.leading_spacer > 0.0 {
             items = items.child(div().h(px(slice.leading_spacer)).flex_shrink(0.0));
         }
-        for (idx_in_slice, doc) in backlinks[slice.visible_range.clone()].iter().enumerate() {
+        let store = &self.shell.read(app).state.store;
+        for (idx_in_slice, id) in backlinks[slice.visible_range.clone()].iter().enumerate() {
             let index = slice.visible_range.start + idx_in_slice;
-            let mut row = self.link_row(direction, doc);
+            let Some(entry) = store.get_doc(id) else {
+                continue;
+            };
+            let mut row = self.link_row(direction, &entry.meta);
             if index + 1 < count {
                 row = row.mb(px(LINK_ROW_GAP));
             }
