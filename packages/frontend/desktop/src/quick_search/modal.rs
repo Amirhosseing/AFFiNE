@@ -202,7 +202,6 @@ impl RenderOnce for QuickSearchModal {
             let title = highlighted(title, needle, palette);
             let subtitle = (!subtitle.is_empty()).then(|| highlighted(subtitle, needle, palette));
             let is_command = matches!(item, QuickSearchItem::Command(_));
-            let show_doc_keys = index == selected && matches!(item, QuickSearchItem::Doc { .. });
             let shell = self.shell.clone();
             rows.push((
                 offset,
@@ -261,7 +260,7 @@ impl RenderOnce for QuickSearchModal {
                                     .child(text)
                             })),
                     )
-                    .children((!show_doc_keys && !detail.is_empty()).then(|| {
+                    .children((!detail.is_empty()).then(|| {
                         let detail = div()
                             .flex_shrink(0.0)
                             .text_size(px(11.0))
@@ -272,29 +271,6 @@ impl RenderOnce for QuickSearchModal {
                         } else {
                             detail
                         }
-                    }))
-                    .children(show_doc_keys.then(|| {
-                        let keycap = |label| {
-                            div()
-                                .bg(keycap_bg)
-                                .px(px(4.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(palette.text_secondary)
-                                .child(label)
-                        };
-                        let peek = match (is_mac, !compact) {
-                            (true, true) => "⌥↵ Peek",
-                            (false, true) => "Alt+↵ Peek",
-                            (true, false) => "⌥↵",
-                            (false, false) => "Alt+↵",
-                        };
-                        div()
-                            .flex()
-                            .flex_shrink(0.0)
-                            .gap(px(4.0))
-                            .children((!compact).then(|| keycap("⇧↵ Split")))
-                            .child(keycap(peek))
                     }))
                     .into_any_element(),
             ));
@@ -999,8 +975,8 @@ mod tests {
         };
         for (enter, split, peek) in [
             ("enter", false, false),
-            ("alt-enter", false, true),
-            ("shift-enter", true, false),
+            ("shift-enter", false, true),
+            ("alt-enter", true, false),
         ] {
             app.update(|cx| {
                 handle

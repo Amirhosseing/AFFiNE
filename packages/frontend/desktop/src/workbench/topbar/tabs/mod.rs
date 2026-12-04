@@ -377,8 +377,8 @@ struct TabStripScroll {
     new: FocusHandle,
     entry: Option<TabEntry>,
     menu: Option<menu::TabMenu>,
-    /// The tab under the middle button press, which closes when the button goes up on it.
-    middle_down: Option<u64>,
+    /// The tab and view button under the middle button press.
+    middle_down: Option<(u64, Option<usize>)>,
 }
 
 impl TabStripScroll {
@@ -1184,25 +1184,36 @@ mod tests {
     }
 
     #[test]
-    fn the_middle_button_closes_a_tab_only_when_it_goes_down_and_up_on_that_tab() {
-        let shell = Shell::with_tabs_in(ThemeMode::Light, 3, 0);
-        shell.update(|shell, _, cx| {
-            let pinned = shell.state.split.panes[0].tabs[2].id;
-            shell.state.split.set_app_tab_pinned(pinned, true);
-            cx.notify();
-        });
-        shell.frame();
-        let position = |index: usize| {
-            let b = shell
-                .bounds(&format!("desktop.app_tabs.tab.{index}"))
-                .expect("tab");
-            point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
-        };
-        let middle = |down: usize, up: usize| {
-            for (index, pressed) in [(down, true), (up, false)] {
-                let position = position(index);
-                let held = (!pressed).then_some(MouseButton::Middle);
-                shell.pointer(position, held);
+    fn the_middle_button_closes_a_tab_only_on_release_over_the_pressed_view() {
+        let pinned = "desktop.app_tabs.tab.0";
+        let left = "desktop.app_tabs.tab.1";
+        let right = "desktop.app_tabs.tab.1.view.1";
+        let single = "desktop.app_tabs.tab.2";
+        for (down, up, closed) in [
+            (left, left, Some(1)),
+            (right, right, Some(1)),
+            (left, right, None),
+            (left, single, None),
+            (pinned, pinned, Some(0)),
+            (single, single, Some(2)),
+        ] {
+            let shell = Shell::with_tabs_in(ThemeMode::Light, 3, 0);
+            shell.press(single, MouseButton::Right);
+            shell.click("desktop.app_tabs.menu.pin");
+            shell.press(left, MouseButton::Right);
+            shell.click("desktop.app_tabs.menu.split");
+            let mut expected = shell.tab_ids();
+            if let Some(index) = closed {
+                expected.remove(index);
+            }
+            let position = |id| {
+                let b = shell
+                    .bounds(id)
+                    .unwrap_or_else(|| panic!("missing tab view {id}"));
+                point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+            };
+            for (position, pressed) in [(position(down), true), (position(up), false)] {
+                shell.pointer(position, (!pressed).then_some(MouseButton::Middle));
                 shell.window.dispatch_input(if pressed {
                     PlatformInput::MouseDown(ui::MouseDownEvent {
                         button: MouseButton::Middle,
@@ -1221,15 +1232,8 @@ mod tests {
                 });
             }
             shell.frame();
-        };
-        let ids = shell.tab_ids();
-        middle(1, 2);
-        assert_eq!(shell.tab_ids(), ids);
-        // The pinned tab comes first and closes as well.
-        middle(0, 0);
-        assert_eq!(shell.tab_ids(), ids[1..]);
-        middle(1, 1);
-        assert_eq!(shell.tab_ids(), ids[1..2]);
+            assert_eq!(shell.tab_ids(), expected, "{down} -> {up}");
+        }
     }
 
     #[test]

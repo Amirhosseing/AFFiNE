@@ -195,6 +195,7 @@ pub(super) fn render_tab_range(
                     ui::snap_id!("desktop.app_tabs.tab.{idx}.view.{view}"),
                 )
             };
+            let target = (tab_id, (!tab.pinned || view_count > 1).then_some(view));
             let ControlId { element, snapshot } = id;
             let mut view_button = div()
                 .id(element)
@@ -210,33 +211,36 @@ pub(super) fn render_tab_range(
                         cx.notify();
                     }
                 }))
-                .group(VIEW_GROUP)
-                // The middle button closes a tab when it goes down and up on that tab.
                 .on_mouse_down(MouseButton::Middle, {
                     let state = menu_state.clone();
                     move |_, _, app| {
-                        state.update(app, |stored, _| stored.middle_down = Some(tab_id));
+                        state.update(app, |stored, _| stored.middle_down = Some(target));
                     }
                 })
                 .on_mouse_up_out(MouseButton::Middle, {
                     let state = menu_state.clone();
                     move |_, _, app| {
                         state.update(app, |stored, _| {
-                            stored.middle_down.take_if(|pressed| *pressed == tab_id);
+                            stored.middle_down.take_if(|pressed| *pressed == target);
                         });
                     }
                 })
                 .on_mouse_up(MouseButton::Middle, {
                     let state = menu_state.clone();
                     cx.listener(move |shell, _, window, cx| {
-                        let pressed = state.update(cx, |stored, _| stored.middle_down.take());
-                        shell.sync_editors(cx);
-                        if pressed == Some(tab_id) && shell.state.split.close_app_tab(tab_id) {
-                            window.focus(&shell.focus_handle, cx);
-                            cx.notify();
+                        let pressed = state.update(cx, |stored, _| {
+                            stored.middle_down.take_if(|pressed| *pressed == target)
+                        });
+                        if pressed.is_some() {
+                            shell.sync_editors(cx);
+                            if shell.state.split.close_app_tab(tab_id) {
+                                window.focus(&shell.focus_handle, cx);
+                                cx.notify();
+                            }
                         }
                     })
                 })
+                .group(VIEW_GROUP)
                 .on_mouse_down(
                     MouseButton::Right,
                     menu::open_listener(tab_id, view, menu_state.clone()),

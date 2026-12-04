@@ -354,6 +354,8 @@ pub struct SplitLayout {
     pub active_pane: usize,
     /// Relative width ratio of the first pane in 2-pane horizontal split (`0.25..=0.75`).
     pub split_ratio: f32,
+    /// The shell has read the local tab layouts before applying any startup route.
+    pub(crate) local_tabs_loaded: bool,
     next_pane_id: PaneId,
     three_pane_dividers: [f32; 2],
     app_tab_owner: u64,
@@ -377,6 +379,7 @@ impl SplitLayout {
             panes: vec![PaneState::new(1, scope, initial_route, mode)],
             active_pane: 0,
             split_ratio: 0.5,
+            local_tabs_loaded: false,
             next_pane_id: 2,
             three_pane_dividers: [1.0 / 3.0, 2.0 / 3.0],
             app_tab_owner: 1,
@@ -726,6 +729,20 @@ impl SplitLayout {
             self.active_pane = last;
             last
         }
+    }
+
+    pub(crate) fn replace_active_split(
+        &mut self,
+        scope: Scope,
+        route: DesktopRoute,
+        mode: DocViewMode,
+    ) {
+        self.panes.truncate(1);
+        self.active_pane = 0;
+        self.split_ratio = 0.5;
+        self.three_pane_dividers = [1.0 / 3.0, 2.0 / 3.0];
+        self.panes[0].navigate(scope.clone(), route.clone(), Some(mode));
+        self.open_in_split(scope, route, mode.toggle());
     }
 
     /// Split the currently active document side-by-side in the opposite mode (`Page` <-> `Edgeless`).

@@ -574,6 +574,19 @@ impl DesktopShellView {
         if readonly {
             return workspaces;
         }
+        if self.local.is_none()
+            && !self.state.split.local_tabs_loaded
+            && !self
+                .state
+                .parked_layouts
+                .values()
+                .any(|layout| layout.local_tabs_loaded)
+        {
+            self.state
+                .restore_saved_tabs(|id| workspaces.store.tabs(id));
+            self.state.split.local_tabs_loaded = true;
+            cx.notify();
+        }
         self.editor_host.bind_local_media(&workspaces, cx);
         self.local = Some(LocalBinding {
             workspaces: workspaces.clone(),
@@ -843,8 +856,7 @@ mod tests {
         let app =
             Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
         let mount = |local: &Rc<MemoryStore>| {
-            let (mut state, sessions) = open(local);
-            state.restore_saved_tabs(|id| local.tabs(id));
+            let (state, sessions) = open(local);
             app.update(|cx| {
                 cx.new(|cx| {
                     let mut shell = DesktopShellView::new(state, cx);

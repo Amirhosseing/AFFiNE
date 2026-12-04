@@ -8,7 +8,7 @@ use ui::{
 };
 
 use crate::{
-    DesktopPalette,
+    DesktopPalette, DesktopRoute,
     quick_search::{QUICK_SEARCH_HEIGHT, QuickSearchItem},
 };
 
@@ -217,19 +217,47 @@ impl DesktopShellView {
         cx: &mut Context<Self>,
     ) {
         self.sync_editors(cx);
-        let split = (modifiers.shift || modifiers.platform || modifiers.control)
-            && window.viewport_size().width >= px(SPLIT_BREAKPOINT);
+        let wide = window.viewport_size().width >= px(SPLIT_BREAKPOINT);
         match item {
             QuickSearchItem::Doc { doc_id, .. } => {
-                if modifiers.alt {
+                if modifiers.shift {
                     self.dismiss_modal(window, cx);
-                    self.state.open_peek_view(&doc_id);
+                    self.state.open_peek_view_with_mode(&doc_id, None);
+                } else if modifiers.platform || modifiers.control {
+                    #[cfg(target_arch = "wasm32")]
+                    if self.state.web_chrome {
+                        self.save_local_workspaces();
+                        let url = playground::BlockLink::document_url(
+                            "",
+                            &self.state.store.active_workspace().id,
+                            &doc_id,
+                            None,
+                            &[] as &[&str],
+                            &[] as &[&str],
+                            true,
+                        );
+                        crate::wasm_entry::open_document_tab(&url, "_blank", "noopener");
+                        self.dismiss_modal(window, cx);
+                        return;
+                    }
+                    self.state.open_header_doc_in_new_tab(&doc_id);
+                    self.modal_return_focus = Some(self.focus_handle.clone());
+                    self.dismiss_modal(window, cx);
+                } else if modifiers.alt && wide {
+                    self.open_search_result(&doc_id, true, window, cx);
                 } else {
-                    self.open_search_result(&doc_id, split, window, cx);
+                    self.state.navigate_active_pane(DesktopRoute::Doc(doc_id));
+                    self.state.split.sync_app_tab();
+                    if self.docked_sidebar_open.is_some() {
+                        self.state.sidebar.open = false;
+                    }
+                    self.modal_return_focus = Some(self.focus_handle.clone());
+                    self.dismiss_modal(window, cx);
                 }
             }
             QuickSearchItem::Command(command) => self.submit_search_command(command, window, cx),
             group => {
+                let split = wide && (modifiers.shift || modifiers.platform || modifiers.control);
                 self.state.open_search_group(group, split);
                 if self.docked_sidebar_open.is_some() {
                     self.state.sidebar.open = false;
@@ -727,37 +755,96 @@ mod tests {
     }
 
     #[test]
-    fn quick_search_document_enter_modifiers_open_split_peek_or_current_pane() {
+    fn quick_search_document_click_and_enter_use_document_link_modifiers() {
         use crate::DocViewMode;
+        use ui::{MouseButton, MouseMoveEvent, MouseUpEvent, PlatformInput};
 
-        for (width, key, split, peek) in [
-            (1280, "enter", false, false),
-            (640, "shift-enter", true, false),
-            (639, "shift-enter", false, false),
-            (1280, "ctrl-enter", true, false),
-            (1280, "alt-enter", false, true),
+        for (width, key, tabs, panes, peek) in [
+            (1280, "enter", 1, 1, false),
+            (1280, "shift-enter", 1, 1, true),
+            (639, "shift-enter", 1, 1, true),
+            (1280, "ctrl-enter", 2, 1, false),
+            (1280, "cmd-enter", 2, 1, false),
+            (640, "alt-enter", 1, 2, false),
+            (639, "alt-enter", 1, 1, false),
         ] {
-            let app = TestShell::new(width, 800);
-            app.shell(|shell, window, cx| shell.open_search(window, cx));
-            app.frame();
-            app.input(|input| input.replace_text_in_range(None, "Release Spatial Board"));
-            app.key(key);
-            app.shell(|shell, window, cx| {
-                assert!(!shell.state.quick_search.open, "{key}");
-                assert_eq!(shell.state.split.is_split(), split, "{key}");
-                assert_eq!(shell.state.split.active_pane, usize::from(split), "{key}");
-                if peek {
-                    assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-board"));
-                    assert!(shell.peek_focus.editor_scope.contains_focused(window, cx));
-                    let editor = shell.editor_host().peek_entity().expect("Peek editor");
-                    assert_eq!(editor.read(cx).mode(), playground::PlaygroundMode::Edgeless);
+            for (web_chrome, click) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let app = TestShell::new(width, 800);
+                let original_tab_id = app.shell(|shell, window, cx| {
+                    shell.state.web_chrome = web_chrome;
+                    shell.open_search(window, cx);
+                    let pane = &shell.state.split.panes[0];
+                    assert_eq!(pane.tabs.len(), 1);
+                    pane.active_tab().id
+                });
+                app.frame();
+                app.input(|input| input.replace_text_in_range(None, "Release Spatial Board"));
+                if click {
+                    let modifiers = Keystroke::parse(key).unwrap().modifiers;
+                    let position = app.shell(|_, window, _| {
+                        let b = window.frame_snapshot().elements["desktop.qs.doc.doc-board"].bounds;
+                        point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+                    });
+                    app.window
+                        .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button: None,
+                            modifiers,
+                        }));
+                    app.window
+                        .dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers,
+                            click_count: 1,
+                            first_mouse: false,
+                        }));
+                    app.window
+                        .dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers,
+                            click_count: 1,
+                        }));
+                    app.frame();
                 } else {
-                    assert!(!shell.state.peek_view.is_open());
-                    let active = shell.state.split.active();
-                    assert_eq!(active.active_route().doc_id(), Some("doc-board"), "{key}");
-                    assert_eq!(active.active_mode(), DocViewMode::Edgeless, "{key}");
+                    app.key(key);
                 }
-            });
+                app.shell(|shell, window, cx| {
+                    let split = &shell.state.split;
+                    let context = format!("{key}, click={click}, web_chrome={web_chrome}");
+                    assert!(!shell.state.quick_search.open, "{context}");
+                    let tab_pane = &split.panes[0];
+                    // The native test host uses app tabs for Cmd/Ctrl in either chrome mode.
+                    assert_eq!(tab_pane.tabs.len(), tabs, "{context}");
+                    assert_eq!(tab_pane.tabs[0].id, original_tab_id, "{context}");
+                    assert_eq!(
+                        tab_pane.active_tab().id != original_tab_id,
+                        tabs == 2,
+                        "{context}"
+                    );
+                    assert_eq!(split.panes.len(), panes, "{context}");
+                    assert_eq!(split.active_pane, panes - 1);
+                    if peek {
+                        assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-board"));
+                        assert_eq!(split.active().active_route().doc_id(), Some("doc-arch"));
+                        assert!(shell.peek_focus.editor_scope.contains_focused(window, cx));
+                        let editor = shell.editor_host().peek_entity().expect("Peek editor");
+                        assert_eq!(editor.read(cx).mode(), playground::PlaygroundMode::Edgeless);
+                    } else {
+                        assert!(!shell.state.peek_view.is_open());
+                        assert_eq!(split.active().active_route().doc_id(), Some("doc-board"));
+                        assert_eq!(split.active().active_mode(), DocViewMode::Edgeless);
+                        if tabs == 2 {
+                            assert_eq!(split.panes[0].tabs[0].route.doc_id(), Some("doc-arch"));
+                        }
+                        if panes == 2 {
+                            assert_eq!(split.panes[0].active_route().doc_id(), Some("doc-arch"));
+                        }
+                    }
+                });
+            }
         }
     }
 

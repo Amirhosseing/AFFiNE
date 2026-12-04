@@ -121,61 +121,103 @@ impl WebDesktopMountOptions {
         }
         // The kept tabs open first, then the route and the split view of the URL.
         state.restore_saved_tabs(|id| self.saved_tabs.get(id).cloned());
+        state.split.local_tabs_loaded = true;
         // A route in the URL belongs to the URL's workspace: never open it in another one.
         let workspace_matched = self
             .initial_workspace_id
             .as_ref()
             .is_none_or(|id| *id == state.store.active_workspace().id);
         let requested = |id: &Option<String>| id.clone().filter(|_| workspace_matched);
-        if let Some(doc_id) = requested(&self.initial_doc_id)
-            && state
-                .store
-                .get_doc(&doc_id)
-                .is_some_and(|doc| !doc.meta.trashed)
+        if let Some(doc_id) = self
+            .initial_doc_id
+            .as_deref()
+            .filter(|id| workspace_matched && state.is_openable_doc(id))
         {
-            state.navigate_active_pane(DesktopRoute::Doc(doc_id));
-            match self.initial_doc_mode {
-                Some(DocMode::Edgeless) => state.split.active_mut().set_mode(DocViewMode::Edgeless),
-                Some(DocMode::Page) => state.split.active_mut().set_mode(DocViewMode::Page),
-                None if self.initial_block_target(&state).is_some() => {
-                    state.split.active_mut().set_mode(DocViewMode::Page);
-                }
-                None => {}
+            self.open_initial_doc(&mut state, doc_id, self.has_initial_selection());
+        } else {
+            if let Some(tag_id) = requested(&self.initial_tag_id)
+                && state.store.views().tag(&tag_id).is_some()
+            {
+                state.navigate_active_pane(DesktopRoute::Tag(tag_id));
+            } else if let Some(collection_id) = requested(&self.initial_collection_id)
+                && state
+                    .store
+                    .collections
+                    .iter()
+                    .any(|collection| collection.id == collection_id)
+            {
+                state.navigate_active_pane(DesktopRoute::Collection(collection_id));
             }
-        } else if let Some(tag_id) = requested(&self.initial_tag_id)
-            && state.store.views().tag(&tag_id).is_some()
-        {
-            state.navigate_active_pane(DesktopRoute::Tag(tag_id));
-        } else if let Some(collection_id) = requested(&self.initial_collection_id)
-            && state
-                .store
-                .collections
-                .iter()
-                .any(|collection| collection.id == collection_id)
-        {
-            state.navigate_active_pane(DesktopRoute::Collection(collection_id));
-        }
-        if self.split_view {
-            let initial_pane = state.split.active_pane;
-            let reveal_selection = self.initial_block_target(&state).is_some();
-            state.open_split_edgeless_for_active_doc();
-            if reveal_selection {
-                state.split.focus_pane(initial_pane);
+            if self.split_view
+                && self.initial_doc_id.is_none()
+                && let Some(doc_id) = state
+                    .split
+                    .active()
+                    .active_route()
+                    .doc_id()
+                    .map(str::to_owned)
+                && state.is_openable_doc(&doc_id)
+            {
+                self.open_initial_doc(&mut state, &doc_id, false);
             }
         }
         Ok((state, sessions))
     }
 
-    fn initial_block_target(&self, state: &DesktopAppState) -> Option<(&str, &str)> {
-        let workspace = self.initial_workspace_id.as_deref()?;
-        let doc = self.initial_doc_id.as_deref()?;
-        let has_selection = !self.initial_block_ids.is_empty()
+    fn open_initial_doc(&self, state: &mut DesktopAppState, doc_id: &str, reveal: bool) {
+        let Some(default_mode) = state.openable_doc_mode(doc_id) else {
+            return;
+        };
+        let preferred = match self.initial_doc_mode {
+            Some(DocMode::Page) => Some(DocViewMode::Page),
+            Some(DocMode::Edgeless) => Some(DocViewMode::Edgeless),
+            None => reveal.then_some(DocViewMode::Page),
+        };
+        let route = DesktopRoute::Doc(doc_id.to_owned());
+        let scope = state.current_scope();
+        let split = &mut state.split;
+        if !self.split_view {
+            let mode = preferred
+                .or_else(|| (split.active().active_route() != &route).then_some(default_mode));
+            split.active_mut().navigate(scope, route, mode);
+            return;
+        }
+
+        if let [left, right] = split.panes.as_slice()
+            && left.active_route() == &route
+            && right.active_route() == &route
+            && left.active_mode() != right.active_mode()
+        {
+            if let Some(mode) = preferred {
+                split.focus_pane(usize::from(right.active_mode() == mode));
+            }
+        } else {
+            split.replace_active_split(scope, route, preferred.unwrap_or(default_mode));
+            if preferred.is_some() {
+                split.focus_pane(0);
+            }
+        }
+    }
+
+    fn has_initial_selection(&self) -> bool {
+        !self.initial_block_ids.is_empty()
             || (self.initial_doc_mode == Some(DocMode::Edgeless)
-                && !self.initial_element_ids.is_empty());
-        (has_selection
-            && workspace == state.store.active_workspace().id
+                && !self.initial_element_ids.is_empty())
+    }
+
+    fn initial_block_target<'a>(
+        &'a self,
+        state: &'a DesktopAppState,
+    ) -> Option<(&'a str, &'a str)> {
+        let workspace = &state.store.active_workspace().id;
+        let doc = self.initial_doc_id.as_deref()?;
+        (self.has_initial_selection()
+            && self
+                .initial_workspace_id
+                .as_ref()
+                .is_none_or(|id| id == workspace)
             && state.split.active().active_route().doc_id() == Some(doc))
-        .then_some((workspace, doc))
+        .then_some((workspace.as_str(), doc))
     }
 
     /// Mount a shell and queue the selection from the initial link.
@@ -660,7 +702,10 @@ mod tests {
         super::TEST_PAGE_WIDTH.with_borrow_mut(|value| *value = Some(full_width.to_string()));
     }
 
+    use std::{cell::RefCell, rc::Rc};
+
     use super::*;
+    use crate::workbench::LocalDocStore;
 
     #[test]
     fn cold_desktop_resolves_groups_in_the_requested_workspace_after_valid_docs() {
@@ -739,25 +784,30 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MountStore {
+        routes: RefCell<Vec<DesktopRoute>>,
+        tabs: RefCell<BTreeMap<String, String>>,
+    }
+
+    impl LocalDocStore for MountStore {
+        fn push_update(&self, _: &str, _: &str, _: Vec<u8>) {}
+        fn delete_doc(&self, _: &str, _: &str) {}
+        fn set_route(&self, _: &str, _: Option<&str>) {}
+        fn set_view_route(&self, _: &str, route: &DesktopRoute) {
+            self.routes.borrow_mut().push(route.clone());
+        }
+        fn set_tabs(&self, workspace: &str, tabs: &str) {
+            self.tabs.borrow_mut().insert(workspace.into(), tabs.into());
+        }
+        fn tabs(&self, workspace: &str) -> Option<String> {
+            self.tabs.borrow().get(workspace).cloned()
+        }
+    }
+
     #[test]
     fn cold_mount_opens_kept_tabs_then_the_url_route_and_split_modes_before_the_first_route_write()
     {
-        use std::rc::Rc;
-
-        use crate::workbench::LocalDocStore;
-
-        #[derive(Default)]
-        struct Routes(std::cell::RefCell<Vec<DesktopRoute>>);
-
-        impl LocalDocStore for Routes {
-            fn push_update(&self, _: &str, _: &str, _: Vec<u8>) {}
-            fn delete_doc(&self, _: &str, _: &str) {}
-            fn set_route(&self, _: &str, _: Option<&str>) {}
-            fn set_view_route(&self, _: &str, route: &DesktopRoute) {
-                self.0.borrow_mut().push(route.clone());
-            }
-        }
-
         let workspace = crate::showcase::SHOWCASE_WORKSPACE_IDS[0];
         let kept: BTreeMap<_, _> = [(
             workspace.to_owned(),
@@ -791,20 +841,20 @@ mod tests {
             let (state, sessions) = options
                 .build_state(Some(&StoredWorkspaces::default()), 100)
                 .unwrap();
-            let routes = Rc::new(Routes::default());
-            let store = routes.clone();
+            let store = Rc::new(MountStore::default());
+            store.set_tabs(workspace, r#"{"tabs":[{"views":[{"kind":"all"}]}]}"#);
             let app = ui::Application::with_platform(ui::HeadlessPlatform::new(1440, 900, 1.0))
                 .run_embedded(|_| {});
             let shell = app.update(|cx| {
                 use ui::AppContext as _;
                 cx.new(|cx| {
                     let mut shell = options.mount_shell(state, cx);
-                    shell.bind_local_workspaces(sessions, store, 100, cx);
+                    shell.bind_local_workspaces(sessions, store.clone(), 100, cx);
                     shell
                 })
             });
             let route = DesktopRoute::Doc(doc.into());
-            assert_eq!(routes.0.borrow().first(), Some(&route), "{doc}");
+            assert_eq!(store.routes.borrow().first(), Some(&route), "{doc}");
             app.update(|cx| {
                 let split = &shell.read(cx).state.split;
                 let panes: Vec<_> = split
@@ -818,6 +868,166 @@ mod tests {
                     "{doc}"
                 );
             });
+        }
+    }
+
+    #[test]
+    fn split_url_keeps_two_views_and_the_saved_pane_across_two_reloads() {
+        use ui::AppContext as _;
+
+        let workspace = crate::showcase::SHOWCASE_WORKSPACE_ID;
+        let store = Rc::new(MountStore::default());
+        let app = ui::Application::with_platform(ui::HeadlessPlatform::new(1280, 800, 1.0))
+            .run_embedded(|_| {});
+        let mut options = WebDesktopMountOptions {
+            initial_workspace_id: Some(workspace.into()),
+            initial_doc_id: Some("doc-arch".into()),
+            split_view: true,
+            ..Default::default()
+        };
+        let mut first_save = None;
+        for _ in 0..3 {
+            options.saved_tabs = store.tabs.borrow().clone();
+            let (state, sessions) = options.build_state(None, 0).unwrap();
+            let shell = app.update(|cx| {
+                cx.new(|cx| {
+                    let mut shell = options.mount_shell(state, cx);
+                    shell.bind_local_workspaces(sessions, store.clone(), 0, cx);
+                    shell
+                })
+            });
+            app.update(|cx| {
+                let split = &shell.read(cx).state.split;
+                assert_eq!(split.panes.len(), 2);
+                assert_eq!(split.active_pane, 1);
+                for (pane, mode) in split
+                    .panes
+                    .iter()
+                    .zip([DocViewMode::Page, DocViewMode::Edgeless])
+                {
+                    assert_eq!(pane.active_route().doc_id(), Some("doc-arch"));
+                    assert_eq!(pane.active_mode(), mode);
+                }
+            });
+            let saved = store.tabs(workspace).expect("saved tabs");
+            let first = first_save.get_or_insert_with(|| saved.clone());
+            assert_eq!(saved.as_str(), first.as_str());
+        }
+
+        options.saved_tabs = store.tabs.borrow().clone();
+        options.split_view = false;
+        let (state, _) = options.build_state(None, 0).unwrap();
+        assert_eq!(state.split.active_pane, 1);
+        assert_eq!(state.split.active().active_mode(), DocViewMode::Edgeless);
+    }
+
+    #[test]
+    fn split_url_with_an_explicit_mode_keeps_its_active_view_and_saved_tabs_on_reload() {
+        use ui::AppContext as _;
+
+        let workspace = crate::showcase::SHOWCASE_WORKSPACE_ID;
+        let app = ui::Application::with_platform(ui::HeadlessPlatform::new(1280, 800, 1.0))
+            .run_embedded(|_| {});
+        for (mode, expected) in [
+            (DocMode::Page, DocViewMode::Page),
+            (DocMode::Edgeless, DocViewMode::Edgeless),
+        ] {
+            let store = Rc::new(MountStore::default());
+            let mut options = WebDesktopMountOptions {
+                initial_workspace_id: Some(workspace.into()),
+                initial_doc_id: Some("doc-arch".into()),
+                initial_doc_mode: Some(mode),
+                split_view: true,
+                ..Default::default()
+            };
+            let mut first_save = None;
+            for _ in 0..2 {
+                options.saved_tabs = store.tabs.borrow().clone();
+                let (state, sessions) = options.build_state(None, 0).unwrap();
+                let split = &state.split;
+                assert_eq!(split.panes.len(), 2);
+                assert_eq!(split.active_pane, 0);
+                assert_eq!(split.active().active_mode(), expected);
+                app.update(|cx| {
+                    cx.new(|cx| {
+                        let mut shell = options.mount_shell(state, cx);
+                        shell.bind_local_workspaces(sessions, store.clone(), 0, cx);
+                        shell
+                    })
+                });
+                let saved = store.tabs(workspace).expect("saved tabs");
+                let first = first_save.get_or_insert_with(|| saved.clone());
+                assert_eq!(saved.as_str(), first.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn split_block_url_replaces_another_docs_views_and_persists_the_selected_mode() {
+        use ui::AppContext as _;
+
+        let workspace = crate::showcase::SHOWCASE_WORKSPACE_ID;
+        let app = ui::Application::with_platform(ui::HeadlessPlatform::new(1280, 800, 1.0))
+            .run_embedded(|_| {});
+        for views in [
+            r#"{"kind":"doc","id":"doc-arch"},{"kind":"doc","id":"doc-arch","edgeless":true}"#,
+            r#"{"kind":"doc","id":"doc-arch"},{"kind":"doc","id":"doc-arch"},{"kind":"doc","id":"doc-arch","edgeless":true}"#,
+        ] {
+            let store = Rc::new(MountStore::default());
+            store.set_tabs(workspace, &format!(
+                r#"{{"tabs":[{{"views":[{views}]}},{{"views":[{{"kind":"all"}}]}}],"active_pane":1}}"#
+            ));
+            let mut options = WebDesktopMountOptions {
+                initial_workspace_id: Some(workspace.into()),
+                initial_doc_id: Some("doc-sync".into()),
+                initial_doc_mode: Some(DocMode::Edgeless),
+                initial_block_ids: vec!["blk-1".into()],
+                split_view: true,
+                ..Default::default()
+            };
+            for mode in [Some(DocMode::Edgeless), None, Some(DocMode::Page)] {
+                options.saved_tabs = store.tabs.borrow().clone();
+                options.initial_doc_mode = mode;
+                let (state, sessions) = options.build_state(None, 0).unwrap();
+                let shell = app.update(|cx| {
+                    cx.new(|cx| {
+                        let mut shell = options.mount_shell(state, cx);
+                        shell.bind_local_workspaces(sessions, store.clone(), 0, cx);
+                        shell
+                    })
+                });
+                let active = usize::from(mode != Some(DocMode::Edgeless));
+                app.update(|cx| {
+                    let split = &shell.read(cx).state.split;
+                    assert_eq!(split.panes.len(), 2);
+                    assert_eq!(split.panes[0].tabs.len(), 2);
+                    assert_eq!(split.active_pane, active);
+                    for (pane, mode) in split
+                        .panes
+                        .iter()
+                        .zip([DocViewMode::Edgeless, DocViewMode::Page])
+                    {
+                        assert_eq!(pane.active_route().doc_id(), Some("doc-sync"));
+                        assert_eq!(pane.active_mode(), mode);
+                    }
+                });
+                let saved: serde_json::Value =
+                    serde_json::from_str(&store.tabs(workspace).unwrap()).unwrap();
+                assert_eq!(
+                    saved,
+                    serde_json::json!({
+                        "tabs": [
+                            {"pinned": false, "views": [
+                                {"kind": "doc", "id": "doc-sync", "edgeless": true},
+                                {"kind": "doc", "id": "doc-sync", "edgeless": false}
+                            ]},
+                            {"pinned": false, "views": [{"kind": "all", "edgeless": false}]}
+                        ],
+                        "active_tab": 0,
+                        "active_pane": active
+                    })
+                );
+            }
         }
     }
 
