@@ -2777,27 +2777,42 @@ fn long_field_text_scrolls_to_keep_the_caret_inside_the_field() {
 }
 
 #[test]
-fn field_ime_rects_and_touch_offsets_follow_the_shaped_glyphs_in_ltr_and_rtl() {
-    const QUERY: &str = "Quarterly database planning and synchronization notes";
-    let len = QUERY.encode_utf16().count();
-    for locale in [MobileLocale::En, MobileLocale::Ar] {
+fn field_ime_rects_and_touch_offsets_follow_shaped_glyphs_in_both_fields() {
+    const ARABIC: &str = "بحث عربي";
+    const MIXED: &str = "AFFiNE بحث notes";
+    const QUERY: &str = "mobile shell breadcrumb architecture sync design note";
+    assert_eq!(QUERY.len(), 53);
+
+    for (locale, drawer) in [
+        (MobileLocale::En, false),
+        (MobileLocale::Ar, false),
+        (MobileLocale::En, true),
+        (MobileLocale::Ar, true),
+    ] {
         let t = TestApp::launch(390, 844, locale);
-        t.click_id("mobile.home.doc.doc-arch");
-        t.click_id("mobile.page.drawer_btn");
-        t.click_id("mobile.drawer.filter_bar");
-        let (fx, fy, fw, fh) = element_bounds(&t, "mobile.drawer.filter_bar").unwrap();
-        let field = Bounds::new(point(px(fx), px(fy)), size(px(fw), px(fh)));
-        let edit = |f: &dyn Fn(
-            &mut MobileShellView,
-            &mut ui::Window,
-            &mut ui::Context<MobileShellView>,
-        )| {
+        let field_id = if drawer {
+            t.click_id("mobile.home.doc.doc-arch");
+            t.click_id("mobile.page.drawer_btn");
+            "mobile.drawer.filter_bar"
+        } else {
+            t.click_id("mobile.tab.search");
+            t.click_id("mobile.search.clear_btn");
+            "mobile.search.input"
+        };
+        t.click_id(field_id);
+        let field_bounds = || {
+            let (x, y, w, h) = element_bounds(&t, field_id).unwrap();
+            Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+        };
+        let caret_id = format!("{field_id}.caret");
+        let context = format!("{locale:?} {field_id}");
+        let edit = |f: &dyn Fn(&mut MobileShellView, &mut ui::Window, &mut ui::Context<_>)| {
             t.app
                 .update(|cx| t.window_handle.update(cx, |v, window, cx| f(v, window, cx)))
                 .unwrap();
         };
-        // The first frame measures the line, the next ones settle its scroll.
         let settle = || {
+            // A frame measures the text viewport and schedules a redraw if its width changes.
             for _ in 0..3 {
                 t.headless_win.request_frame();
                 t.platform.run_until_parked();
@@ -2805,93 +2820,333 @@ fn field_ime_rects_and_touch_offsets_follow_the_shaped_glyphs_in_ltr_and_rtl() {
         };
         let set_text = |text: &str| {
             edit(&|v, window, cx| {
-                let len = v.text_length_utf16(window, cx).unwrap_or(0);
+                let len = v.text_length_utf16(window, cx).unwrap();
                 v.replace_text_in_range(Some(0..len), text, window, cx);
-            })
+            });
+            settle();
         };
-        let rect_x = |offset: usize| {
+        let rect = |offset| {
+            let field = field_bounds();
             t.app
                 .update(|cx| {
                     t.window_handle.update(cx, |v, window, cx| {
-                        let b = v.bounds_for_range(offset..offset, field, window, cx);
-                        f32::from(b.expect("caret rect").origin.x)
+                        v.bounds_for_range(offset..offset, field, window, cx)
+                            .expect("caret rect")
                     })
                 })
                 .unwrap()
         };
-        let touch = |x: f32| {
-            t.app
-                .update(|cx| {
-                    t.window_handle.update(cx, |v, window, cx| {
-                        v.character_index_for_point(point(px(x), px(fy + fh / 2.0)), window, cx)
-                    })
-                })
-                .unwrap()
-        };
-        let caret_x = || {
-            element_bounds(&t, "mobile.drawer.filter_bar.caret")
-                .unwrap()
-                .0
-        };
-        // The caret rect is where the caret shows, up to the rounding of the layout to whole
-        // pixels, and inside the field.
-        let agrees = |what: &str, rect: f32| {
-            let shown = caret_x();
+        let agrees = |rect: Bounds<ui::Pixels>| {
+            let (x, y, w, h) = element_bounds(&t, &caret_id).unwrap();
+            for (expected, shown) in [
+                (rect.left(), x),
+                (rect.top(), y),
+                (rect.size.width, w),
+                (rect.size.height, h),
+            ] {
+                assert!(
+                    (f32::from(expected) - shown).abs() <= 1.0,
+                    "{context} IME {rect:?}, rendered caret ({x}, {y}, {w}, {h})"
+                );
+            }
+            let field = field_bounds();
             assert!(
-                (rect - shown).abs() <= 1.0 && rect >= fx && rect <= fx + fw,
-                "{locale:?} {what}: rect {rect}, caret {shown}, field {fx}..{}",
-                fx + fw
+                field.contains(&point(px(x), px(y)))
+                    && field.contains(&point(px(x + w), px(y + h))),
+                "{context} caret ({x}, {y}, {w}, {h}) in {field:?}"
             );
+            point(px(x + w / 2.0), px(y + h / 2.0))
+        };
+        let hit = |position| {
+            t.app
+                .update(|cx| {
+                    t.window_handle.update(cx, |v, window, cx| {
+                        v.character_index_for_point(position, window, cx)
+                    })
+                })
+                .unwrap()
         };
 
-        agrees("empty field", rect_x(0));
+        agrees(rect(0));
 
-        // Four narrow and four wide glyphs: the caret after them is where the caret shows, and
-        // the rects of the line ends hold the shaped width of the glyphs.
-        let mut widths = Vec::new();
-        for text in ["iiii", "WWWW"] {
+        let widths = ["iiii", "WWWW"].map(|text| {
             set_text(text);
-            settle();
-            let end = rect_x(4);
-            agrees(text, end);
-            widths.push(end - rect_x(0));
-        }
-        assert!(widths[1] > widths[0] + 20.0, "{locale:?} {widths:?}");
+            let end = rect(4);
+            agrees(end);
+            f32::from(end.left() - rect(0).left())
+        });
+        assert!(widths[1] > widths[0] + 20.0, "{context} {widths:?}");
 
-        // A line longer than the field, with the caret at its end, inside a word, and early in
-        // it: a touch at the center of the caret that shows lands on its offset.
-        set_text(QUERY);
-        for offset in [len, len - 5, 10] {
-            edit(&|v, window, cx| v.set_selected_text_range(offset..offset, window, cx));
-            settle();
-            let rect = rect_x(offset);
-            agrees(&format!("offset {offset}"), rect);
+        for (text, offsets, insert) in [
+            (ARABIC, &[0, 2, 4, 8][..], Some((2, "بح!ث عربي"))),
+            ("لا", &[0, 1, 2], Some((1, "ل!ا"))),
+            ("سلام", &[0, 1, 2, 3, 4], Some((2, "سل!ام"))),
+            (MIXED, &[0, 2, 9, 16], None),
+            (
+                QUERY,
+                &[QUERY.len(), QUERY.len() - 5, 10, QUERY.len()],
+                None,
+            ),
+        ] {
+            set_text(text);
+            let len = text.encode_utf16().count();
+            for &offset in offsets {
+                edit(&|v, window, cx| v.set_selected_text_range(offset..offset, window, cx));
+                settle();
+                let position = agrees(rect(offset));
+                assert_eq!(
+                    hit(position),
+                    Some(offset),
+                    "{context} {text:?} at {offset}"
+                );
+                if let Some((target, expected)) = insert
+                    && offset == target
+                {
+                    edit(&|v, window, cx| v.set_selected_text_range(len..len, window, cx));
+                    settle();
+                    t.headless_win.simulate_click(position);
+                    edit(&|v, window, cx| {
+                        v.replace_text_in_range(None, "!", window, cx);
+                        let mut adjusted = None;
+                        assert_eq!(
+                            v.text_for_range(0..len + 1, &mut adjusted, window, cx)
+                                .as_deref(),
+                            Some(expected),
+                            "{context}"
+                        );
+                    });
+                    set_text(text);
+                }
+            }
+            if text == "لا" {
+                let [start, middle, end] = [0, 1, 2].map(|offset| rect(offset).center().x);
+                assert!(
+                    end < middle && middle < start,
+                    "{context} {start:?} {middle:?} {end:?}"
+                );
+                let field = field_bounds();
+                edit(&|v, window, cx| {
+                    for (range, left, right) in [(0..1, middle, start), (1..2, end, middle)] {
+                        let span = v.bounds_for_range(range, field, window, cx).unwrap();
+                        assert!((span.left() - left).abs() <= px(0.25), "{context} {span:?}");
+                        assert!(
+                            (span.right() - right).abs() <= px(0.25),
+                            "{context} {span:?}"
+                        );
+                    }
+                });
+            }
+        }
+
+        // Ask for the empty caret rectangle in the edit that clears a scrolled line.
+        let field = field_bounds();
+        let before_frame = t
+            .app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, window, cx| {
+                    v.replace_text_in_range(Some(0..QUERY.len()), "", window, cx);
+                    v.bounds_for_range(0..0, field, window, cx).unwrap()
+                })
+            })
+            .unwrap();
+        assert_eq!(before_frame.center().y, field.center().y, "{context}");
+        settle();
+        let empty = rect(0);
+        assert!(
+            (before_frame.left() - empty.left()).abs() <= px(1.0),
+            "{context}"
+        );
+        agrees(empty);
+
+        // Test the edges of the text viewport, within the icon and clear button.
+        set_text(ARABIC);
+        edit(&|v, window, cx| v.set_selected_text_range(4..4, window, cx));
+        settle();
+        let scroll = t.read(|v, _| {
+            if drawer {
+                v.state.drawer_filter_scroll
+            } else {
+                v.state.search_scroll
+            }
+        });
+        for (x, expected) in [
+            (scroll.origin_x + 0.25, 8),
+            (scroll.origin_x + scroll.visible_width - 0.25, 0),
+        ] {
+            let position = point(px(x), field_bounds().center().y);
+            assert_eq!(hit(position), Some(expected), "{context} x={x}");
+            t.headless_win.simulate_click(position);
+            t.app
+                .update(|cx| {
+                    t.window_handle.update(cx, |v, window, cx| {
+                        let selection = v.selected_text_range(false, window, cx).unwrap();
+                        assert_eq!(selection.range, expected..expected, "{context} x={x}");
+                    })
+                })
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn drawer_ime_underlines_are_visible_for_ltr_rtl_and_mixed_text() {
+    for locale in [MobileLocale::En, MobileLocale::Ar] {
+        let t = TestApp::launch(390, 844, locale);
+        let field_id = "mobile.drawer.filter_bar";
+        t.click_id("mobile.home.doc.doc-arch");
+        t.click_id("mobile.page.drawer_btn");
+        t.click_id(field_id);
+        let frame = || {
+            for _ in 0..3 {
+                t.headless_win.request_frame();
+                t.platform.run_until_parked();
+            }
+            t.app
+                .update(|cx| {
+                    t.window_handle
+                        .update(cx, |_, window, _| window.render_to_image().unwrap())
+                })
+                .unwrap()
+        };
+        for (text, marked, segments) in
+            [("abcd", 1..3, 1), ("بحث", 0..2, 1), ("ab بحث cd", 1..4, 2)]
+        {
+            t.app
+                .update(|cx| {
+                    t.window_handle.update(cx, |v, window, cx| {
+                        let len = v.text_length_utf16(window, cx).unwrap();
+                        v.replace_text_in_range(Some(0..len), text, window, cx);
+                    })
+                })
+                .unwrap();
+            let plain = frame();
+            let (x, y, w, h) = element_bounds(&t, "mobile.drawer.filter_bar.caret").unwrap();
+            let accent = plain.get_pixel((x + w / 2.0) as u32, (y + h / 2.0) as u32);
+            let start = text.char_indices().nth(marked.start).unwrap().0;
+            let end = text.char_indices().nth(marked.end).unwrap().0;
+            t.app
+                .update(|cx| {
+                    t.window_handle.update(cx, |v, window, cx| {
+                        v.replace_and_mark_text_in_range(
+                            Some(marked.clone()),
+                            &text[start..end],
+                            None,
+                            window,
+                            cx,
+                        );
+                        assert_eq!(v.marked_text_range(window, cx), Some(marked.clone()));
+                    })
+                })
+                .unwrap();
+            let composition = frame();
+            let (x, y, w, h) = element_bounds(&t, field_id).unwrap();
+            let mut visible_segments = Vec::new();
+            let mut previous = None;
+            for col in x as u32..(x + w) as u32 {
+                let ink = (y as u32..(y + h) as u32).any(|row| {
+                    composition.get_pixel(col, row) == accent && plain.get_pixel(col, row) != accent
+                });
+                if ink {
+                    if previous == Some(col - 1) {
+                        *visible_segments.last_mut().unwrap() += 1;
+                    } else {
+                        visible_segments.push(1);
+                    }
+                    previous = Some(col);
+                }
+            }
             assert_eq!(
-                touch(caret_x() + 1.0),
-                Some(offset),
-                "{locale:?} offset {offset}"
+                visible_segments.len(),
+                segments,
+                "{locale:?} {text:?}: {visible_segments:?}"
+            );
+            assert!(
+                visible_segments.iter().all(|&width| width >= 3),
+                "{locale:?} {text:?}: {visible_segments:?}"
             );
         }
-        edit(&|v, window, cx| v.set_selected_text_range(len..len, window, cx));
-        settle();
-        let end = touch(caret_x() + 1.0).expect("offset");
-        edit(&|v, window, cx| {
-            v.set_selected_text_range(end..end, window, cx);
-            v.replace_text_in_range(None, "!", window, cx);
-        });
-        assert_eq!(
-            t.read(|v, _| v.state.drawer_filter.clone()),
-            format!("{QUERY}!"),
-            "{locale:?}"
-        );
+    }
+}
 
-        // Clearing the scrolled line: the rect asked before the next frame is already where
-        // the caret of the empty field shows.
-        settle();
-        set_text("");
-        let before_frame = rect_x(0);
-        settle();
-        agrees("cleared field before its frame", before_frame);
-        agrees("cleared field", rect_x(0));
+#[test]
+fn field_pointer_clicks_stop_at_extended_grapheme_boundaries() {
+    for (locale, drawer) in [
+        (MobileLocale::En, false),
+        (MobileLocale::Ar, false),
+        (MobileLocale::En, true),
+        (MobileLocale::Ar, true),
+    ] {
+        let t = TestApp::launch(390, 844, locale);
+        let field_id = if drawer {
+            t.click_id("mobile.home.doc.doc-arch");
+            t.click_id("mobile.page.drawer_btn");
+            "mobile.drawer.filter_bar"
+        } else {
+            t.click_id("mobile.tab.search");
+            t.click_id("mobile.search.clear_btn");
+            "mobile.search.input"
+        };
+        t.click_id(field_id);
+        for text in [
+            "🇯🇵",
+            "か\u{3099}",
+            "कि",
+            "가",
+            "e\u{0301}",
+            "👍🏽",
+            "👨‍👩‍👧",
+            "ب\u{064E}",
+            "\r\n",
+        ] {
+            let len = text.encode_utf16().count();
+            t.app
+                .update(|cx| {
+                    t.window_handle.update(cx, |v, window, cx| {
+                        let previous = v.text_length_utf16(window, cx).unwrap();
+                        v.replace_text_in_range(Some(0..previous), text, window, cx);
+                    })
+                })
+                .unwrap();
+            for _ in 0..3 {
+                t.headless_win.request_frame();
+                t.platform.run_until_parked();
+            }
+            let (x, y, w, h) = element_bounds(&t, field_id).unwrap();
+            let field = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+            let span = t
+                .app
+                .update(|cx| {
+                    t.window_handle.update(cx, |v, window, cx| {
+                        v.bounds_for_range(0..len, field, window, cx).unwrap()
+                    })
+                })
+                .unwrap();
+            let first = f32::from(span.left()).floor() as i32 - 2;
+            let last = f32::from(span.right()).ceil() as i32 + 2;
+            let mut seen = [false; 2];
+            for x in first..=last {
+                let position = point(px(x as f32), field.center().y);
+                t.headless_win.simulate_click(position);
+                t.app
+                    .update(|cx| {
+                        t.window_handle.update(cx, |v, window, cx| {
+                            let found = v.character_index_for_point(position, window, cx).unwrap();
+                            let clicked = v.selected_text_range(false, window, cx).unwrap();
+                            assert!(
+                                found == 0 || found == len,
+                                "{locale:?} {field_id} {text:?} at x={x}: {found}"
+                            );
+                            assert_eq!(
+                                clicked.range,
+                                found..found,
+                                "{locale:?} {field_id} {text:?} at x={x}"
+                            );
+                            seen[usize::from(found == len)] = true;
+                        })
+                    })
+                    .unwrap();
+            }
+            assert_eq!(seen, [true; 2], "{locale:?} {field_id} {text:?}");
+        }
     }
 }

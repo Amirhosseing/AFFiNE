@@ -29,6 +29,7 @@ serde_json.workspace = true
 ui = { path = "../../ui/ui" }
 ui-kit = { path = "../../ui/kit" }
 ui-tokens = { path = "../../ui/tokens" }
+unicode-segmentation.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 image.workspace = true

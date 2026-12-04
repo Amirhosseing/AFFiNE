@@ -17,7 +17,9 @@
   A row without a backing service shows a read-only value (the workspace sync status, where the workspace is stored) instead of a switch that changes nothing.
 - The `Search` query and the `WorkspaceDrawer` filter take text through the one `EntityInputHandler` of `MobileShellView` and the shared `state::TextFieldMut` edit rules.
   A line longer than its field scrolls (`state::FieldScroll`) only as far as it must to keep the caret, or the end of the IME composition, in view.
-  The renderer, the scroll, and the IME rects and touch offsets of the input handler all read one shaped layout of the line (`views::field_text::FieldLine`), never an estimated character width, and place it in the field with one transform: a line that fits sits at the start edge of the locale, a longer one scrolls, and its glyphs always run left to right in text order.
+  One `ShapedLine` for the whole field preserves bidirectional clusters and joining glyphs.
+  Painting, scroll, IME bounds, and touch offsets use this layout and the same transform.
+  The line sits at the start edge of the locale when it fits and scrolls when it is wider than the field.
 - The bottom TabBar shows on the four tab routes only while the software keyboard is down (`MobileRoute::shows_tabbar`), as `0.27.5` `AppTabs` hides itself while `VirtualKeyboardService.visible$` is true. The accessibility tree follows the same rule.
 - On the `Page` route the embedded editor in Page mode owns the bottom edge: the shell pads no bottom safe area or keyboard inset, and passes its resolved keyboard height to the editor (`set_host_ime_bottom`), so the `KeyboardToolbar` sits directly on the keyboard. In Edgeless mode the shell keeps the bottom padding, because the canvas places its controls inside the bounds it gets.
   An overlay sheet over the page (all sheets except `WorkspaceDrawer`) moves the focus from the editor to the shell, so the keyboard goes down.

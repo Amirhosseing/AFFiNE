@@ -36,7 +36,7 @@ use std::{
 
 use affine_client::{AccessibilityTree, PlatformAccessibility};
 use ui::{
-    App, Bounds, Context, Direction, EntityInputHandler, FocusHandle, Focusable,
+    App, Bounds, Context, Direction, EntityInputHandler, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render, Styled,
     TextAlign, UTF16Selection, Window, WindowInsets, canvas, div, px, size,
 };
@@ -288,6 +288,17 @@ impl MobileShellView {
         cx.stop_propagation();
         cx.notify();
     }
+
+    fn click_field(&mut self, event: &ui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(event, ui::ClickEvent::Keyboard(_))
+            && let Some(index) = self.character_index_for_point(event.position(), window, cx)
+            && let Some(mut field) = self.state.active_text_field()
+        {
+            field.select(index..index);
+        }
+        window.focus(&self.search_focus, cx);
+        cx.notify();
+    }
 }
 
 impl Focusable for MobileShellView {
@@ -398,15 +409,18 @@ impl EntityInputHandler for MobileShellView {
     ) -> Option<Bounds<Pixels>> {
         let dir = self.state.locale().direction();
         let field = self.state.active_text_field()?;
-        let line = field_text::FieldLine::layout(&field_text::LineText::of_input(&field), window);
-        let start = line.screen_x_for_utf16(range_utf16.start, field.scroll, dir);
-        let end = line.screen_x_for_utf16(range_utf16.end, field.scroll, dir);
-        let height = 20.0;
+        let line = field_text::FieldLine::layout(
+            &field_text::LineText::of_input(&field),
+            Hsla::default(),
+            window,
+        );
+        let span = line.screen_span(range_utf16, field.scroll, dir);
+        let height = field_text::CARET_HEIGHT;
         let top = f32::from(element_bounds.origin.y)
             + (f32::from(element_bounds.size.height) - height) / 2.0;
         Some(Bounds::new(
-            Point::new(px(start), px(top)),
-            size(px((end - start).max(2.0)), px(height)),
+            Point::new(px(span.start), px(top)),
+            size(px(span.end - span.start), px(height)),
         ))
     }
 
@@ -418,7 +432,9 @@ impl EntityInputHandler for MobileShellView {
     ) -> Option<usize> {
         let dir = self.state.locale().direction();
         let field = self.state.active_text_field()?;
-        let line = field_text::FieldLine::layout(&field_text::LineText::of_input(&field), window);
+        let mut input = field_text::LineText::of_input(&field);
+        input.focused = self.search_focus.is_focused(window);
+        let line = field_text::FieldLine::layout(&input, Hsla::default(), window);
         Some(line.utf16_for_screen_x(f32::from(point.x), field.scroll, dir))
     }
 }

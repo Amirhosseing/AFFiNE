@@ -141,6 +141,7 @@ dependencies = [
  "ui",
  "ui-kit",
  "ui-tokens",
+ "unicode-segmentation",
 ]
 
 [[package]]

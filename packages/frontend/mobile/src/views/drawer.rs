@@ -529,9 +529,8 @@ fn render_filter_field(
         let entity = cx.entity();
         let handle = text_focus.clone();
         field = field
-            .on_click(cx.listener(|this, _, window, cx| {
-                window.focus(&this.search_focus, cx);
-                cx.notify();
+            .on_click(cx.listener(|this, event, window, cx| {
+                this.click_field(event, window, cx);
             }))
             .child(
                 canvas(

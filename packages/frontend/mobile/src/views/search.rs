@@ -73,9 +73,8 @@ pub(super) fn render_search(
         .gap(px(4.0))
         .justify_between()
         .overflow_hidden()
-        .on_click(cx.listener(|this, _, window, cx| {
-            window.focus(&this.search_focus, cx);
-            cx.notify();
+        .on_click(cx.listener(|this, event, window, cx| {
+            this.click_field(event, window, cx);
         }))
         .child(a11y_bounds_probe(
             "mobile.search.input",
