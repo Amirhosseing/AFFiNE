@@ -123,7 +123,40 @@ class AndroidBootstrapCoordinator(
     )
   }
 
+  /**
+   * First allowlisted local workspace that `outcome` mounted, which the shell shows in place of
+   * the showcase. Returns null before an import or when no allowlisted workspace mounted.
+   */
+  fun shellWorkspaceId(outcome: BootstrapOutcome): String? {
+    val handle = handleProvider()
+    if (handle == 0L || !outcome.imported) return null
+    return parseJsonStringArray(NativeBridge.nativeGetAllowlistedWorkspaceIdsJson(handle))
+      .firstOrNull { it.isNotEmpty() && it !in outcome.failedWorkspaceIds }
+  }
+
+  /** What a bootstrap retry runs. */
+  enum class Retry {
+    /** The workspace is mounted: report the current outcome. */
+    NONE,
+    /** Read the legacy storage and the allowlist again, then mount. */
+    RESTART,
+    /** Mount the allowlisted workspaces that failed before. */
+    FAILED_WORKSPACES,
+  }
+
   companion object {
+    /**
+     * Retry for `current`. A complete outcome without a mounted shell workspace (for example an
+     * empty allowlist) reads the allowlist again, so a workspace that appears later mounts in
+     * the same activity.
+     */
+    fun retryPlan(current: BootstrapOutcome?, shellWorkspaceMounted: Boolean): Retry = when {
+      current == null || !current.imported -> Retry.RESTART
+      current.isComplete && shellWorkspaceMounted -> Retry.NONE
+      current.isComplete -> Retry.RESTART
+      else -> Retry.FAILED_WORKSPACES
+    }
+
     internal fun parseJsonStringArray(rawJson: String): List<String> {
       val len = NativeBridge.nativeJsonStringArrayLen(rawJson)
       if (len <= 0) return emptyList()

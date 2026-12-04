@@ -27,11 +27,13 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "affine-android-host"
 version = "0.1.0"
 dependencies = [
+ "affine-client",
  "affine-legacy-import",
  "affine-mobile",
  "affine-store",
  "anyhow",
  "base64 0.22.1",
+ "blocksuite-playground-doc",
  "chrono",
  "futures",
  "playground",
@@ -43,6 +45,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "ui",
+ "ui-tokens",
  "url",
  "uuid",
  "y-octo",
@@ -91,6 +94,7 @@ dependencies = [
 name = "affine-ios-host"
 version = "0.1.0"
 dependencies = [
+ "affine-client",
  "affine-legacy-import",
  "affine-mobile",
  "affine-store",
@@ -108,6 +112,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "ui",
+ "ui-tokens",
  "uuid",
 ]
 

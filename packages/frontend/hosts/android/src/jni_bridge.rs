@@ -153,10 +153,11 @@ pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeShouldExposeAutofi
     u8::from(should_expose_autofill(sdk))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeCreateHost(
+/// Register a host whose root view is `runtime`.
+pub(crate) fn create_host(
     env: JniEnvPtr,
     class: JClass,
+    runtime: Option<crate::editor_runtime::AndroidEditorRuntime>,
 ) -> JLong {
     let mut map = registry()
         .lock()
@@ -166,7 +167,7 @@ pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeCreateHost(
         if candidate != 0 && !map.contains_key(&candidate) {
             map.insert(candidate, AndroidHostState::new());
             drop(map);
-            crate::jni_editor::attach_for_host(env, class, candidate);
+            crate::jni_editor::attach_for_host(env, class, candidate, runtime);
             return candidate;
         }
     }

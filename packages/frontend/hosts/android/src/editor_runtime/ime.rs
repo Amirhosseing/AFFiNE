@@ -12,7 +12,14 @@ impl AndroidEditorRuntime {
     pub(crate) fn utf16_len(&mut self) -> usize {
         self.ensure_input_handler();
         self.window
-            .with_input_handler(|h| h.text_length_utf16())
+            .with_input_handler(|h| {
+                // Handlers that do not report a length (the shell's Search field) still answer
+                // `text_for_range`, which clamps the range to their text.
+                h.text_length_utf16().or_else(|| {
+                    h.text_for_range(0..usize::MAX, &mut None)
+                        .map(|text| text.encode_utf16().count())
+                })
+            })
             .flatten()
             .unwrap_or(0)
     }
@@ -77,6 +84,9 @@ impl AndroidEditorRuntime {
     }
 
     pub(crate) fn commit_text_utf16(&mut self, utf16: &[u16], new_cursor_pos: i32) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         self.preserved_selection_during_composing_region = None;
         let text = String::from_utf16_lossy(utf16);
@@ -102,6 +112,9 @@ impl AndroidEditorRuntime {
     }
 
     pub(crate) fn set_composing_text_utf16(&mut self, utf16: &[u16], new_cursor_pos: i32) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         self.preserved_selection_during_composing_region = None;
         let text = String::from_utf16_lossy(utf16);
@@ -122,6 +135,9 @@ impl AndroidEditorRuntime {
     /// H-A1: Marks `[start, end)` with the exact authoritative UTF-16 slice so subsequent
     /// `setComposingText` replaces `[start, end)` instead of duplicating text.
     pub(crate) fn set_composing_region(&mut self, start: usize, end: usize) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let prev_sel = self.selection_range();
         let len = self.utf16_len();
@@ -175,6 +191,9 @@ impl AndroidEditorRuntime {
     }
 
     pub(crate) fn finish_composing_text(&mut self) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let preserved = self.preserved_selection_during_composing_region.take();
         let _ = self.window.with_input_handler(|h| h.unmark_text());
@@ -187,6 +206,9 @@ impl AndroidEditorRuntime {
     }
 
     pub(crate) fn set_selection(&mut self, start: usize, end: usize) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         self.preserved_selection_during_composing_region = None;
         let len = self.utf16_len();
@@ -206,6 +228,9 @@ impl AndroidEditorRuntime {
         utf16: &[u16],
         new_cursor_pos: i32,
     ) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         self.preserved_selection_during_composing_region = None;
         if self.composing_range().is_some() {
@@ -236,6 +261,9 @@ impl AndroidEditorRuntime {
     }
 
     pub(crate) fn delete_surrounding_text(&mut self, before_len: usize, after_len: usize) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let units = self.utf16_text();
         let len = units.len();
@@ -334,6 +362,9 @@ impl AndroidEditorRuntime {
         before_code_points: usize,
         after_code_points: usize,
     ) -> bool {
+        if self.shell_blocks_text_input() {
+            return false;
+        }
         self.ensure_input_handler();
         let units = self.utf16_text();
         let (sel_start, sel_end) = self.selection_range();

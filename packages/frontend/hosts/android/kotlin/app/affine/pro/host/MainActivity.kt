@@ -7,6 +7,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -41,6 +42,9 @@ import android.view.ViewStructure
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
 import android.view.WindowInsetsController
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 import android.view.inputmethod.BaseInputConnection
@@ -339,6 +343,25 @@ object NativeBridge {
   )
 
   external fun nativeHandleBack(handle: Long): Boolean
+  external fun nativeCreateShellHost(
+    languageTag: String,
+    nowMs: Long,
+    utcOffsetMinutes: Int,
+    dark: Boolean,
+  ): Long
+  external fun nativeShellRoute(handle: Long): Int
+  external fun nativeShellAccessibilityJson(handle: Long): String?
+  external fun nativeShellMountWorkspace(
+    handle: Long,
+    filesDir: String,
+    spaceType: String,
+    peer: String,
+    spaceId: String,
+    name: String,
+    nowMs: Long,
+  ): Boolean
+  external fun nativeShellFlushWorkspace(handle: Long): Long
+  external fun nativeShellSetSystemDark(handle: Long, dark: Boolean): Boolean
   external fun nativeTakePendingOpenUrl(handle: Long): String?
   external fun nativeOnKeyEvent(
     handle: Long,
@@ -2564,6 +2587,109 @@ internal class AffineSurfaceView(
   private var touchDownY = 0f
   private var touchMovedBeyondSlop = false
 
+  /** Shell controls, published to TalkBack and UI Automator as virtual views. */
+  private val accessibilityViews = ShellAccessibilityViews()
+
+  private val shellAccessibilityProvider = object : AccessibilityNodeProvider() {
+    override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+      val host = this@AffineSurfaceView
+      if (virtualViewId == HOST_VIEW_ID) {
+        val info = AccessibilityNodeInfo.obtain(host)
+        onInitializeAccessibilityNodeInfo(info)
+        val handle = handleProvider()
+        val json = if (handle == 0L) null else NativeBridge.nativeShellAccessibilityJson(handle)
+        accessibilityViews.update(json?.let(ShellAccessibilityNode::parse).orEmpty())
+        accessibilityViews.virtualIds().forEach { info.addChild(host, it) }
+        return info
+      }
+      val node = accessibilityViews.node(virtualViewId) ?: return null
+      val info = AccessibilityNodeInfo.obtain(host, virtualViewId)
+      val density = resources.displayMetrics.density.coerceAtLeast(1f)
+      val local = Rect(
+        (node.x * density).toInt(),
+        (node.y * density).toInt(),
+        ((node.x + node.width) * density).toInt(),
+        ((node.y + node.height) * density).toInt(),
+      )
+      val origin = IntArray(2)
+      getLocationOnScreen(origin)
+      @Suppress("DEPRECATION")
+      info.setBoundsInParent(local)
+      info.setBoundsInScreen(Rect(local).apply { offset(origin[0], origin[1]) })
+      info.setParent(host)
+      info.packageName = context.packageName
+      info.className = node.className
+      info.text = node.name
+      info.contentDescription = node.name
+      info.isEnabled = true
+      info.isVisibleToUser = true
+      val focused = accessibilityViews.focusedVirtualId == virtualViewId
+      info.isAccessibilityFocused = focused
+      info.addAction(
+        if (focused) {
+          AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+        } else {
+          AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS
+        },
+      )
+      if (node.clickable) {
+        info.isClickable = true
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+      }
+      return info
+    }
+
+    override fun findFocus(focus: Int): AccessibilityNodeInfo? {
+      val focused = accessibilityViews.focusedVirtualId
+      if (focus != AccessibilityNodeInfo.FOCUS_ACCESSIBILITY || focused == View.NO_ID) return null
+      return createAccessibilityNodeInfo(focused)
+    }
+
+    override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {
+      if (virtualViewId == HOST_VIEW_ID) {
+        return performAccessibilityAction(action, arguments)
+      }
+      when (action) {
+        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
+          if (!accessibilityViews.focus(virtualViewId)) return false
+          invalidate()
+          sendVirtualViewEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED)
+          return true
+        }
+        AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
+          if (!accessibilityViews.clearFocus(virtualViewId)) return false
+          invalidate()
+          sendVirtualViewEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED)
+          return true
+        }
+      }
+      val node = accessibilityViews.node(virtualViewId) ?: return false
+      val handle = handleProvider()
+      if (handle == 0L || action != AccessibilityNodeInfo.ACTION_CLICK || !node.clickable) {
+        return false
+      }
+      val x = node.x + node.width / 2f
+      val y = node.y + node.height / 2f
+      NativeBridge.nativeOnTouchEvent(handle, ACCESSIBILITY_POINTER_ID, 0, x, y)
+      NativeBridge.nativeOnTouchEvent(handle, ACCESSIBILITY_POINTER_ID, 2, x, y)
+      onTouchDispatched()
+      sendVirtualViewEvent(virtualViewId, AccessibilityEvent.TYPE_VIEW_CLICKED)
+      sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+      return true
+    }
+  }
+
+  private fun sendVirtualViewEvent(virtualViewId: Int, eventType: Int) {
+    val parentView = parent ?: return
+    @Suppress("DEPRECATION")
+    val event = AccessibilityEvent.obtain(eventType)
+    event.packageName = context.packageName
+    event.setSource(this, virtualViewId)
+    parentView.requestSendAccessibilityEvent(this, event)
+  }
+
+  override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = shellAccessibilityProvider
+
   override fun onCheckIsTextEditor(): Boolean {
     if (autofillProvider()?.focusedFieldId() != null) return true
     val handle = handleProvider()
@@ -2756,6 +2882,9 @@ internal class AffineSurfaceView(
   }
 
   companion object {
+    /** Pointer ID for touches that accessibility clicks send; it never collides with a finger. */
+    private const val ACCESSIBILITY_POINTER_ID = 1_099_511_627_776L
+
     internal fun dispatchAutofillBatch(
       controller: AndroidAutofillController,
       values: Map<Int, String>,
@@ -3119,7 +3248,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       window.setDecorFitsSystemWindows(false)
     }
 
-    nativeHandle = NativeBridge.nativeCreateHost()
+    val nowMs = System.currentTimeMillis()
+    nativeHandle = NativeBridge.nativeCreateShellHost(
+      java.util.Locale.getDefault().toLanguageTag(),
+      nowMs,
+      java.util.TimeZone.getDefault().getOffset(nowMs) / 60_000,
+      isSystemDark(resources.configuration),
+    )
     NativeBridge.registerWakeupListener(nativeHandle) {
       mainHandler.post {
         if (!frameLoopActive || !surfaceReady || nativeHandle == 0L) return@post
@@ -3253,13 +3388,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     bootstrapCoordinator.start(LegacyLocalStorageProbe(this)) { outcome ->
       if (initialGen != bootstrapGeneration) return@start
       bootstrapInFlight = false
-      lastBootstrapOutcome = outcome
-      bootstrapCompleted = true
-      if (outcome.isComplete) {
-        autoBootstrapRetries = 0
-      }
-      drainPendingShareIntentIfReady()
-      requestFrameAndSchedule()
+      applyBootstrapOutcome(outcome)
     }
   }
 
@@ -3275,6 +3404,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
 
   override fun onResume() {
     super.onResume()
+    syncSystemDark(resources.configuration)
     if (bootstrapCompleted && lastBootstrapOutcome?.isComplete != true) {
       retryBootstrapIfNeeded(manual = false)
     } else {
@@ -3340,7 +3470,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
   ) {
     if (nativeHandle == 0L) return
     val current = lastBootstrapOutcome
-    if (current?.isComplete == true) {
+    val plan = AndroidBootstrapCoordinator.retryPlan(current, shellWorkspaceMounted)
+    if (plan == AndroidBootstrapCoordinator.Retry.NONE && current != null) {
       autoBootstrapRetries = 0
       onComplete(current)
       return
@@ -3352,20 +3483,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     } else {
       autoBootstrapRetries = 0
     }
-    if (current == null || !current.imported) {
+    if (current == null || plan == AndroidBootstrapCoordinator.Retry.RESTART) {
       bootstrapInFlight = true
       val retryGen = ++bootstrapGeneration
       try {
         bootstrapCoordinator.start(LegacyLocalStorageProbe(this)) { outcome ->
           if (retryGen != bootstrapGeneration) return@start
           bootstrapInFlight = false
-          lastBootstrapOutcome = outcome
-          bootstrapCompleted = true
-          if (outcome.isComplete) {
-            autoBootstrapRetries = 0
-          }
-          drainPendingShareIntentIfReady()
-          requestFrameAndSchedule()
+          applyBootstrapOutcome(outcome)
           onComplete(outcome)
         }
       } catch (_: Throwable) {
@@ -3395,12 +3520,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         mainHandler.post {
           if (retryGen == bootstrapGeneration) {
             bootstrapInFlight = false
-            lastBootstrapOutcome = updated
-            if (updated.isComplete) {
-              autoBootstrapRetries = 0
-            }
-            drainPendingShareIntentIfReady()
-            requestFrameAndSchedule()
+            applyBootstrapOutcome(updated)
           }
           onComplete(updated)
         }
@@ -3426,10 +3546,57 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
       frameCallbackPosted = false
     }
     if (nativeHandle != 0L) {
+      if (shellWorkspaceMounted) {
+        NativeBridge.nativeShellFlushWorkspace(nativeHandle)
+      }
       NativeBridge.nativeStorageCheckpointAllPassive(nativeHandle)
     }
     super.onStop()
   }
+
+  private var shellWorkspaceMounted = false
+
+  /**
+   * Records a first or retried bootstrap result, shows its mounted local workspace in the shell
+   * in place of the showcase, and resumes pending share intents.
+   */
+  private fun applyBootstrapOutcome(outcome: BootstrapOutcome) {
+    lastBootstrapOutcome = outcome
+    bootstrapCompleted = true
+    if (outcome.isComplete) {
+      autoBootstrapRetries = 0
+    }
+    if (!shellWorkspaceMounted && nativeHandle != 0L) {
+      bootstrapCoordinator.shellWorkspaceId(outcome)?.let { workspaceId ->
+        shellWorkspaceMounted = NativeBridge.nativeShellMountWorkspace(
+          nativeHandle,
+          filesDir.absolutePath,
+          "workspace",
+          "local",
+          workspaceId,
+          workspaceId,
+          System.currentTimeMillis(),
+        )
+      }
+    }
+    drainPendingShareIntentIfReady()
+    requestFrameAndSchedule()
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    syncSystemDark(newConfig)
+  }
+
+  /** Lets the shell follow the system dark mode while the activity runs. */
+  private fun syncSystemDark(config: Configuration) {
+    if (nativeHandle != 0L && NativeBridge.nativeShellSetSystemDark(nativeHandle, isSystemDark(config))) {
+      requestFrameAndSchedule()
+    }
+  }
+
+  private fun isSystemDark(config: Configuration): Boolean =
+    (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
   override fun onDestroy() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -3944,5 +4111,129 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
 
   fun clearAutofillFields() {
     documentBufferController.clearAutofillFields()
+  }
+}
+
+/**
+ * Virtual view IDs and the accessibility focus of the shell's accessibility nodes. Each node ID
+ * keeps one positive virtual view ID for the life of the view, so IDs stay the same when other
+ * nodes come and go; IDs count up and never take `HOST_VIEW_ID` or `View.NO_ID`.
+ */
+internal class ShellAccessibilityViews {
+  private val virtualIdsByNodeId = HashMap<String, Int>()
+  private var nextVirtualId = 1
+  private var nodes: Map<Int, ShellAccessibilityNode> = emptyMap()
+
+  /** Virtual view ID that holds accessibility focus, or `View.NO_ID`. */
+  var focusedVirtualId: Int = View.NO_ID
+    private set
+
+  /** Replace the published nodes; focus on a node that left clears. */
+  fun update(published: List<ShellAccessibilityNode>) {
+    val next = LinkedHashMap<Int, ShellAccessibilityNode>()
+    for (node in published) {
+      next[virtualIdsByNodeId.getOrPut(node.id) { nextVirtualId++ }] = node
+    }
+    nodes = next
+    if (focusedVirtualId !in nodes) {
+      focusedVirtualId = View.NO_ID
+    }
+  }
+
+  fun virtualIds(): Collection<Int> = nodes.keys
+
+  fun virtualId(nodeId: String): Int? = virtualIdsByNodeId[nodeId]?.takeIf { it in nodes }
+
+  fun node(virtualViewId: Int): ShellAccessibilityNode? = nodes[virtualViewId]
+
+  /** Returns `true` when focus moved to `virtualViewId`. */
+  fun focus(virtualViewId: Int): Boolean {
+    if (virtualViewId !in nodes || focusedVirtualId == virtualViewId) return false
+    focusedVirtualId = virtualViewId
+    return true
+  }
+
+  /** Returns `true` when `virtualViewId` held focus and lost it. */
+  fun clearFocus(virtualViewId: Int): Boolean {
+    if (focusedVirtualId != virtualViewId) return false
+    focusedVirtualId = View.NO_ID
+    return true
+  }
+}
+
+/** One shell accessibility node that `AffineSurfaceView` publishes as a virtual view, in dp. */
+internal data class ShellAccessibilityNode(
+  val id: String,
+  val role: String,
+  val name: String,
+  val x: Float,
+  val y: Float,
+  val width: Float,
+  val height: Float,
+) {
+  val clickable: Boolean
+    get() = role in CLICKABLE_ROLES
+
+  val className: String
+    get() = when (role) {
+      "button", "tab" -> "android.widget.Button"
+      "textField" -> "android.widget.EditText"
+      "heading", "status" -> "android.widget.TextView"
+      else -> "android.view.View"
+    }
+
+  companion object {
+    private val CLICKABLE_ROLES = setOf("button", "link", "listItem", "tab", "textField")
+    private const val STRING = "\"((?:[^\"\\\\]|\\\\.)*)\""
+    private const val NUMBER = "(-?[0-9.eE+-]+)"
+    private val NODE = Regex(
+      "\"id\":$STRING,\"role\":\"(\\w+)\",\"name\":$STRING.*?" +
+        "\"bounds\":\\{\"x\":$NUMBER,\"y\":$NUMBER,\"width\":$NUMBER,\"height\":$NUMBER\\}",
+    )
+
+    /** Visible nodes of the shell's `AccessibilityTree` JSON, top to bottom. */
+    fun parse(json: String): List<ShellAccessibilityNode> =
+      NODE.findAll(json)
+        .map { m ->
+          val v = m.groupValues
+          ShellAccessibilityNode(
+            unescape(v[1]),
+            v[2],
+            unescape(v[3]),
+            v[4].toFloat(),
+            v[5].toFloat(),
+            v[6].toFloat(),
+            v[7].toFloat(),
+          )
+        }
+        .filter { it.width > 0f && it.height > 0f && it.name.isNotEmpty() }
+        .sortedWith(compareBy({ it.y }, { it.x }))
+        .toList()
+
+    private fun unescape(text: String): String {
+      if (!text.contains('\\')) return text
+      val out = StringBuilder(text.length)
+      var i = 0
+      while (i < text.length) {
+        val c = text[i]
+        if (c == '\\' && i + 1 < text.length) {
+          val next = text[i + 1]
+          when (next) {
+            'n' -> out.append('\n')
+            't' -> out.append('\t')
+            'u' -> if (i + 5 < text.length) {
+              out.append(text.substring(i + 2, i + 6).toInt(16).toChar())
+              i += 4
+            }
+            else -> out.append(next)
+          }
+          i += 2
+        } else {
+          out.append(c)
+          i += 1
+        }
+      }
+      return out.toString()
+    }
   }
 }

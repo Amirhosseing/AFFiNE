@@ -37,7 +37,15 @@ pub mod jni_interaction;
 #[cfg(any(target_os = "android", test, feature = "host-jni"))]
 pub mod jni_islands;
 #[cfg(any(target_os = "android", test, feature = "host-jni"))]
+pub mod jni_shell;
+#[cfg(any(target_os = "android", test, feature = "host-jni"))]
 pub mod jni_storage;
+#[cfg(any(target_os = "android", test, feature = "host-jni"))]
+pub(crate) mod runtime_root;
+#[cfg(any(target_os = "android", test, feature = "host-jni"))]
+pub(crate) mod shell_runtime;
+#[cfg(any(target_os = "android", test, feature = "host-jni"))]
+pub(crate) mod shell_workspace;
 
 pub use autofill::{
     AutofillEvent, AutofillFieldKind, AutofillFieldNode, AutofillRect, AutofillState,
@@ -1172,7 +1180,7 @@ mod tests {
         );
 
         let pos_handle =
-            jni_bridge::Java_app_affine_pro_host_NativeBridge_nativeCreateHost(env, null);
+            jni_shell::Java_app_affine_pro_host_NativeBridge_nativeCreateHost(env, null);
         assert_ne!(pos_handle, 0);
 
         let neg_tbi_handle: i64 = -0x4bff_ff85_0000_1000_i64;

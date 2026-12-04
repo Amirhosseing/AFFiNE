@@ -21,7 +21,7 @@ pub struct AffineDocPosition {
 
 impl IosEditorRuntime {
     pub(crate) fn focused_block_order(&mut self) -> i32 {
-        let view = self.view;
+        let view = self.view();
         self.app
             .update(|cx| view.read_with(cx, |v, _| v.focused_selection_block_order()))
             .unwrap_or(0)
@@ -30,7 +30,7 @@ impl IosEditorRuntime {
     /// Full-document addressable bounds `(beginningOfDocument, endOfDocument)` spanning all
     /// editable blocks in layout order (never truncated to the currently focused block).
     pub(crate) fn doc_document_bounds(&mut self) -> Option<(AffineDocPosition, AffineDocPosition)> {
-        let view = self.view;
+        let view = self.view();
         let bounds = self
             .app
             .update(|cx| {
@@ -86,7 +86,7 @@ impl IosEditorRuntime {
     pub(crate) fn current_selection_doc_positions(
         &mut self,
     ) -> Option<(AffineDocPosition, AffineDocPosition)> {
-        let view = self.view;
+        let view = self.view();
         let pair = self
             .app
             .update(|cx| view.read_with(cx, |v, _| v.current_selection_doc_endpoints()))
@@ -114,7 +114,7 @@ impl IosEditorRuntime {
     /// Pure read-only viewport hit-test: resolves `(block_order, utf16_offset, endpoint_token)`
     /// without changing `editor.selection` or focused block state.
     pub(crate) fn doc_hit_position(&mut self, x: f32, y: f32) -> Option<AffineDocPosition> {
-        let view = self.view;
+        let view = self.view();
         let (ep, ord, off) = self
             .app
             .update(|cx| view.update(cx, |v, w, _| v.hit_test_doc_position(x, y, w)))
@@ -131,7 +131,7 @@ impl IosEditorRuntime {
 
     pub(crate) fn doc_caret_rect_for_token(&mut self, token: u64) -> Option<AffineRect> {
         let anchor = self.lookup_endpoint_token(token)?;
-        let view = self.view;
+        let view = self.view();
         let geom = self
             .app
             .update(|cx| view.update(cx, |v, w, _| v.caret_rect_for_anchor(&anchor, w)))
@@ -156,7 +156,7 @@ impl IosEditorRuntime {
         ) else {
             return Vec::new();
         };
-        let view = self.view;
+        let view = self.view();
         self.app
             .update(|cx| view.update(cx, |v, w, _| v.selection_rects_between_anchors(a, b, w)))
             .unwrap_or_default()
@@ -170,7 +170,7 @@ impl IosEditorRuntime {
         delta: isize,
     ) -> Option<AffineDocPosition> {
         let anchor = self.lookup_endpoint_token(token)?;
-        let view = self.view;
+        let view = self.view();
         if let Some((next_ep, ord, off)) = self
             .app
             .update(|cx| view.read_with(cx, |v, _| v.step_anchor_utf16(&anchor, delta)))
@@ -258,7 +258,7 @@ impl IosEditorRuntime {
         token: u64,
     ) -> Option<(AffineDocPosition, AffineDocPosition)> {
         let anchor = self.lookup_endpoint_token(token)?;
-        let view = self.view;
+        let view = self.view();
         let ((s_ep, s_ord, s_off), (e_ep, e_ord, e_off)) = self
             .app
             .update(|cx| view.read_with(cx, |v, _| v.word_anchors_at(&anchor)))
@@ -289,7 +289,7 @@ impl IosEditorRuntime {
         ) else {
             return 0;
         };
-        let view = self.view;
+        let view = self.view();
         self.app
             .update(|cx| view.read_with(cx, |v, _| v.offset_between_anchors(&a, &b)))
             .unwrap_or(0)
@@ -302,7 +302,7 @@ impl IosEditorRuntime {
         ) else {
             return String::new();
         };
-        let view = self.view;
+        let view = self.view();
         self.app
             .update(|cx| view.read_with(cx, |v, _| v.plain_text_between_anchors(&a, &b)))
             .unwrap_or_default()
@@ -311,7 +311,7 @@ impl IosEditorRuntime {
     pub(crate) fn document_selection_geometry(&mut self) -> playground::DocumentSelectionGeometry {
         self.app
             .update(|cx| {
-                self.view.update(cx, |view, window, _| {
+                self.view().update(cx, |view, window, _| {
                     view.document_selection_geometry(window)
                 })
             })
@@ -321,7 +321,7 @@ impl IosEditorRuntime {
     pub(crate) fn begin_document_selection_drag(&mut self, handle: u8) -> bool {
         self.app
             .update(|cx| {
-                self.view.update(cx, |view, window, _| {
+                self.view().update(cx, |view, window, _| {
                     view.begin_document_selection_drag(handle, window)
                 })
             })
@@ -332,7 +332,7 @@ impl IosEditorRuntime {
         let ok = self
             .app
             .update(|cx| {
-                self.view.update(cx, |view, window, cx| {
+                self.view().update(cx, |view, window, cx| {
                     view.update_document_selection_drag(x, y, window, cx)
                 })
             })
@@ -345,7 +345,7 @@ impl IosEditorRuntime {
 
     pub(crate) fn end_document_selection_drag(&mut self) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, window, cx| {
+            let _ = self.view().update(cx, |view, window, cx| {
                 view.end_document_selection_drag(window, cx)
             });
         });
@@ -369,7 +369,7 @@ impl IosEditorRuntime {
             let active = self
                 .app
                 .update(|cx| {
-                    self.view
+                    self.view()
                         .read_with(cx, |v, _| v.ordered_selection_endpoints())
                 })
                 .ok()
@@ -392,7 +392,7 @@ impl IosEditorRuntime {
         let pair = self
             .app
             .update(|cx| {
-                self.view
+                self.view()
                     .read_with(cx, |view, _| view.ordered_selection_endpoints())
             })
             .ok()
@@ -427,7 +427,7 @@ impl IosEditorRuntime {
         let ok = self
             .app
             .update(|cx| {
-                self.view.update(cx, |view, window, cx| {
+                self.view().update(cx, |view, window, cx| {
                     view.select_from_anchor_to_viewport_point(fixed, fx, fy, window, cx)
                 })
             })
@@ -448,7 +448,7 @@ impl IosEditorRuntime {
         let ok = self
             .app
             .update(|cx| {
-                self.view.update(cx, |view, window, cx| {
+                self.view().update(cx, |view, window, cx| {
                     view.select_between_viewport_points(ax, ay, fx, fy, window, cx)
                 })
             })
@@ -473,7 +473,7 @@ impl IosEditorRuntime {
         let ok = self
             .app
             .update(|cx| {
-                self.view.update(cx, |view, window, cx| {
+                self.view().update(cx, |view, window, cx| {
                     view.select_between_anchors(start, end, window, cx)
                 })
             })
@@ -487,7 +487,7 @@ impl IosEditorRuntime {
     pub(crate) fn selection_copy(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |view, window, cx| view.selection_copy(window, cx));
         });
         self.window.request_frame_now();
@@ -496,7 +496,7 @@ impl IosEditorRuntime {
     pub(crate) fn selection_cut(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |view, window, cx| view.selection_cut(window, cx));
         });
         self.window.request_frame_now();
@@ -505,7 +505,7 @@ impl IosEditorRuntime {
     pub(crate) fn selection_paste(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |view, window, cx| view.selection_paste(window, cx));
         });
         self.window.request_frame_now();
@@ -514,7 +514,7 @@ impl IosEditorRuntime {
     pub(crate) fn selection_select_all(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |view, window, cx| view.selection_select_all(window, cx));
         });
         self.window.request_frame_now();

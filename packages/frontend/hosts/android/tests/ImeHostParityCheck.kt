@@ -2,6 +2,8 @@ import android.view.inputmethod.InputConnection
 import app.affine.pro.host.AffineImeController
 import app.affine.pro.host.AffineSurfaceView
 import app.affine.pro.host.ShareDiskInbox
+import app.affine.pro.host.ShellAccessibilityNode
+import app.affine.pro.host.ShellAccessibilityViews
 import app.affine.pro.host.ShareIntentBridge
 import app.affine.pro.host.ShareReceiverActivity
 import app.affine.pro.host.AndroidAutofillController
@@ -3479,5 +3481,193 @@ fun main() {
     seq32Dir.deleteRecursively()
   }
 
-  println("Kotlin JNI Android host parity check passed (32/32 sequences)")
+  // 33. Mobile shell root: Home 4-TabBar -> Page InputConnection CJK -> back -> Search
+  //     InputConnection -> back unwind -> SQLite flush and cold reopen.
+  val shellBase = File(System.getProperty("java.io.tmpdir"), "affine-shell-${System.nanoTime()}")
+  try {
+    fun openShell(): Long {
+      val h = NativeBridge.nativeCreateShellHost("en-US", 1_764_000_000_000L, 480, false)
+      checkEq(h != 0L, true, "seq33 nativeCreateShellHost returned non-zero handle")
+      return h
+    }
+    fun shellTap(h: Long, id: Long, prefix: String) {
+      val json = NativeBridge.nativeShellAccessibilityJson(h)
+        ?: throw AssertionError("seq33 shell must publish an accessibility tree")
+      val num = "(-?[0-9.eE+-]+)"
+      val node = Regex(
+        "\"id\":\"(" + Regex.escape(prefix) + "[^\"]*)\".*?\"bounds\":\\{\"x\":$num,\"y\":$num,\"width\":$num,\"height\":$num\\}",
+      ).findAll(json)
+        .map { m -> m.groupValues.drop(2).map { it.toFloat() } }
+        .filter { it[2] > 0f && it[3] > 0f }
+        .minByOrNull { it[1] }
+        ?: throw AssertionError("seq33 shell node $prefix must have bounds")
+      val x = node[0] + node[2] / 2f
+      val y = node[1] + node[3] / 2f
+      NativeBridge.nativeOnTouchEvent(h, id, 0, x, y)
+      NativeBridge.nativeOnTouchEvent(h, id, 2, x, y)
+      NativeBridge.nativeOnFrameTick(h, id * 16_000_000L)
+    }
+
+    val shell = openShell()
+    try {
+      val ic = AffineSurfaceView.createInputConnection({ shell })
+      val ime = AffineImeController { shell }
+      NativeBridge.nativeOnFrameTick(shell, 1L)
+      checkEq(NativeBridge.nativeShellRoute(shell), 1, "seq33 shell launches on Home")
+      val a11yNodes = ShellAccessibilityNode.parse(NativeBridge.nativeShellAccessibilityJson(shell) ?: "")
+      val tabs = a11yNodes.filter { it.role == "tab" }
+      checkEq(tabs.size, 4, "seq33 accessibility publishes the 4 tabs")
+      checkEq(tabs.all { it.clickable && it.className == "android.widget.Button" }, true, "seq33 tabs are clickable buttons")
+      checkEq(a11yNodes.any { it.id.startsWith("mobile.home.doc.") && it.clickable }, true, "seq33 document rows are clickable")
+      val views = ShellAccessibilityViews()
+      views.update(a11yNodes)
+      val searchId = views.virtualId("mobile.tab.search")
+        ?: throw AssertionError("seq33 Search tab must have a virtual view ID")
+      checkEq(searchId > 0, true, "seq33 virtual view IDs are positive")
+      checkEq(views.focus(searchId), true, "seq33 Search tab takes accessibility focus")
+      checkEq(views.focusedVirtualId, searchId, "seq33 Search tab holds accessibility focus")
+      checkEq(views.focus(searchId), false, "seq33 focusing the focused node is a no-op")
+      checkEq(views.clearFocus(searchId), true, "seq33 Search tab clears accessibility focus")
+      checkEq(views.focusedVirtualId, -1, "seq33 no node holds accessibility focus")
+      val firstNode = a11yNodes.first()
+      val firstId = views.virtualId(firstNode.id)
+      views.focus(searchId)
+      views.update(a11yNodes.drop(1) + ShellAccessibilityNode("seq33.extra", "button", "Extra", 0f, 0f, 10f, 10f))
+      checkEq(views.virtualId("mobile.tab.search"), searchId, "seq33 virtual view IDs survive removed and added nodes")
+      checkEq(views.virtualId(firstNode.id), null, "seq33 a removed node has no virtual view")
+      checkEq(views.focusedVirtualId, searchId, "seq33 focus stays on a node that remains")
+      views.update(a11yNodes)
+      checkEq(views.virtualId(firstNode.id), firstId, "seq33 a node that returns keeps its virtual view ID")
+      checkEq(views.virtualId("seq33.extra"), null, "seq33 the added node left again")
+      views.update(a11yNodes.filter { it.id != "mobile.tab.search" })
+      checkEq(views.focusedVirtualId, -1, "seq33 focus on a node that left clears")
+      checkEq(NativeBridge.nativeShellSetSystemDark(shell, true), true, "seq33 shell follows system dark")
+      checkEq(NativeBridge.nativeIsDarkTheme(shell), true, "seq33 shell turns dark")
+      checkEq(NativeBridge.nativeShellSetSystemDark(shell, false), true, "seq33 shell follows system light")
+      checkEq(NativeBridge.nativeIsDarkTheme(shell), false, "seq33 shell turns light")
+      shellTap(shell, 1, "mobile.home.doc.")
+      checkEq(NativeBridge.nativeShellRoute(shell), 5, "seq33 Home row opens the Page route")
+      shellTap(shell, 2, "mobile.page.block.")
+      val before = ime.readText()
+      checkEq(ic.setComposingText("ni", 1), true, "seq33 page setComposingText")
+      checkEq(ic.commitText("你好 Hi", 1), true, "seq33 page commitText")
+      checkEq(ime.readText().length, before.length + 5, "seq33 page text grows by the committed text")
+      checkEq(ime.readText().contains("你好 Hi"), true, "seq33 page text holds the committed text")
+      checkEq(NativeBridge.nativeHandleBack(shell), true, "seq33 system back leaves the page")
+      checkEq(NativeBridge.nativeShellRoute(shell), 1, "seq33 back returns to Home")
+      NativeBridge.nativeTakeSoftwareKeyboardRequest(shell)
+      shellTap(shell, 3, "mobile.tab.search")
+      checkEq(NativeBridge.nativeShellRoute(shell), 4, "seq33 Search tab opens Search")
+      shellTap(shell, 4, "mobile.search.input")
+      checkEq(NativeBridge.nativeTakeSoftwareKeyboardRequest(shell), true, "seq33 Search focus requests the IME once")
+      checkEq(NativeBridge.nativeWantsSoftwareKeyboard(shell), true, "seq33 focused Search wants the IME")
+      checkEq(ime.readText(), "", "seq33 Search launches with an empty query")
+      checkEq(ic.commitText("同步", 1), true, "seq33 Search commitText")
+      checkEq(ime.readText(), "同步", "seq33 Search query holds the committed text")
+      var steps = 0
+      while (NativeBridge.nativeHandleBack(shell)) {
+        steps += 1
+        checkEq(steps < 8, true, "seq33 back reaches the root route")
+      }
+      checkEq(NativeBridge.nativeShellRoute(shell), 1, "seq33 back unwinds to Home")
+    } finally {
+      NativeBridge.nativeDestroyHost(shell)
+    }
+
+    val first = openShell()
+    var saved = ""
+    try {
+      checkEq(
+        NativeBridge.nativeShellMountWorkspace(first, shellBase.absolutePath, "workspace", "local", "ws-local", "Local", 10L),
+        true,
+        "seq33 shell mounts the local SQLite workspace",
+      )
+      NativeBridge.nativeOnFrameTick(first, 1L)
+      shellTap(first, 10, "mobile.home.new_doc_btn")
+      checkEq(NativeBridge.nativeShellRoute(first), 5, "seq33 new document opens the Page route")
+      shellTap(first, 11, "mobile.page.block.")
+      val ic = AffineSurfaceView.createInputConnection({ first })
+      checkEq(ic.commitText("Saved 本地", 1), true, "seq33 local page commitText")
+      saved = NativeBridge.nativeGetUtf16Text(first)
+      checkEq(saved.contains("Saved 本地"), true, "seq33 local page holds the committed text")
+      checkEq(NativeBridge.nativeShellFlushWorkspace(first) >= 0L, true, "seq33 flush commits the shell edits")
+    } finally {
+      NativeBridge.nativeDestroyHost(first)
+    }
+    val reopened = openShell()
+    try {
+      checkEq(
+        NativeBridge.nativeShellMountWorkspace(reopened, shellBase.absolutePath, "workspace", "local", "ws-local", "Local", 2_000L),
+        true,
+        "seq33 reopened shell mounts the workspace",
+      )
+      NativeBridge.nativeOnFrameTick(reopened, 1L)
+      shellTap(reopened, 12, "mobile.home.doc.")
+      checkEq(NativeBridge.nativeShellRoute(reopened), 5, "seq33 reopened row opens the page")
+      shellTap(reopened, 13, "mobile.page.block.")
+      checkEq(NativeBridge.nativeGetUtf16Text(reopened), saved, "seq33 cold reopen shows the flushed text")
+    } finally {
+      NativeBridge.nativeDestroyHost(reopened)
+    }
+
+    // Retry plan: an outcome without a mounted shell workspace reads the allowlist again.
+    val completeOutcome = BootstrapOutcome(
+      imported = true,
+      canCreateDefaultWorkspace = false,
+      connectedWorkspaceKeys = emptyList(),
+      failedWorkspaceIds = emptyList(),
+      preservedLocalWorkspaceRaw = null,
+    )
+    listOf(
+      Triple(null, false, AndroidBootstrapCoordinator.Retry.RESTART),
+      Triple(completeOutcome.copy(imported = false), false, AndroidBootstrapCoordinator.Retry.RESTART),
+      Triple(completeOutcome, false, AndroidBootstrapCoordinator.Retry.RESTART),
+      Triple(completeOutcome, true, AndroidBootstrapCoordinator.Retry.NONE),
+      Triple(
+        completeOutcome.copy(failedWorkspaceIds = listOf("ws-missing")),
+        false,
+        AndroidBootstrapCoordinator.Retry.FAILED_WORKSPACES,
+      ),
+    ).forEach { (outcome, mounted, expected) ->
+      checkEq(
+        AndroidBootstrapCoordinator.retryPlan(outcome, mounted),
+        expected,
+        "seq33 retry plan for imported=${outcome?.imported} complete=${outcome?.isComplete} mounted=$mounted",
+      )
+    }
+
+    // A first bootstrap without an allowlist keeps the showcase; a retried bootstrap that
+    // mounts the allowlisted workspace shows it in the same host.
+    val bootShell = openShell()
+    try {
+      val coordinator = AndroidBootstrapCoordinator({ bootShell }, { shellBase.absolutePath })
+      val fresh = coordinator.completeWithProbePayload(
+        """{"origin":"https://localhost","length":0,"keys":[],"entries":{},"idbTouchCount":0}""",
+      )
+      checkEq(coordinator.shellWorkspaceId(fresh), null, "seq33 fresh install keeps the showcase")
+      val listed = coordinator.completeWithProbePayload(
+        """{"origin":"https://localhost","length":1,"keys":["affine-local-workspace"],"entries":{"affine-local-workspace":"[\"ws-local\"]"},"idbTouchCount":0}""",
+      )
+      val workspaceId = coordinator.shellWorkspaceId(listed)
+      checkEq(workspaceId, "ws-local", "seq33 retried bootstrap finds the mounted allowlisted workspace")
+      checkEq(
+        NativeBridge.nativeShellMountWorkspace(bootShell, shellBase.absolutePath, "workspace", "local", workspaceId!!, workspaceId, 3_000L),
+        true,
+        "seq33 retried bootstrap mounts the workspace in the running host",
+      )
+      NativeBridge.nativeOnFrameTick(bootShell, 1L)
+      checkEq(
+        ShellAccessibilityNode.parse(NativeBridge.nativeShellAccessibilityJson(bootShell) ?: "")
+          .any { it.id.startsWith("mobile.home.doc.") },
+        true,
+        "seq33 mounted workspace shows its page on Home",
+      )
+    } finally {
+      NativeBridge.nativeDestroyHost(bootShell)
+    }
+  } finally {
+    shellBase.deleteRecursively()
+  }
+
+  println("Kotlin JNI Android host parity check passed (33/33 sequences)")
 }

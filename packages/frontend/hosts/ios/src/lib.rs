@@ -27,8 +27,11 @@ pub mod keyboard_insets;
 pub mod legacy_storage;
 pub mod native_islands;
 pub mod pdf;
+pub(crate) mod runtime_root;
 pub mod selection;
 pub mod share_ingest;
+pub(crate) mod shell_runtime;
+pub(crate) mod shell_workspace;
 pub mod text_layout;
 pub mod workspace_store;
 

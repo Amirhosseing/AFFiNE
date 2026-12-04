@@ -218,6 +218,36 @@ AffineIosHost *affine_ios_host_create(
     float height_pt,
     float scale_factor);
 
+/* Mobile product shell root (Home, Explorer, Journals, Search, Settings, Page). */
+AffineIosHost *affine_ios_host_create_shell(
+    void *metal_layer,
+    float width_pt,
+    float height_pt,
+    float scale_factor,
+    const char *language_tag,
+    int64_t now_ms,
+    int32_t utc_offset_minutes,
+    bool dark);
+
+/* 0 bare editor root, 1 Home, 2 Explorer, 3 Journals, 4 Search, 5 Page, 6 Settings. */
+uint8_t affine_ios_host_shell_route(const AffineIosHost *host);
+
+bool affine_ios_host_handle_back(AffineIosHost *host);
+
+/* Free with affine_ios_string_free. */
+char *affine_ios_host_shell_accessibility_json(const AffineIosHost *host);
+
+bool affine_ios_host_shell_mount_workspace(
+    AffineIosHost *host,
+    const char *base_dir,
+    const char *space_type,
+    const char *peer,
+    const char *space_id,
+    const char *name,
+    int64_t now_ms);
+
+int64_t affine_ios_host_shell_flush_workspace(AffineIosHost *host);
+
 void affine_ios_host_destroy(AffineIosHost *host);
 
 void affine_ios_host_resize(

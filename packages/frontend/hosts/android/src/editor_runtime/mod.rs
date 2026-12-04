@@ -4,14 +4,16 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Duratio
 
 use playground::{FormFactor, PlaygroundMode, PlaygroundOptions, PlaygroundView};
 use ui::{
-    AppContext, Application, ApplicationHandle, Bounds, Edges, KeyDownEvent, Keystroke, Modifiers,
-    PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId, TouchPhase,
-    WindowBounds, WindowInsets, WindowOptions, point, px, size,
+    App, AppContext, Application, ApplicationHandle, Bounds, Edges, Entity, KeyDownEvent,
+    Keystroke, Modifiers, PlatformInput, Render, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchEvent, TouchId, TouchPhase, Window, WindowBounds, WindowInsets, WindowOptions, point, px,
+    size,
 };
 
 use crate::{
     LogicalWindowInsets,
     editor_platform::{AndroidDispatcher, AndroidEditorPlatform, AndroidEditorWindow},
+    runtime_root::{EditorView, RuntimeRoot, ShellHost},
 };
 
 mod ime;
@@ -30,9 +32,10 @@ pub const KEYCODE_NUMPAD_ENTER: i32 = 160;
 pub(crate) struct AndroidEditorRuntime {
     pub(crate) app: ApplicationHandle,
     pub(crate) platform: Rc<AndroidEditorPlatform>,
-    dispatcher: Arc<AndroidDispatcher>,
+    pub(crate) dispatcher: Arc<AndroidDispatcher>,
     pub(crate) window: AndroidEditorWindow,
-    pub(crate) view: ui::WindowHandle<PlaygroundView>,
+    pub(crate) root: RuntimeRoot,
+    pub(crate) shell: Option<ShellHost>,
     form_factor: FormFactor,
     /// Preserved selection when `setComposingRegion` marks a span outside the current caret
     /// (matches AOSP `BaseInputConnection.setComposingRegion`, which must not alter selection).
@@ -44,10 +47,8 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
 }
 
-pub(crate) fn attach_editor(handle: i64, width_dp: f32, height_dp: f32, density: f32) {
-    if let Some(rt) =
-        AndroidEditorRuntime::new(width_dp, height_dp, density, FormFactor::Phone, false)
-    {
+pub(crate) fn attach_editor(handle: i64, runtime: Option<AndroidEditorRuntime>) {
+    if let Some(rt) = runtime {
         ANDROID_EDITORS.with(|map| {
             map.borrow_mut().insert(handle, rt);
         });
@@ -75,6 +76,39 @@ impl AndroidEditorRuntime {
         form_factor: FormFactor,
         load_showcase: bool,
     ) -> Option<Self> {
+        let mut options = PlaygroundOptions::for_form_factor(form_factor);
+        options.native_selection_ui = true;
+        Self::open(
+            width_dp,
+            height_dp,
+            density,
+            form_factor,
+            None,
+            move |window, cx| {
+                let entity = cx.new(|cx| PlaygroundView::with_options(options, cx));
+                entity.update(cx, |view, cx| {
+                    if !load_showcase {
+                        view.load_empty_page_document(window, cx);
+                    } else if !form_factor.is_touch_form_factor() {
+                        view.focus_first_text_block(window, cx);
+                    }
+                });
+                entity
+            },
+            RuntimeRoot::Editor,
+        )
+    }
+
+    /// Open the embedded window with the root view that `build` creates.
+    pub(crate) fn open<V: Render>(
+        width_dp: f32,
+        height_dp: f32,
+        density: f32,
+        form_factor: FormFactor,
+        shell: Option<ShellHost>,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+        root: fn(ui::WindowHandle<V>) -> RuntimeRoot,
+    ) -> Option<Self> {
         let w = if width_dp.is_finite() && width_dp > 1.0 {
             width_dp
         } else {
@@ -93,12 +127,8 @@ impl AndroidEditorRuntime {
 
         let platform = Rc::new(AndroidEditorPlatform::new(w, h, d));
         let platform_ref = Rc::clone(&platform);
-        let view_slot: Rc<RefCell<Option<ui::WindowHandle<PlaygroundView>>>> =
-            Rc::new(RefCell::new(None));
-        let view_slot_init = Rc::clone(&view_slot);
-
-        let mut options = PlaygroundOptions::for_form_factor(form_factor);
-        options.native_selection_ui = true;
+        let root_slot: Rc<RefCell<Option<RuntimeRoot>>> = Rc::new(RefCell::new(None));
+        let root_slot_init = Rc::clone(&root_slot);
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(w), px(h)));
 
         let app = Application::with_platform(platform).run_embedded(move |cx| {
@@ -111,30 +141,23 @@ impl AndroidEditorRuntime {
                 },
                 move |window, cx| {
                     window.set_touch_gestures_enabled(true);
-                    let entity = cx.new(|cx| PlaygroundView::with_options(options, cx));
-                    entity.update(cx, |view, cx| {
-                        if !load_showcase {
-                            view.load_empty_page_document(window, cx);
-                        } else if !form_factor.is_touch_form_factor() {
-                            view.focus_first_text_block(window, cx);
-                        }
-                    });
-                    entity
+                    build(window, cx)
                 },
             ) {
-                *view_slot_init.borrow_mut() = Some(handle);
+                *root_slot_init.borrow_mut() = Some(root(handle));
             }
         });
 
         let dispatcher = platform_ref.dispatcher();
         let window = platform_ref.opened_window()?;
-        let view = view_slot.borrow_mut().take()?;
+        let root = root_slot.borrow_mut().take()?;
         let rt = Self {
             app,
             platform: platform_ref,
             dispatcher,
             window,
-            view,
+            root,
+            shell,
             form_factor,
             preserved_selection_during_composing_region: None,
         };
@@ -142,6 +165,11 @@ impl AndroidEditorRuntime {
         rt.window.request_frame_now();
         rt.window.state.borrow_mut().soft_keyboard_requested = false;
         Some(rt)
+    }
+
+    /// The page editor that owns text input right now (see [`RuntimeRoot::editor`]).
+    pub(crate) fn view(&self) -> EditorView {
+        EditorView(self.root)
     }
 
     #[cfg(target_os = "android")]
@@ -221,13 +249,7 @@ impl AndroidEditorRuntime {
     }
 
     pub(crate) fn is_dark_theme(&self) -> bool {
-        self.app
-            .update(|cx| {
-                self.view.read_with(cx, |view, _| {
-                    view.theme() == playground::PlaygroundTheme::Dark
-                })
-            })
-            .unwrap_or(false)
+        self.root_theme() == Some(playground::PlaygroundTheme::Dark)
     }
 
     pub(crate) fn render_frame(&mut self) -> bool {
@@ -235,6 +257,7 @@ impl AndroidEditorRuntime {
         if !self.is_dirty() {
             return false;
         }
+        self.hydrate_shown_page();
         self.window.request_frame_now();
         true
     }
@@ -247,7 +270,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn set_form_factor(&mut self, form_factor: FormFactor) {
         self.form_factor = form_factor;
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, window, cx| {
+            let _ = self.view().update(cx, |view, window, cx| {
                 view.set_form_factor(form_factor, window, cx);
             });
         });
@@ -256,11 +279,14 @@ impl AndroidEditorRuntime {
 
     fn read_bool(&self, f: impl FnOnce(&PlaygroundView) -> bool, default: bool) -> bool {
         self.app
-            .update(|cx| self.view.read_with(cx, |v, _| f(v)))
+            .update(|cx| self.view().read_with(cx, |v, _| f(v)))
             .unwrap_or(default)
     }
 
     pub(crate) fn wants_software_keyboard(&self) -> bool {
+        if self.shell_search_focused() {
+            return true;
+        }
         self.read_bool(PlaygroundView::wants_software_keyboard, false)
     }
 
@@ -286,7 +312,7 @@ impl AndroidEditorRuntime {
 
     pub(crate) fn active_doc_id(&self) -> Option<String> {
         self.app.update(|cx| {
-            self.view
+            self.view()
                 .read_with(cx, |v, _| v.active_doc_id().map(str::to_string))
                 .ok()
                 .flatten()
@@ -295,7 +321,7 @@ impl AndroidEditorRuntime {
 
     pub(crate) fn active_page_snapshot_json(&self) -> Option<String> {
         self.app.update(|cx| {
-            self.view
+            self.view()
                 .read_with(cx, |v, _| v.active_page_snapshot_json())
                 .ok()
                 .flatten()
@@ -308,7 +334,7 @@ impl AndroidEditorRuntime {
         now_ms: u64,
     ) -> Vec<String> {
         let committed = self.app.update(|cx| {
-            self.view
+            self.view()
                 .update(cx, |v, w, cx| {
                     v.append_shared_blocks_preserving_selection(items, now_ms, w, cx)
                 })
@@ -323,7 +349,7 @@ impl AndroidEditorRuntime {
 
     pub(crate) fn set_mode(&mut self, mode: PlaygroundMode) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |v, w, cx| v.set_mode(mode, w, cx));
+            let _ = self.view().update(cx, |v, w, cx| v.set_mode(mode, w, cx));
         });
         self.window.request_frame_now();
     }
@@ -332,7 +358,7 @@ impl AndroidEditorRuntime {
         self.preserved_selection_during_composing_region = None;
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |v, w, cx| v.load_showcase_document(w, cx));
         });
         self.window.request_frame_now();
@@ -342,7 +368,7 @@ impl AndroidEditorRuntime {
         self.preserved_selection_during_composing_region = None;
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |v, w, cx| v.load_empty_page_document(w, cx));
         });
         self.window.request_frame_now();
@@ -367,7 +393,11 @@ impl AndroidEditorRuntime {
             force: None,
         };
         let _ = self.window.dispatch_input(PlatformInput::Touch(event));
+        self.hydrate_shown_page();
         self.window.request_frame_now();
+        if matches!(touch_phase, TouchPhase::Ended) {
+            self.request_keyboard_for_search_focus();
+        }
     }
 
     pub(crate) fn dispatch_scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
@@ -383,12 +413,14 @@ impl AndroidEditorRuntime {
         self.window.request_frame_now();
     }
 
+    /// Platform back action: the page editor closes its own overlay first, then the shell
+    /// closes a sheet or the drawer, or steps back through its route history.
     pub(crate) fn handle_back(&mut self) -> bool {
         let handled = self.app.update(|cx| {
-            self.view
+            self.view()
                 .update(cx, |v, w, cx| v.handle_back(w, cx))
                 .unwrap_or(false)
-        });
+        }) || self.shell_back();
         if handled {
             self.window.request_frame_now();
         }
@@ -414,6 +446,9 @@ impl AndroidEditorRuntime {
             KEYCODE_TAB => "tab",
             _ => return false,
         };
+        if key_code != KEYCODE_ESCAPE && self.shell_blocks_text_input() {
+            return false;
+        }
         self.preserved_selection_during_composing_region = None;
         if self.composing_range().is_some()
             && matches!(key_code, KEYCODE_ENTER | KEYCODE_NUMPAD_ENTER)
@@ -447,7 +482,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn focused_block_hash(&self) -> u64 {
         self.app
             .update(|cx| {
-                self.view.read_with(cx, |view, _| {
+                self.view().read_with(cx, |view, _| {
                     let Some(sel) = view.document_selection() else {
                         return 0;
                     };
@@ -539,7 +574,7 @@ mod tests {
         rt.set_waker(Some(Arc::new(move || {
             let _ = wake_tx.send(());
         })));
-        let view = rt.view;
+        let view = rt.view();
         rt.app.update(|cx| {
             let bg = cx.background_executor().clone();
             cx.spawn(async move |cx| {
@@ -587,7 +622,7 @@ mod tests {
         rt.set_mode(PlaygroundMode::Page);
         let _ = rt.app.update(|cx| {
             let _ = rt
-                .view
+                .view()
                 .update(cx, |v, w, cx| v.focus_first_text_block(w, cx));
         });
         let _ = rt.render_frame();
@@ -616,7 +651,7 @@ mod tests {
         );
 
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |v, _, cx| {
+            let _ = rt.view().update(cx, |v, _, cx| {
                 assert!(v.scroll_to_block("showcase-todo-open", cx));
             });
         });
@@ -624,7 +659,7 @@ mod tests {
         let (inner_x, halo_x, check_y, scroll_before) = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |v, _| {
+                rt.view().read_with(cx, |v, _| {
                     let layout = v.flow_layout().expect("layout");
                     let b = layout.block("showcase-todo-open").expect("todo-open");
                     let col_x = ((412.0 - b.rect().w) * 0.5).max(0.0);
@@ -645,7 +680,7 @@ mod tests {
 
         let scroll_after = rt
             .app
-            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_offset()))
+            .update(|cx| rt.view().read_with(cx, |v, _| v.scroll_offset()))
             .unwrap_or(0.0);
         assert!((scroll_after - scroll_before).abs() < 1.0);
     }

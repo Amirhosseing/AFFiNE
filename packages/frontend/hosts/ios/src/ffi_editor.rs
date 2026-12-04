@@ -2,11 +2,17 @@
 
 //! C-ABI entry points for the live GPU `PlaygroundView` mounted inside `AffineIosHost`.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    path::Path,
+};
 
 use playground::{FormFactor, PlaygroundMode};
 
-use super::{AffineUtf16Range, editor_runtime::IosEditorRuntime, ffi::AffineIosHost};
+use super::{
+    AffineUtf16Range, editor_runtime::IosEditorRuntime, ffi::AffineIosHost,
+    shell_workspace::ShellLaunch,
+};
 
 /// Callback fired when the editor mutates text or selection (`H-S2`).
 pub type AffineTextInputChangedCallback = extern "C" fn(u8, *mut c_void);
@@ -632,4 +638,155 @@ pub unsafe extern "C" fn affine_ios_host_marked_range(
         return editor.marked_range();
     }
     host.state.marked_range()
+}
+
+/// Creates a host whose root view is the mobile product shell (4-TabBar `Home`, `Explorer`,
+/// `Journals`, `Search`, `Settings`, and the `Page` route with its embedded editor).
+///
+/// The shell shows the showcase workspaces until `affine_ios_host_shell_mount_workspace`
+/// mounts a local workspace. `language_tag` is a BCP 47 tag (null means English),
+/// `now_ms` is Unix epoch milliseconds, and `utc_offset_minutes` sets the local date.
+///
+/// # Safety
+/// `language_tag` must be null or a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_create_shell(
+    metal_layer: *mut c_void,
+    width_pt: f32,
+    height_pt: f32,
+    scale_factor: f32,
+    language_tag: *const c_char,
+    now_ms: i64,
+    utc_offset_minutes: i32,
+    dark: bool,
+) -> *mut AffineIosHost {
+    let tag = unsafe { c_str_opt(language_tag) }.unwrap_or("en");
+    let launch = ShellLaunch::new(tag, now_ms, utc_offset_minutes, dark);
+    let editor = IosEditorRuntime::new_shell(
+        width_pt,
+        height_pt,
+        scale_factor,
+        FormFactor::Phone,
+        &launch,
+    );
+    AffineIosHost::into_raw(metal_layer, width_pt, height_pt, scale_factor, editor)
+}
+
+/// Returns the shell route: `0` bare editor root, `1` Home, `2` Explorer, `3` Journals,
+/// `4` Search, `5` Page, `6` Settings.
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create_shell`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_shell_route(host: *const AffineIosHost) -> u8 {
+    let Some(host) = (unsafe { host.as_ref() }) else {
+        return 0;
+    };
+    host.editor
+        .borrow()
+        .as_ref()
+        .map_or(0, IosEditorRuntime::shell_route)
+}
+
+/// Runs the platform back action through `MobileBackCoordinator`: closes the open sheet or
+/// drawer, or steps back through the route history. Returns `false` at the root route.
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create_shell`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_handle_back(host: *mut AffineIosHost) -> bool {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return false;
+    };
+    let handled = host
+        .editor
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(IosEditorRuntime::handle_back);
+    if handled {
+        flush_text_input_changes(host);
+        host.state.request_frame();
+    }
+    handled
+}
+
+/// Returns the shell's latest accessibility tree as JSON (`rootId`, `nodes` with `bounds` in
+/// points), or null before the first frame. Free with `affine_ios_string_free`.
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create_shell`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_shell_accessibility_json(
+    host: *const AffineIosHost,
+) -> *mut c_char {
+    let Some(host) = (unsafe { host.as_ref() }) else {
+        return core::ptr::null_mut();
+    };
+    host.editor
+        .borrow()
+        .as_ref()
+        .and_then(IosEditorRuntime::shell_accessibility_json)
+        .and_then(|json| CString::new(json).ok())
+        .map_or(core::ptr::null_mut(), CString::into_raw)
+}
+
+/// Replaces the showcase with the allowlisted local workspace
+/// `<base_dir>/workspaces/<space_type>/<peer>/<space_id>.db` (created when absent).
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create_shell`; the
+/// strings must be null or valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_shell_mount_workspace(
+    host: *mut AffineIosHost,
+    base_dir: *const c_char,
+    space_type: *const c_char,
+    peer: *const c_char,
+    space_id: *const c_char,
+    name: *const c_char,
+    now_ms: i64,
+) -> bool {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return false;
+    };
+    let (Some(base_dir), Some(space_type), Some(peer), Some(space_id)) = (unsafe {
+        (
+            c_str_opt(base_dir),
+            c_str_opt(space_type),
+            c_str_opt(peer),
+            c_str_opt(space_id),
+        )
+    }) else {
+        return false;
+    };
+    let name = unsafe { c_str_opt(name) }.unwrap_or(space_id);
+    let mounted = host.editor.borrow_mut().as_mut().is_some_and(|editor| {
+        editor.mount_shell_workspace(
+            Path::new(base_dir),
+            space_type,
+            peer,
+            space_id,
+            name,
+            now_ms,
+        )
+    });
+    host.state.request_frame();
+    mounted
+}
+
+/// Commits the shell's local changes to the mounted workspace now; the host also commits them
+/// every second. Returns the number of written rows (`0` without pending changes), or `-1` when
+/// no workspace is mounted or the commit fails.
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create_shell`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_shell_flush_workspace(host: *mut AffineIosHost) -> i64 {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return -1;
+    };
+    host.editor
+        .borrow_mut()
+        .as_mut()
+        .map_or(-1, IosEditorRuntime::flush_shell_workspace)
 }

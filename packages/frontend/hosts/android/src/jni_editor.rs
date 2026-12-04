@@ -622,8 +622,13 @@ fn invoke_jni_wakeup(handle: JLong) {
     }
 }
 
-pub(crate) fn attach_for_host(env: JniEnvPtr, class: JClass, handle: JLong) {
-    editor_runtime::attach_editor(handle, 412.0, 915.0, 2.625);
+pub(crate) fn attach_for_host(
+    env: JniEnvPtr,
+    class: JClass,
+    handle: JLong,
+    runtime: Option<editor_runtime::AndroidEditorRuntime>,
+) {
+    editor_runtime::attach_editor(handle, runtime);
     let ready = WAKEUP_BRIDGE.get().is_some()
         || unsafe { build_jni_wakeup(env, class) }.is_some_and(|bridge| {
             WAKEUP_BRIDGE.set(bridge).is_ok() || WAKEUP_BRIDGE.get().is_some()
@@ -742,7 +747,7 @@ mod tests {
             .encode_utf16()
             .collect();
         ed.commit_text_utf16(&src, 1);
-        let view = ed.view;
+        let view = ed.view();
         ed.app.update(|cx| {
             view.update(cx, |v, win, cx| {
                 let code_id = v

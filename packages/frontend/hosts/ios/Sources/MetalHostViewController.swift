@@ -1831,11 +1831,36 @@ private struct SelectionSyncSignature: Equatable {
   let rectCount: Int
 }
 
+/// Root view that `MetalHostViewController` mounts in its Rust runtime.
+enum MetalHostRoot {
+  /// Mobile product shell: `Home`, `Explorer`, `Journals`, `Search`, `Settings`, and `Page`.
+  case shell
+  /// One bare page editor with the showcase document.
+  case pageEditor
+}
+
 final class MetalHostViewController:
   UIViewController,
   UITextInteractionDelegate,
   UIEditMenuInteractionDelegate
 {
+  let root: MetalHostRoot
+  private var shellWorkspaceMounted = false
+
+  init(root: MetalHostRoot = .shell) {
+    self.root = root
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) {
+    root = .shell
+    super.init(coder: coder)
+  }
+
+  private static var nowMs: Int64 {
+    Int64((Date().timeIntervalSince1970 * 1000).rounded())
+  }
+
   private let hostView = MetalHostView()
   private let keyboardAvoidanceCoordinator = KeyboardAvoidanceCoordinator()
   private let pdfRendererBridge = PdfRendererBridge()
@@ -1983,12 +2008,27 @@ final class MetalHostViewController:
 
     let scale = Float(view.window?.screen.scale ?? UIScreen.main.scale)
     let rawLayer = Unmanaged.passUnretained(hostView.metalLayer).toOpaque()
-    let handle = affine_ios_host_create(
-      rawLayer,
-      Float(max(initialFrame.width, 390.0)),
-      Float(max(initialFrame.height, 844.0)),
-      scale
-    )
+    let width = Float(max(initialFrame.width, 390.0))
+    let height = Float(max(initialFrame.height, 844.0))
+    let handle: OpaquePointer?
+    switch root {
+    case .shell:
+      let language = Locale.preferredLanguages.first ?? "en"
+      handle = language.withCString { tag in
+        affine_ios_host_create_shell(
+          rawLayer,
+          width,
+          height,
+          scale,
+          tag,
+          Self.nowMs,
+          Int32(TimeZone.current.secondsFromGMT() / 60),
+          traitCollection.userInterfaceStyle == .dark
+        )
+      }
+    case .pageEditor:
+      handle = affine_ios_host_create(rawLayer, width, height, scale)
+    }
     hostHandle = handle
     hostView.hostHandle = handle
     hostView.attachTextInputObserver()
@@ -2109,6 +2149,7 @@ final class MetalHostViewController:
         guard !Task.isCancelled else { return }
         self.lastBootstrapError = nil
         self.bootstrapCompleted = true
+        self.mountShellWorkspaceIfNeeded()
         self.drainPendingShareInboxInBackground()
       } catch {
         self.lastBootstrapError = error
@@ -2619,7 +2660,48 @@ final class MetalHostViewController:
     timerWakeWorkItem?.cancel()
     timerWakeWorkItem = nil
     displayLink?.isPaused = true
+    flushShellWorkspace()
     bootstrapCoordinator.checkpointAllPassive()
+  }
+
+  /// Shows the last used, else the first, allowlisted local workspace that bootstrap mounted in
+  /// the shell in place of the showcase.
+  private func mountShellWorkspaceIfNeeded() {
+    let lastUsed = bootstrapCoordinator.lastSnapshot?.entries["last_workspace_id"]
+    let candidates = (lastUsed.map { [$0] } ?? []) + bootstrapCoordinator.allowlistedLocalIds
+    guard root == .shell, !shellWorkspaceMounted, let handle = hostHandle,
+      let spaceId = candidates.first(where: { bootstrapCoordinator.workspace(id: $0) != nil }),
+      let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    else {
+      return
+    }
+    shellWorkspaceMounted = documents.path.withCString { base in
+      spaceId.withCString { id in
+        affine_ios_host_shell_mount_workspace(handle, base, "workspace", "local", id, id, Self.nowMs)
+      }
+    }
+    affine_ios_host_request_frame(handle)
+    wakeDisplayLink()
+  }
+
+  /// Lets the shell follow the system appearance while the app runs.
+  override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+    super.traitCollectionDidChange(previousTraitCollection)
+    guard root == .shell, let handle = hostHandle,
+      traitCollection.userInterfaceStyle != previousTraitCollection?.userInterfaceStyle
+    else {
+      return
+    }
+    affine_ios_host_set_dark_theme(handle, traitCollection.userInterfaceStyle == .dark)
+    wakeDisplayLink()
+  }
+
+  /// Commits the shell's local changes to its SQLite workspace.
+  func flushShellWorkspace() {
+    guard shellWorkspaceMounted, let handle = hostHandle else {
+      return
+    }
+    _ = affine_ios_host_shell_flush_workspace(handle)
   }
 
   @objc private func handleWillEnterForeground() {

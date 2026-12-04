@@ -246,7 +246,7 @@ pub unsafe extern "C" fn affine_ios_host_doc_selection_preview_rects(
     let Some(fixed) = editor.lookup_endpoint_token(fixed_endpoint_token) else {
         return 0;
     };
-    let view = editor.view;
+    let view = editor.view();
     let raw = editor
         .app
         .update(|cx| {
@@ -291,7 +291,7 @@ pub unsafe extern "C" fn affine_ios_host_doc_caret_rect_at_point(
     let Some(editor) = editor_ref.as_mut() else {
         return false;
     };
-    let view = editor.view;
+    let view = editor.view();
     let Some(r) = editor
         .app
         .update(|cx| view.update(cx, |v, w, _| v.caret_rect_at_viewport_point(x, y, w)))
@@ -322,7 +322,7 @@ pub unsafe extern "C" fn affine_ios_host_selected_plain_text(
     let Some(editor) = editor_ref.as_mut() else {
         return core::ptr::null_mut();
     };
-    let view = editor.view;
+    let view = editor.view();
     let s = editor
         .app
         .update(|cx| view.read_with(cx, |v, _| v.selected_plain_text()))
@@ -350,7 +350,9 @@ pub unsafe extern "C" fn affine_ios_host_should_forward_touch_immediately(
     let Some(editor) = editor_ref.as_mut() else {
         return false;
     };
-    let view = editor.view;
+    let view = editor.view();
+    // Shell screens without a page editor own every touch: tabs, rows, and the Search field.
+    let without_editor = editor.root.shell().is_some();
     editor
         .app
         .update(|cx| {
@@ -358,7 +360,7 @@ pub unsafe extern "C" fn affine_ios_host_should_forward_touch_immediately(
                 v.should_forward_ios_touch_immediately(x, y, w)
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(without_editor)
 }
 
 /// Select the word at `(x, y)` and bump `menu_request_seq` (used on read-only stationary long-press).
@@ -375,7 +377,7 @@ pub unsafe extern "C" fn affine_ios_host_select_word_at_point(
         return false;
     };
     let ok = if let Some(editor) = host.editor.borrow_mut().as_mut() {
-        let view = editor.view;
+        let view = editor.view();
         let selected = editor
             .app
             .update(|cx| view.update(cx, |v, w, cx| v.select_word_at_viewport_point(x, y, w, cx)))
@@ -404,7 +406,7 @@ pub unsafe extern "C" fn affine_ios_host_bump_selection_menu_request_seq(host: *
         return;
     };
     if let Some(editor) = host.editor.borrow_mut().as_mut() {
-        let view = editor.view;
+        let view = editor.view();
         let _ = editor.app.update(|cx| {
             let _ = view.update(cx, |v, w, _| {
                 if v.document_selection_geometry(w).action_mask != 0 {

@@ -9,14 +9,15 @@ use std::{ffi::c_void, rc::Rc};
 
 use playground::{FormFactor, PlaygroundMode, PlaygroundOptions, PlaygroundView};
 use ui::{
-    AppContext, Application, ApplicationHandle, Bounds, Edges, KeyDownEvent, Keystroke, Modifiers,
-    PlatformInput, TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowBounds,
-    WindowInsets, WindowOptions, point, px, size,
+    App, AppContext, Application, ApplicationHandle, Bounds, Edges, Entity, KeyDownEvent,
+    Keystroke, Modifiers, PlatformInput, Render, TextInputStateChange, TouchEvent, TouchId,
+    TouchPhase, Window, WindowBounds, WindowInsets, WindowOptions, point, px, size,
 };
 
 use super::{
     AffineUtf16Range, AffineWindowInsets, IosHostState,
     editor_platform::{IosEditorPlatform, IosEditorWindow, OpenUrlObserver, TextInputObserver},
+    runtime_root::{EditorView, RuntimeRoot, ShellHost},
     selection::{AffinePoint, AffineRect, AffineWritingDirection},
     text_layout::{AffineSelectionRect, detect_paragraph_writing_direction},
 };
@@ -61,9 +62,10 @@ pub(crate) struct IosEditorRuntime {
     pub(crate) app: ApplicationHandle,
     pub(crate) platform: Rc<IosEditorPlatform>,
     pub(crate) window: IosEditorWindow,
-    pub(crate) view: ui::WindowHandle<PlaygroundView>,
+    pub(crate) root: RuntimeRoot,
+    pub(crate) shell: Option<ShellHost>,
     #[cfg(not(target_os = "ios"))]
-    dispatcher: std::sync::Arc<super::editor_fallback::SyncHostDispatcher>,
+    pub(crate) dispatcher: std::sync::Arc<super::editor_fallback::SyncHostDispatcher>,
     form_factor: FormFactor,
     frame_count: u64,
     last_frame_timestamp_sec: f64,
@@ -78,6 +80,40 @@ impl IosEditorRuntime {
         scale_factor: f32,
         form_factor: FormFactor,
         load_showcase: bool,
+    ) -> Option<Self> {
+        let mut options = PlaygroundOptions::for_form_factor(form_factor);
+        options.native_selection_ui = true;
+        options.native_suppresses_gpu_caret_and_selection = true;
+        Self::open(
+            width_pt,
+            height_pt,
+            scale_factor,
+            form_factor,
+            None,
+            move |window, cx| {
+                let entity = cx.new(|cx| PlaygroundView::with_options(options, cx));
+                entity.update(cx, |view, cx| {
+                    if !load_showcase {
+                        view.load_empty_page_document(window, cx);
+                    } else if !form_factor.is_touch_form_factor() {
+                        view.focus_first_text_block(window, cx);
+                    }
+                });
+                entity
+            },
+            RuntimeRoot::Editor,
+        )
+    }
+
+    /// Open the embedded window with the root view that `build` creates.
+    pub(crate) fn open<V: Render>(
+        width_pt: f32,
+        height_pt: f32,
+        scale_factor: f32,
+        form_factor: FormFactor,
+        shell: Option<ShellHost>,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+        root: fn(ui::WindowHandle<V>) -> RuntimeRoot,
     ) -> Option<Self> {
         let w = if width_pt.is_finite() && width_pt > 1.0 {
             width_pt
@@ -97,13 +133,9 @@ impl IosEditorRuntime {
 
         let platform = Rc::new(IosEditorPlatform::new(w, h, scale));
         let platform_ref = Rc::clone(&platform);
-        let view_slot: Rc<std::cell::RefCell<Option<ui::WindowHandle<PlaygroundView>>>> =
+        let root_slot: Rc<std::cell::RefCell<Option<RuntimeRoot>>> =
             Rc::new(std::cell::RefCell::new(None));
-        let view_slot_init = Rc::clone(&view_slot);
-
-        let mut options = PlaygroundOptions::for_form_factor(form_factor);
-        options.native_selection_ui = true;
-        options.native_suppresses_gpu_caret_and_selection = true;
+        let root_slot_init = Rc::clone(&root_slot);
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(w), px(h)));
 
         let app = Application::with_platform(platform).run_embedded(move |cx| {
@@ -116,30 +148,23 @@ impl IosEditorRuntime {
                 },
                 move |window, cx| {
                     window.set_touch_gestures_enabled(true);
-                    let entity = cx.new(|cx| PlaygroundView::with_options(options, cx));
-                    entity.update(cx, |view, cx| {
-                        if !load_showcase {
-                            view.load_empty_page_document(window, cx);
-                        } else if !form_factor.is_touch_form_factor() {
-                            view.focus_first_text_block(window, cx);
-                        }
-                    });
-                    entity
+                    build(window, cx)
                 },
             ) {
-                *view_slot_init.borrow_mut() = Some(handle);
+                *root_slot_init.borrow_mut() = Some(root(handle));
             }
         });
 
         let window = platform_ref.opened_window()?;
-        let view = view_slot.borrow_mut().take()?;
+        let root = root_slot.borrow_mut().take()?;
         #[cfg(not(target_os = "ios"))]
         let dispatcher = platform_ref.fallback_dispatcher();
         let runtime = Self {
             app,
             platform: platform_ref,
             window,
-            view,
+            root,
+            shell,
             #[cfg(not(target_os = "ios"))]
             dispatcher,
             form_factor,
@@ -152,6 +177,11 @@ impl IosEditorRuntime {
         runtime.window.request_frame_now();
         runtime.window.state.borrow_mut().soft_keyboard_requested = false;
         Some(runtime)
+    }
+
+    /// The page editor that owns text input right now (see [`RuntimeRoot::editor`]).
+    pub(crate) fn view(&self) -> EditorView {
+        EditorView(self.root)
     }
 
     pub(crate) fn metal_layer_ptr(&self) -> *mut c_void {
@@ -234,23 +264,21 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn is_dark_theme(&self) -> bool {
-        self.app
-            .update(|cx| {
-                self.view.read_with(cx, |view, _| {
-                    view.theme() == playground::PlaygroundTheme::Dark
-                })
-            })
-            .unwrap_or(false)
+        self.root_theme() == Some(playground::PlaygroundTheme::Dark)
     }
 
     pub(crate) fn set_dark_theme(&mut self, dark: bool) {
+        if self.set_shell_system_dark(dark) {
+            self.request_frame();
+            return;
+        }
         let target = if dark {
             playground::PlaygroundTheme::Dark
         } else {
             playground::PlaygroundTheme::Light
         };
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, _window, cx| {
+            let _ = self.view().update(cx, |view, _window, cx| {
                 if view.theme() != target {
                     view.set_theme(target, cx);
                 }
@@ -260,14 +288,7 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn clear_color_rgba(&self) -> u32 {
-        let bg = self
-            .app
-            .update(|cx| {
-                self.view
-                    .read_with(cx, |view, _| view.theme().palette().background)
-            })
-            .ok();
-        match bg {
+        match self.root_theme().map(|theme| theme.palette().background) {
             Some(hsla) => {
                 let rgba: ui::Rgba = hsla.into();
                 let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -286,6 +307,7 @@ impl IosEditorRuntime {
         if !self.is_dirty() {
             return 0;
         }
+        self.hydrate_shown_page();
         self.window.request_frame_now();
         self.frame_count = self.frame_count.saturating_add(1);
         if timestamp_sec.is_finite() {
@@ -297,7 +319,7 @@ impl IosEditorRuntime {
     pub(crate) fn set_form_factor(&mut self, form_factor: FormFactor) {
         self.form_factor = form_factor;
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, window, cx| {
+            let _ = self.view().update(cx, |view, window, cx| {
                 view.set_form_factor(form_factor, window, cx);
             });
         });
@@ -315,14 +337,20 @@ impl IosEditorRuntime {
 
     pub(crate) fn edgeless_readonly(&self) -> bool {
         self.app
-            .update(|cx| self.view.read_with(cx, |view, _| view.edgeless_readonly()))
+            .update(|cx| {
+                self.view()
+                    .read_with(cx, |view, _| view.edgeless_readonly())
+            })
             .unwrap_or(true)
     }
 
     pub(crate) fn wants_software_keyboard(&self) -> bool {
+        if self.shell_search_focused() {
+            return true;
+        }
         self.app
             .update(|cx| {
-                self.view
+                self.view()
                     .read_with(cx, |view, _| view.wants_software_keyboard())
             })
             .unwrap_or(false)
@@ -335,7 +363,7 @@ impl IosEditorRuntime {
     pub(crate) fn wants_code_input(&self) -> bool {
         self.app
             .update(|cx| {
-                self.view
+                self.view()
                     .read_with(cx, |view, _| view.wants_code_input_mode())
             })
             .unwrap_or(false)
@@ -343,13 +371,16 @@ impl IosEditorRuntime {
 
     pub(crate) fn database_readonly(&self) -> bool {
         self.app
-            .update(|cx| self.view.read_with(cx, |view, _| view.database_readonly()))
+            .update(|cx| {
+                self.view()
+                    .read_with(cx, |view, _| view.database_readonly())
+            })
             .unwrap_or(true)
     }
 
     pub(crate) fn set_mode(&mut self, mode: PlaygroundMode) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, window, cx| {
+            let _ = self.view().update(cx, |view, window, cx| {
                 view.set_mode(mode, window, cx);
             });
         });
@@ -362,7 +393,7 @@ impl IosEditorRuntime {
 
     pub(crate) fn reset_empty_document(&mut self) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, window, cx| {
+            let _ = self.view().update(cx, |view, window, cx| {
                 view.load_empty_page_document(window, cx);
             });
         });
@@ -371,7 +402,7 @@ impl IosEditorRuntime {
 
     pub(crate) fn load_showcase_document(&mut self) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |view, window, cx| {
+            let _ = self.view().update(cx, |view, window, cx| {
                 view.load_showcase_document(window, cx);
             });
         });
@@ -396,7 +427,11 @@ impl IosEditorRuntime {
             force: None,
         };
         let _ = self.window.dispatch_input(PlatformInput::Touch(event));
+        self.hydrate_shown_page();
         self.window.request_frame_now();
+        if matches!(touch_phase, TouchPhase::Ended) {
+            self.request_keyboard_for_search_focus();
+        }
     }
 
     pub(crate) fn dispatch_key_down(
@@ -408,6 +443,9 @@ impl IosEditorRuntime {
         ctrl: bool,
         alt: bool,
     ) {
+        if key != "escape" && self.shell_blocks_text_input() {
+            return;
+        }
         let event = KeyDownEvent {
             keystroke: Keystroke {
                 modifiers: Modifiers {
@@ -448,7 +486,14 @@ impl IosEditorRuntime {
     pub(crate) fn utf16_len(&mut self) -> usize {
         self.ensure_input_handler();
         self.window
-            .with_input_handler(|h| h.text_length_utf16())
+            .with_input_handler(|h| {
+                // Handlers that do not report a length (the shell's Search field) still answer
+                // `text_for_range`, which clamps the range to their text.
+                h.text_length_utf16().or_else(|| {
+                    h.text_for_range(0..usize::MAX, &mut None)
+                        .map(|text| text.encode_utf16().count())
+                })
+            })
             .flatten()
             .unwrap_or(0)
     }
@@ -499,6 +544,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn insert_text(&mut self, utf16: &[u16]) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let text = String::from_utf16_lossy(utf16);
         if text == "\n" || text == "\r" {
@@ -512,6 +560,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn delete_backward(&mut self) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         // Dispatch through editor key handler so block-start Backspace merges with previous block
         // and non-collapsed selections delete across blocks cleanly.
@@ -519,6 +570,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn delete_range(&mut self, range: AffineUtf16Range) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         if range.length == 0 {
             return;
@@ -532,6 +586,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn replace_range(&mut self, range: AffineUtf16Range, utf16: &[u16]) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let text = String::from_utf16_lossy(utf16);
         let start = range.location as usize;
@@ -543,6 +600,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn set_selected_range(&mut self, range: AffineUtf16Range) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         self.restore_software_keyboard();
         let start = range.location as usize;
@@ -554,6 +614,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn set_marked_text(&mut self, utf16: &[u16], selected_in_marked: AffineUtf16Range) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let text = String::from_utf16_lossy(utf16);
         let sel_start = selected_in_marked.location as usize;
@@ -565,6 +628,9 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn unmark_text(&mut self) {
+        if self.shell_blocks_text_input() {
+            return;
+        }
         self.ensure_input_handler();
         let _ = self.window.with_input_handler(|h| h.unmark_text());
         self.window.request_frame_now();
@@ -647,7 +713,7 @@ impl IosEditorRuntime {
     pub(crate) fn set_page_readonly(&mut self, readonly: bool) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |view, _, cx| view.set_page_readonly(readonly, cx));
         });
         self.window.request_frame_now();
@@ -658,9 +724,12 @@ impl IosEditorRuntime {
     }
 
     pub(crate) fn is_surface_readonly(&self) -> bool {
+        if self.shell_search_focused() {
+            return false;
+        }
         self.app
             .update(|cx| {
-                self.view.read_with(cx, |view, _| match view.mode() {
+                self.view().read_with(cx, |view, _| match view.mode() {
                     PlaygroundMode::Page => view.page_readonly(),
                     PlaygroundMode::Edgeless => view.edgeless_readonly(),
                 })
@@ -668,8 +737,22 @@ impl IosEditorRuntime {
             .unwrap_or(true)
     }
 
+    /// Platform back action: the page editor closes its own overlay first, then the shell
+    /// closes a sheet or the drawer, or steps back through its route history.
+    pub(crate) fn handle_back(&mut self) -> bool {
+        let handled = self.app.update(|cx| {
+            self.view()
+                .update(cx, |v, w, cx| v.handle_back(w, cx))
+                .unwrap_or(false)
+        });
+        if handled {
+            self.window.request_frame_now();
+        }
+        handled || self.shell_back()
+    }
+
     pub(crate) fn restore_software_keyboard(&mut self) {
-        let view = self.view;
+        let view = self.view();
         let _ = self.app.update(|cx| {
             let _ = view.update(cx, |v, _, _| v.restore_software_keyboard_on_focus());
         });
@@ -722,7 +805,7 @@ mod tests {
         // Explicit page_readonly=true blocks Enter, Backspace, and text insertion,
         // and is preserved across set_form_factor transitions.
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |view, _window, cx| {
+            let _ = rt.view().update(cx, |view, _window, cx| {
                 view.set_page_readonly(true, cx);
             });
         });
@@ -746,7 +829,7 @@ mod tests {
             IosEditorRuntime::new(390.0, 844.0, 3.0, FormFactor::Phone, false).expect("runtime");
         // Clear selection so editor is completely idle (no blinking caret).
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |view, window, cx| {
+            let _ = rt.view().update(cx, |view, window, cx| {
                 view.dispatch_overlay(
                     playground::overlays::OverlayEvent::SetSelection(None),
                     window,
@@ -770,7 +853,7 @@ mod tests {
 
         // Focus caret: caret blink timer (530ms) must wake and mark dirty when clock advances.
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |view, window, cx| {
+            let _ = rt.view().update(cx, |view, window, cx| {
                 view.focus_first_text_block(window, cx);
             });
         });
@@ -795,7 +878,7 @@ mod tests {
         rt.load_showcase_document();
         let _ = rt.render_frame(3.0);
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |view, window, cx| {
+            let _ = rt.view().update(cx, |view, window, cx| {
                 view.dispatch_overlay(
                     playground::overlays::OverlayEvent::SetSelection(None),
                     window,
@@ -810,7 +893,7 @@ mod tests {
         let _ = rt.render_frame(3.1);
         // Trigger a read-only database cell click to raise the auto-dismissing toast.
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |view, window, cx| {
+            let _ = rt.view().update(cx, |view, window, cx| {
                 view.close_database_record_sheet(cx);
                 let hits = view.database_hits("showcase-database").to_vec();
                 if let Some(hit) = hits.iter().find(|h| {
@@ -834,7 +917,7 @@ mod tests {
         let has_toast_before = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |view, _| {
+                rt.view().read_with(cx, |view, _| {
                     view.overlays().context_toast_message().is_some()
                 })
             })
@@ -850,7 +933,7 @@ mod tests {
         let has_toast_after = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |view, _| {
+                rt.view().read_with(cx, |view, _| {
                     view.overlays().context_toast_message().is_some()
                 })
             })
@@ -872,7 +955,7 @@ mod tests {
         // Scroll to showcase To-Do item and tap both its inner 24x24 checkbox AND outer 44x44
         // touch halo: toggles checked state, keeps scroll steady, and never requests keyboard.
         let _ = rt.app.update(|cx| {
-            let _ = rt.view.update(cx, |v, _, cx| {
+            let _ = rt.view().update(cx, |v, _, cx| {
                 assert!(v.scroll_to_block("showcase-todo-open", cx));
             });
         });
@@ -880,7 +963,7 @@ mod tests {
         let (inner_x, halo_x, check_y, scroll_before) = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |v, _| {
+                rt.view().read_with(cx, |v, _| {
                     let layout = v.flow_layout().expect("layout");
                     let b = layout.block("showcase-todo-open").expect("todo-open");
                     let col_x = ((390.0 - b.rect().w) * 0.5).max(0.0);
@@ -893,7 +976,7 @@ mod tests {
         let checked_0 = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |v, _| {
+                rt.view().read_with(cx, |v, _| {
                     format!(
                         "{:?}",
                         v.page_snapshot()
@@ -912,7 +995,7 @@ mod tests {
         let checked_1 = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |v, _| {
+                rt.view().read_with(cx, |v, _| {
                     format!(
                         "{:?}",
                         v.page_snapshot()
@@ -932,7 +1015,7 @@ mod tests {
         let checked_2 = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |v, _| {
+                rt.view().read_with(cx, |v, _| {
                     format!(
                         "{:?}",
                         v.page_snapshot()
@@ -947,7 +1030,7 @@ mod tests {
         );
         let scroll_after = rt
             .app
-            .update(|cx| rt.view.read_with(cx, |v, _| v.scroll_offset()))
+            .update(|cx| rt.view().read_with(cx, |v, _| v.scroll_offset()))
             .unwrap_or(0.0);
         assert!((scroll_after - scroll_before).abs() < 1.0);
 
@@ -982,7 +1065,7 @@ mod tests {
         let et_debug = rt
             .app
             .update(|cx| {
-                rt.view.read_with(cx, |v, _| {
+                rt.view().read_with(cx, |v, _| {
                     assert!(v.document_selection().is_none());
                     format!(
                         "{:?}",

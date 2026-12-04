@@ -94,7 +94,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn set_page_readonly(&mut self, readonly: bool) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |v, _, cx| v.set_page_readonly(readonly, cx));
         });
         self.window.request_frame_now();
@@ -103,7 +103,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn document_selection_geometry(&mut self) -> playground::DocumentSelectionGeometry {
         self.app
             .update(|cx| {
-                self.view
+                self.view()
                     .update(cx, |v, w, _| v.document_selection_geometry(w))
             })
             .unwrap_or_default()
@@ -148,7 +148,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn selection_menu_request_seq(&self) -> u64 {
         self.app
             .update(|cx| {
-                self.view
+                self.view()
                     .read_with(cx, |v, _| v.selection_menu_request_seq())
             })
             .unwrap_or(0)
@@ -157,7 +157,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn begin_document_selection_drag(&mut self, handle: u8) -> bool {
         self.app
             .update(|cx| {
-                self.view
+                self.view()
                     .update(cx, |v, w, _| v.begin_document_selection_drag(handle, w))
             })
             .unwrap_or(false)
@@ -167,7 +167,7 @@ impl AndroidEditorRuntime {
         let ok = self
             .app
             .update(|cx| {
-                self.view.update(cx, |v, w, cx| {
+                self.view().update(cx, |v, w, cx| {
                     v.update_document_selection_drag(x_dp, y_dp, w, cx)
                 })
             })
@@ -181,7 +181,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn end_document_selection_drag(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |v, w, cx| v.end_document_selection_drag(w, cx));
         });
         self.window.request_frame_now();
@@ -190,7 +190,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn cancel_document_selection_drag(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |v, _, _| v.cancel_document_selection_drag());
         });
         self.window.request_frame_now();
@@ -198,14 +198,14 @@ impl AndroidEditorRuntime {
 
     pub(crate) fn selection_copy(&mut self) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |v, w, cx| v.selection_copy(w, cx));
+            let _ = self.view().update(cx, |v, w, cx| v.selection_copy(w, cx));
         });
         self.window.request_frame_now();
     }
 
     pub(crate) fn selection_cut(&mut self) {
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |v, w, cx| v.selection_cut(w, cx));
+            let _ = self.view().update(cx, |v, w, cx| v.selection_cut(w, cx));
         });
         self.window.request_frame_now();
     }
@@ -220,7 +220,7 @@ impl AndroidEditorRuntime {
         self.platform
             .set_clipboard_from_host(plain, html, markdown, snapshot);
         let _ = self.app.update(|cx| {
-            let _ = self.view.update(cx, |v, w, cx| v.selection_paste(w, cx));
+            let _ = self.view().update(cx, |v, w, cx| v.selection_paste(w, cx));
         });
         self.window.request_frame_now();
     }
@@ -228,7 +228,7 @@ impl AndroidEditorRuntime {
     pub(crate) fn selection_select_all(&mut self) {
         let _ = self.app.update(|cx| {
             let _ = self
-                .view
+                .view()
                 .update(cx, |v, w, cx| v.selection_select_all(w, cx));
         });
         self.window.request_frame_now();

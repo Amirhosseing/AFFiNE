@@ -119,21 +119,23 @@ struct IosHostS3SmokeTest {
   @MainActor
   private static func runSmokeTests() async {
     do {
-      smokeLog("START [1/7]: PDFKit geometry and guards")
+      smokeLog("START [1/8]: PDFKit geometry and guards")
       try testPdfKitFourPageGeometryAndGuards()
-      smokeLog("START [2/7]: touch ownership and readonly positions pid=\(getpid())")
+      smokeLog("START [2/8]: touch ownership and readonly positions pid=\(getpid())")
       testTouchOwnershipPartitionAndReadonlyDocPositions()
-      smokeLog("START [3/7]: keyboard avoidance")
+      smokeLog("START [3/8]: keyboard avoidance")
       testKeyboardAvoidancePerFrameSlideOverAndBackgroundResume()
-      smokeLog("START [4/7]: haptics bridge")
+      smokeLog("START [4/8]: haptics bridge")
       testHapticsBridgeDispatchAndBoundedHistory()
-      smokeLog("START [5/7]: MetalHostViewController end to end")
+      smokeLog("START [5/8]: MetalHostViewController end to end")
       testMetalHostViewControllerEndToEndTextSelectionDragCopyAndMenu()
-      smokeLog("START [6/7]: native GPU editor mount and IME")
+      smokeLog("START [6/8]: native GPU editor mount and IME")
       try await testS6NativeEditorMountImeAndStageOneReadonly()
-      smokeLog("START [7/7]: WKWebView and SQLite upgrade drill")
+      smokeLog("START [7/8]: WKWebView and SQLite upgrade drill")
       try await test0275SameSignatureWebViewAndSqliteUpgradeRollbackDrill()
-      smokeLog("ALL 7 SWIFT+RUST IOS HOST SMOKE TESTS PASSED")
+      smokeLog("START [8/8]: mobile shell root routes, UITextInput, Search, back, and SQLite reopen")
+      try testMobileShellRootRoutesTextInputSearchBackAndSqliteReopen()
+      smokeLog("ALL 8 SWIFT+RUST IOS HOST SMOKE TESTS PASSED")
       fflush(stderr)
       _exit(0)
     } catch {
@@ -317,20 +319,20 @@ struct IosHostS3SmokeTest {
     requireS3(errCode == 0 && bufBlue.len == 20 * 20 * 4 && bufBlue.ptr != nil, "ABA blue render failed")
     assertColor(pixelAt(Data(bytes: bufBlue.ptr!, count: bufBlue.len), width: 20, x: 10, y: 10), r: false, g: false, b: true, "ABA PDF B blue")
     requireS3(bridge.openDocumentCount == 0, "stateless pdf_render must leave zero retained documents")
-    smokeLog("PASS [1/7]: PDFKit 4-page geometry, URL/overflow guards, explicit handle lifecycle, and ABA isolation passed")
+    smokeLog("PASS [1/8]: PDFKit 4-page geometry, URL/overflow guards, explicit handle lifecycle, and ABA isolation passed")
   }
 
   /// 2. Single-owner `UITextInteractionDelegate` touch partition & side-effect-free document `UITextPosition` model.
   @MainActor
   static func testTouchOwnershipPartitionAndReadonlyDocPositions() {
     IosHostStartupTiming.enabled = true
-    let vc = IosHostStartupTiming.measure("MetalHostViewController") { MetalHostViewController() }
-    smokeLog("[2/7] Constructed MetalHostViewController")
+    let vc = IosHostStartupTiming.measure("MetalHostViewController") { MetalHostViewController(root: .pageEditor) }
+    smokeLog("[2/8] Constructed MetalHostViewController")
     vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
-    smokeLog("[2/7] Accessed the view and set its frame")
+    smokeLog("[2/8] Accessed the view and set its frame")
     vc.loadViewIfNeeded()
     vc.view.layoutIfNeeded()
-    smokeLog("[2/7] Completed view layout")
+    smokeLog("[2/8] Completed view layout")
     guard let handle = vc.hostPointer else {
       requireS3(false, "hostPointer must be initialized")
       return
@@ -339,9 +341,9 @@ struct IosHostS3SmokeTest {
       _ = affine_ios_host_render_frame(handle, 1.0)
     }
     IosHostStartupTiming.enabled = false
-    smokeLog("[2/7] Rendered the first frame")
+    smokeLog("[2/8] Rendered the first frame")
     let textInteraction = vc.textHostView.interactions.compactMap { $0 as? UITextInteraction }.first
-    smokeLog("[2/7] Read the text interaction")
+    smokeLog("[2/8] Read the text interaction")
     requireS3(textInteraction != nil && textInteraction?.delegate === vc, "UITextInteraction must bind delegate to MetalHostViewController")
 
     // Topbar buttons (`Page` / `Edgeless` / `Theme` at y = 26) must bypass UITextInteraction (`interactionShouldBegin == false`).
@@ -378,7 +380,7 @@ struct IosHostS3SmokeTest {
         && vc.textHostView.compare(laterPos, to: earlierPos) == .orderedDescending,
       "AffineTextPosition.compare must order cross-block positions monotonically"
     )
-    smokeLog("PASS [2/7]: UITextInteractionDelegate touch partition & side-effect-free document UITextPosition model passed")
+    smokeLog("PASS [2/8]: UITextInteractionDelegate touch partition & side-effect-free document UITextPosition model passed")
   }
 
   /// 3. KeyboardAvoidanceCoordinator: ui::WindowInsets contract, slide-over overlap_w guard, and background resume timestamp.
@@ -440,7 +442,7 @@ struct IosHostS3SmokeTest {
       firstFrameAfterResume.ime_bottom > 10.0 && firstFrameAfterResume.ime_bottom < 280.0,
       "first frame after background resume must ease smoothly, got \(firstFrameAfterResume.ime_bottom)"
     )
-    smokeLog("PASS [3/7]: KeyboardAvoidanceCoordinator WindowInsets contract, slide-over overlap_w guard, and background resume timestamp passed")
+    smokeLog("PASS [3/8]: KeyboardAvoidanceCoordinator WindowInsets contract, slide-over overlap_w guard, and background resume timestamp passed")
   }
 
   /// 4. HapticsBridge: all 7 patterns dispatch + bounded recordedPatterns ring buffer.
@@ -471,7 +473,7 @@ struct IosHostS3SmokeTest {
       bridge.dispatchedPatterns.count == HapticsBridge.maxRecordedPatterns,
       "dispatchedPatterns must stay bounded at \(HapticsBridge.maxRecordedPatterns), got \(bridge.dispatchedPatterns.count)"
     )
-    smokeLog("PASS [4/7]: HapticsBridge dispatched all 7 patterns and enforced bounded history cap (64)")
+    smokeLog("PASS [4/8]: HapticsBridge dispatched all 7 patterns and enforced bounded history cap (64)")
   }
 
   /// 5. End-to-end MetalHostViewController: system UITextInteraction mounted (zero SelectionOverlayView
@@ -480,7 +482,7 @@ struct IosHostS3SmokeTest {
   @MainActor
   static func testMetalHostViewControllerEndToEndTextSelectionDragCopyAndMenu() {
     func makeEmptyEditorVC(width: CGFloat = 390, height: CGFloat = 844) -> MetalHostViewController {
-      let controller = MetalHostViewController()
+      let controller = MetalHostViewController(root: .pageEditor)
       controller.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
       controller.loadViewIfNeeded()
       controller.view.layoutIfNeeded()
@@ -769,7 +771,7 @@ struct IosHostS3SmokeTest {
       )
     }
 
-    smokeLog("PASS [5/7]: MetalHostViewController E2E UITextInteraction, document drag, multi-MIME clipboard, readonly mask, BiDi, soft-wrap, and keyboard scroll passed")
+    smokeLog("PASS [5/8]: MetalHostViewController E2E UITextInteraction, document drag, multi-MIME clipboard, readonly mask, BiDi, soft-wrap, and keyboard scroll passed")
   }
 
   /// 6. S6 native GPU PlaygroundView mount: zero HostTextPreviewView, live CAMetalLayer,
@@ -777,7 +779,7 @@ struct IosHostS3SmokeTest {
   ///    newline block split & block-start deleteBackward merge, and T1 Stage-1 touch readonly.
   @MainActor
   static func testS6NativeEditorMountImeAndStageOneReadonly() async throws {
-    let vc = MetalHostViewController()
+    let vc = MetalHostViewController(root: .pageEditor)
     vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
     vc.loadViewIfNeeded()
     vc.view.layoutIfNeeded()
@@ -886,7 +888,7 @@ struct IosHostS3SmokeTest {
     // Verify non-zero safe-area insets (top=59pt, bottom=34pt) keep hostView,
     // selectionOverlayView, and caretRect in one shared (0, 0) safe-area frame.
     let safeWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-    let vcSafe = MetalHostViewController()
+    let vcSafe = MetalHostViewController(root: .pageEditor)
     vcSafe.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
     safeWindow.rootViewController = vcSafe
     safeWindow.isHidden = false
@@ -1031,7 +1033,7 @@ struct IosHostS3SmokeTest {
     //     immediately followed by `setSelectedTextRange:` placing a collapsed caret on prose ->
     //     `reloadInputViews()` must promote `inputView` to `nil` (real system keyboard!).
     let coldEditWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-    let vcColdEdit = MetalHostViewController()
+    let vcColdEdit = MetalHostViewController(root: .pageEditor)
     coldEditWindow.rootViewController = vcColdEdit
     coldEditWindow.makeKeyAndVisible()
     coldEditWindow.layoutIfNeeded()
@@ -1065,7 +1067,7 @@ struct IosHostS3SmokeTest {
     //     (never tearing down `.editable` mid-gesture on the first double-tap!), and selecting
     //     the word at `(x, y)` via `UITextInputTokenizer` + `selectedTextRange` must succeed.
     let coldRoWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-    let vcColdRo = MetalHostViewController()
+    let vcColdRo = MetalHostViewController(root: .pageEditor)
     coldRoWindow.rootViewController = vcColdRo
     coldRoWindow.makeKeyAndVisible()
     coldRoWindow.layoutIfNeeded()
@@ -1366,7 +1368,7 @@ struct IosHostS3SmokeTest {
     requireS3(FileManager.default.fileExists(atPath: tempEntitlementFile.path), "Entitlement cache must exist on disk")
 
     // Restart fresh host: restore persisted entitlement, then reconcile against empty currentEntitlements = [].
-    let vcFreshPaywall = MetalHostViewController()
+    let vcFreshPaywall = MetalHostViewController(root: .pageEditor)
     vcFreshPaywall.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
     vcFreshPaywall.loadViewIfNeeded()
     let paywall2 = AffinePaywallBridge(entitlementFileUrl: tempEntitlementFile)
@@ -1589,7 +1591,7 @@ struct IosHostS3SmokeTest {
       "Restoring light theme must flip overrideUserInterfaceStyle back to .light"
     )
 
-    smokeLog("PASS [6/7]: iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, native islands, and T1 readonly passed")
+    smokeLog("PASS [6/8]: iOS native GPU editor mount, safe-area alignment, H-S1/H-S2 IME, block split/merge, UITextInteraction selection, empty-tail tap keyboard raise, native islands, and T1 readonly passed")
   }
 
   /// 7. Real WKWebView + real `<Documents>/workspaces/workspace/local/<spaceId>.db` 0.27.5
@@ -1754,7 +1756,7 @@ struct IosHostS3SmokeTest {
     defer { probeHostWindow.isHidden = true }
 
     func reportWebViewStep(_ step: String) {
-      smokeLog("iOS smoke [7/7]: \(step)")
+      smokeLog("iOS smoke [7/8]: \(step)")
     }
 
     reportWebViewStep("write the legacy localStorage fixture")
@@ -1876,6 +1878,161 @@ struct IosHostS3SmokeTest {
     )
     verifyCoord.closeAll()
 
-    smokeLog("PASS [7/7]: 0.27.5 real WKWebView + in-place SQLite same-signature upgrade & rollback readback drill passed")
+    smokeLog("PASS [7/8]: 0.27.5 real WKWebView + in-place SQLite same-signature upgrade & rollback readback drill passed")
+  }
+
+  /// Center of the first (topmost) shell accessibility node whose ID starts with `prefix`.
+  static func shellNodeCenter(_ host: OpaquePointer, _ prefix: String) -> CGPoint? {
+    guard let raw = affine_ios_host_shell_accessibility_json(host) else {
+      return nil
+    }
+    defer { affine_ios_string_free(raw) }
+    guard
+      let data = String(cString: raw).data(using: .utf8),
+      let tree = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let nodes = tree["nodes"] as? [String: [String: Any]]
+    else {
+      return nil
+    }
+    var best: CGRect?
+    for (id, node) in nodes where id.hasPrefix(prefix) {
+      guard let b = node["bounds"] as? [String: Double] else { continue }
+      let rect = CGRect(x: b["x"] ?? 0, y: b["y"] ?? 0, width: b["width"] ?? 0, height: b["height"] ?? 0)
+      if rect.width > 0, rect.height > 0, best.map({ rect.minY < $0.minY }) ?? true {
+        best = rect
+      }
+    }
+    return best.map { CGPoint(x: $0.midX, y: $0.midY) }
+  }
+
+  /// Taps the shell node `prefix` through the C ABI touch path that `MetalHostView` forwards.
+  static func shellTap(_ host: OpaquePointer, _ view: MetalHostView, _ id: UInt64, _ prefix: String) {
+    guard let point = shellNodeCenter(host, prefix) else {
+      requireS3(false, "shell node \(prefix) must be published with bounds")
+      return
+    }
+    // Page text taps belong to `UITextInteraction`; shell chrome taps go straight to Rust.
+    let ownedByText = prefix.hasPrefix("mobile.page.block.")
+    requireS3(
+      affine_ios_host_should_forward_touch_immediately(host, Float(point.x), Float(point.y)) != ownedByText,
+      "shell tap on \(prefix) must go to \(ownedByText ? "UITextInteraction" : "Rust") first"
+    )
+    affine_ios_host_touch_event(host, id, 0, Float(point.x), Float(point.y))
+    affine_ios_host_touch_event(host, id, 2, Float(point.x), Float(point.y))
+    view.handleForwardedTouchCompletion()
+    _ = affine_ios_host_render_frame(host, Double(id))
+  }
+
+  static func shellText(_ host: OpaquePointer) -> String {
+    let len = affine_ios_host_utf16_len(host)
+    var units = [UInt16](repeating: 0, count: len)
+    let copied = units.withUnsafeMutableBufferPointer { buf in
+      affine_ios_host_copy_utf16(host, buf.baseAddress, len)
+    }
+    return String(decoding: units.prefix(copied), as: UTF16.self)
+  }
+
+  /// 8. Mobile shell root: launch on the 4-TabBar `Home`, open a document into the `Page` route,
+  ///    type CJK and Latin text through `UITextInput` into the embedded editor, query caret
+  ///    geometry, return with back, type into `Search` through the same `UITextInput`, unwind
+  ///    the route history with `MobileBackCoordinator`, and reopen a flushed SQLite workspace.
+  @MainActor
+  static func testMobileShellRootRoutesTextInputSearchBackAndSqliteReopen() throws {
+    let vc = MetalHostViewController(root: .shell)
+    vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+    vc.loadViewIfNeeded()
+    vc.view.layoutIfNeeded()
+    guard let host = vc.hostPointer else {
+      requireS3(false, "shell MetalHostViewController must initialize hostHandle")
+      return
+    }
+    let view = vc.textHostView
+    _ = affine_ios_host_render_frame(host, 0.1)
+    requireS3(affine_ios_host_shell_route(host) == 1, "shell must launch on Home")
+    requireS3(shellNodeCenter(host, "mobile.tab.search") != nil, "Home must show the 4-TabBar")
+    requireS3(affine_ios_host_utf16_len(host) == 0, "Home must expose no editor text")
+
+    shellTap(host, view, 1, "mobile.home.doc.")
+    requireS3(affine_ios_host_shell_route(host) == 5, "Home row tap must open the Page route")
+    shellTap(host, view, 2, "mobile.page.block.")
+    requireS3(affine_ios_host_wants_software_keyboard(host), "page block tap must want the keyboard")
+    let before = affine_ios_host_utf16_len(host)
+    view.insertText("Hi 世界")
+    requireS3(
+      affine_ios_host_utf16_len(host) == before + 5 && shellText(host).contains("Hi 世界"),
+      "UITextInput must write into the embedded page editor, got '\(shellText(host))'"
+    )
+    if let selected = view.selectedTextRange {
+      let caret = view.caretRect(for: selected.end)
+      requireS3(caret.height > 0 && caret.minY > 0, "page caret rect must be live, got \(caret)")
+    } else {
+      requireS3(false, "page editor must expose a selected AffineTextRange")
+    }
+
+    requireS3(affine_ios_host_handle_back(host), "back must leave the page")
+    _ = affine_ios_host_render_frame(host, 3.0)
+    requireS3(affine_ios_host_shell_route(host) == 1, "back must return to Home")
+    requireS3(affine_ios_host_utf16_len(host) == 0, "Home must release the page editor input")
+
+    shellTap(host, view, 4, "mobile.tab.search")
+    requireS3(affine_ios_host_shell_route(host) == 4, "Search tab tap must open Search")
+    shellTap(host, view, 5, "mobile.search.input")
+    requireS3(
+      affine_ios_host_wants_software_keyboard(host) && !affine_ios_host_is_surface_readonly(host),
+      "Search field focus must want the keyboard"
+    )
+    requireS3(affine_ios_host_utf16_len(host) == 0, "Search must launch with an empty query")
+    view.insertText("同步")
+    requireS3(shellText(host) == "同步", "UITextInput must write the Search query, got '\(shellText(host))'")
+
+    var steps = 0
+    while affine_ios_host_handle_back(host) {
+      steps += 1
+      requireS3(steps < 8, "back must reach the root route")
+    }
+    requireS3(affine_ios_host_shell_route(host) == 1, "back must unwind to Home")
+
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("shell-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: base) }
+    func openShell() -> OpaquePointer? {
+      let shell = "en-US".withCString { tag in
+        affine_ios_host_create_shell(nil, 390, 844, 3, tag, 1_764_000_000_000, 480, false)
+      }
+      guard let shell else { return nil }
+      let mounted = base.path.withCString { dir in
+        affine_ios_host_shell_mount_workspace(shell, dir, "workspace", "local", "ws-local", "Local", 1_764_000_000_000)
+      }
+      requireS3(mounted, "shell must mount the local SQLite workspace")
+      _ = affine_ios_host_render_frame(shell, 0.1)
+      return shell
+    }
+    guard let first = openShell() else {
+      requireS3(false, "shell host create failed")
+      return
+    }
+    requireS3(shellNodeCenter(first, "mobile.home.doc.") == nil, "local workspace must hide showcase rows")
+    shellTap(first, view, 10, "mobile.home.new_doc_btn")
+    requireS3(affine_ios_host_shell_route(first) == 5, "new document must open the Page route")
+    shellTap(first, view, 11, "mobile.page.block.")
+    let saved = Array("Saved 本地".utf16)
+    saved.withUnsafeBufferPointer { buf in
+      affine_ios_host_insert_text(first, buf.baseAddress, buf.count)
+    }
+    let savedText = shellText(first)
+    requireS3(savedText.contains("Saved 本地"), "shell page must hold typed text, got '\(savedText)'")
+    requireS3(affine_ios_host_shell_flush_workspace(first) >= 0, "flush must commit the shell edits")
+    affine_ios_host_destroy(first)
+
+    guard let reopened = openShell() else {
+      requireS3(false, "reopened shell host create failed")
+      return
+    }
+    defer { affine_ios_host_destroy(reopened) }
+    shellTap(reopened, view, 12, "mobile.home.doc.")
+    requireS3(affine_ios_host_shell_route(reopened) == 5, "reopened Home row must open the page")
+    shellTap(reopened, view, 13, "mobile.page.block.")
+    requireS3(shellText(reopened) == savedText, "cold reopen must show '\(savedText)', got '\(shellText(reopened))'")
+
+    smokeLog("PASS [8/8]: mobile shell root Home -> Page UITextInput CJK + caret, back, Search UITextInput, back unwind, and SQLite cold reopen passed")
   }
 }

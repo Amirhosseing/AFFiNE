@@ -99,6 +99,28 @@ pub unsafe extern "C" fn affine_ios_bytes_free(buf: AffineIosByteBuffer) {
     let _ = unsafe { Box::from_raw(slice) };
 }
 
+impl AffineIosHost {
+    pub(crate) fn into_raw(
+        metal_layer: *mut c_void,
+        width_pt: f32,
+        height_pt: f32,
+        scale_factor: f32,
+        editor: Option<super::editor_runtime::IosEditorRuntime>,
+    ) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            state: IosHostState::new(width_pt, height_pt, scale_factor),
+            editor: std::cell::RefCell::new(editor),
+            _metal_layer: metal_layer,
+            haptics_callback: None,
+            haptics_user_data: core::ptr::null_mut(),
+            pdf_provider: None,
+            text_provider: None,
+            islands: super::native_islands::IosNativeIslandsState::default(),
+        }))
+    }
+}
+
+/// Creates a host whose root view is a bare page editor with the showcase document.
 #[unsafe(no_mangle)]
 pub extern "C" fn affine_ios_host_create(
     metal_layer: *mut c_void,
@@ -113,17 +135,7 @@ pub extern "C" fn affine_ios_host_create(
         playground::FormFactor::Phone,
         true,
     );
-    let host = Box::new(AffineIosHost {
-        state: IosHostState::new(width_pt, height_pt, scale_factor),
-        editor: std::cell::RefCell::new(editor),
-        _metal_layer: metal_layer,
-        haptics_callback: None,
-        haptics_user_data: core::ptr::null_mut(),
-        pdf_provider: None,
-        text_provider: None,
-        islands: super::native_islands::IosNativeIslandsState::default(),
-    });
-    Box::into_raw(host)
+    AffineIosHost::into_raw(metal_layer, width_pt, height_pt, scale_factor, editor)
 }
 
 /// # Safety
