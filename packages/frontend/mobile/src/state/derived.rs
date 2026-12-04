@@ -37,8 +37,10 @@ pub struct WorkStats {
     pub explorer_builds: u64,
     /// Home list builds.
     pub home_builds: u64,
-    /// Breadcrumb snapshot and backlink clock table builds.
+    /// Breadcrumb snapshot builds.
     pub breadcrumb_builds: u64,
+    /// Live document clock table builds for backlink lookups.
+    pub live_clocks_builds: u64,
     /// List rows that the last Explorer frame built.
     pub explorer_mounted_rows: u64,
     /// Document rows that the last Home frame built.
@@ -98,6 +100,7 @@ pub(crate) struct DerivedCache {
     live_clocks: Slot<u64, BTreeMap<String, u64>>,
     index_builds: AtomicU64,
     breadcrumb_builds: AtomicU64,
+    live_clocks_builds: AtomicU64,
     search_builds: AtomicU64,
     drawer_builds: AtomicU64,
     explorer_builds: AtomicU64,
@@ -151,6 +154,7 @@ impl DerivedCache {
             explorer_builds: self.explorer_builds.load(Ordering::Relaxed),
             home_builds: self.home_builds.load(Ordering::Relaxed),
             breadcrumb_builds: self.breadcrumb_builds.load(Ordering::Relaxed),
+            live_clocks_builds: self.live_clocks_builds.load(Ordering::Relaxed),
             explorer_mounted_rows: self.explorer_mounted_rows.load(Ordering::Relaxed),
             home_mounted_rows: self.home_mounted_rows.load(Ordering::Relaxed),
         }
@@ -270,7 +274,7 @@ impl MobileAppState {
         let docs_rev = ws.docs_revision();
         cached(
             &ws.derived.live_clocks,
-            &ws.derived.breadcrumb_builds,
+            &ws.derived.live_clocks_builds,
             |rev| *rev == docs_rev,
             || {
                 let clocks = ws
@@ -290,6 +294,17 @@ impl MobileAppState {
     }
 }
 
+fn contains_ascii_case_insensitive(
+    hay: &str,
+    needle_ascii_lower: &str,
+    scratch: &mut String,
+) -> bool {
+    scratch.clear();
+    scratch.push_str(hay);
+    scratch.make_ascii_lowercase();
+    scratch.contains(needle_ascii_lower)
+}
+
 fn build_drawer_sections(state: &MobileAppState) -> DrawerSections {
     let locale = state.locale();
     let needle = state.drawer_filter.trim().to_ascii_lowercase();
@@ -297,6 +312,7 @@ fn build_drawer_sections(state: &MobileAppState) -> DrawerSections {
     let mut sections = DrawerSections::default();
     // Top recent documents by `updated_at_ms`, ties in list order (a stable sort prefix).
     let mut recent: Vec<(Reverse<i64>, usize, &super::MobileDocRecord)> = Vec::new();
+    let mut scratch = String::new();
     let active = state
         .active_workspace()
         .docs()
@@ -304,11 +320,11 @@ fn build_drawer_sections(state: &MobileAppState) -> DrawerSections {
         .filter(|d| !d.trashed)
         .filter(|d| {
             needle.is_empty()
-                || d.title.to_ascii_lowercase().contains(&needle)
-                || d.body_preview.to_ascii_lowercase().contains(&needle)
+                || contains_ascii_case_insensitive(&d.title, &needle, &mut scratch)
+                || contains_ascii_case_insensitive(&d.body_preview, &needle, &mut scratch)
                 || d.tags
                     .iter()
-                    .any(|t| t.to_ascii_lowercase().contains(&needle))
+                    .any(|t| contains_ascii_case_insensitive(t, &needle, &mut scratch))
         });
     for (pos, doc) in active.enumerate() {
         if doc.is_favorite && sections.favorites.len() < DRAWER_FAVORITES {
@@ -381,5 +397,162 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&hits, &state.search_hits()));
             assert_eq!(builds(&state) - start, step as u64 + 1, "query={query:?}");
         }
+    }
+
+    #[test]
+    fn drawer_sections_match_ascii_case_insensitive_filter_across_unicode_and_keep_order() {
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+        let ws = state.active_workspace_mut();
+        ws.docs_mut().extend([
+            MobileDocRecord {
+                id: "doc-uni-1".into(),
+                title: "Alpha 🚀 笔记 مرحبا BETA".into(),
+                body_preview: "Mixed ASCII Preview".into(),
+                tags: vec!["TagOne".into()],
+                updated_at_ms: 9_000_000_002,
+                is_favorite: true,
+                trashed: false,
+                journal_date: None,
+                clock: 1,
+                outgoing_edges: Vec::new(),
+                blocks: Vec::new(),
+            },
+            MobileDocRecord {
+                id: "doc-uni-2".into(),
+                title: "lowercase only title".into(),
+                body_preview: "Body contains Café and CamelCaseToken".into(),
+                tags: vec!["RUST-UI".into(), "中文标签".into()],
+                updated_at_ms: 9_000_000_003,
+                is_favorite: false,
+                trashed: false,
+                journal_date: None,
+                clock: 1,
+                outgoing_edges: Vec::new(),
+                blocks: Vec::new(),
+            },
+            MobileDocRecord {
+                id: "doc-uni-trashed".into(),
+                title: "ALPHA TRASHED".into(),
+                body_preview: "beta".into(),
+                tags: vec!["TAGONE".into()],
+                updated_at_ms: 9_000_000_009,
+                is_favorite: true,
+                trashed: true,
+                journal_date: None,
+                clock: 1,
+                outgoing_edges: Vec::new(),
+                blocks: Vec::new(),
+            },
+        ]);
+
+        let expected_for = |s: &crate::MobileAppState, query: &str| {
+            let locale = s.locale();
+            let needle = query.trim().to_ascii_lowercase();
+            let row = |d: &MobileDocRecord| (d.id.clone(), d.display_title(locale));
+            let mut out = super::DrawerSections::default();
+            let mut recent: Vec<(std::cmp::Reverse<i64>, usize, &MobileDocRecord)> = Vec::new();
+            for (pos, doc) in s
+                .active_workspace()
+                .docs()
+                .iter()
+                .filter(|d| !d.trashed)
+                .filter(|d| {
+                    needle.is_empty()
+                        || d.title.to_ascii_lowercase().contains(&needle)
+                        || d.body_preview.to_ascii_lowercase().contains(&needle)
+                        || d.tags
+                            .iter()
+                            .any(|t| t.to_ascii_lowercase().contains(&needle))
+                })
+                .enumerate()
+            {
+                if doc.is_favorite && out.favorites.len() < super::DRAWER_FAVORITES {
+                    out.favorites.push(row(doc));
+                }
+                if out.all_docs.len() < super::DRAWER_ALL_DOCS {
+                    out.all_docs.push(row(doc));
+                }
+                let entry = (std::cmp::Reverse(doc.updated_at_ms), pos, doc);
+                let at = recent.partition_point(|e| (e.0, e.1) <= (entry.0, entry.1));
+                if at < super::DRAWER_RECENT {
+                    recent.insert(at, entry);
+                    recent.truncate(super::DRAWER_RECENT);
+                }
+            }
+            out.recent = recent.into_iter().map(|(_, _, d)| row(d)).collect();
+            out
+        };
+
+        for query in [
+            "",
+            "   ",
+            "ALPHA",
+            "alpha",
+            "BeTa",
+            "camelcasetoken",
+            "rust-ui",
+            "中文标签",
+            "笔记",
+            "مرحبا",
+            "🚀",
+            "Café",
+            "CAFÉ",
+            "no-match-zzz",
+        ] {
+            state.drawer_filter = query.into();
+            let actual = state.drawer_sections();
+            let expected = expected_for(&state, query);
+            assert_eq!(*actual, expected, "query={query:?}");
+        }
+    }
+
+    #[test]
+    fn live_doc_clocks_counter_is_isolated_from_breadcrumb_builds() {
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+        let before = state.work_stats();
+
+        let clocks1 = state.live_doc_clocks();
+        let clocks2 = state.live_doc_clocks();
+        assert!(std::sync::Arc::ptr_eq(&clocks1, &clocks2));
+        let after_clocks = state.work_stats();
+        assert_eq!(after_clocks.breadcrumb_builds, before.breadcrumb_builds);
+        assert_eq!(
+            after_clocks.live_clocks_builds,
+            before.live_clocks_builds + 1
+        );
+
+        state
+            .active_workspace_mut()
+            .docs_mut()
+            .push(MobileDocRecord {
+                id: "doc-clock-extra".into(),
+                title: "Extra".into(),
+                body_preview: String::new(),
+                tags: Vec::new(),
+                updated_at_ms: 1,
+                is_favorite: false,
+                trashed: false,
+                journal_date: None,
+                clock: 7,
+                outgoing_edges: Vec::new(),
+                blocks: Vec::new(),
+            });
+        let clocks3 = state.live_doc_clocks();
+        assert_eq!(clocks3.get("doc-clock-extra"), Some(&7));
+        let after_bump = state.work_stats();
+        assert_eq!(after_bump.breadcrumb_builds, before.breadcrumb_builds);
+        assert_eq!(after_bump.live_clocks_builds, before.live_clocks_builds + 2);
+
+        let _ = state.derive_breadcrumb();
+        let _ = state.derive_breadcrumb();
+        let after_breadcrumb = state.work_stats();
+        assert_eq!(
+            after_breadcrumb.breadcrumb_builds,
+            before.breadcrumb_builds + 1
+        );
+        assert_eq!(
+            after_breadcrumb.live_clocks_builds,
+            before.live_clocks_builds + 2
+        );
     }
 }

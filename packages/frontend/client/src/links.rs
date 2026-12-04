@@ -135,7 +135,7 @@ impl LinkGraph {
             });
 
         let mut items: Vec<BacklinkItem> = Vec::new();
-        let mut seen: BTreeSet<(String, String, OutboundRefKind)> = BTreeSet::new();
+        let mut seen: BTreeSet<(&str, &str, OutboundRefKind)> = BTreeSet::new();
 
         if let Some(edges) = self.reverse.get(target_doc_id) {
             for edge in edges {
@@ -143,8 +143,8 @@ impl LinkGraph {
                     continue;
                 }
                 let key = (
-                    edge.source_doc_id.clone(),
-                    edge.source_block_id.clone(),
+                    edge.source_doc_id.as_str(),
+                    edge.source_block_id.as_str(),
                     edge.kind,
                 );
                 if seen.insert(key) {
@@ -175,8 +175,8 @@ impl LinkGraph {
                     continue;
                 }
                 let key = (
-                    hit.source_doc_id.clone(),
-                    hit.source_block_id.clone(),
+                    hit.source_doc_id.as_str(),
+                    hit.source_block_id.as_str(),
                     hit.kind,
                 );
                 if seen.insert(key) {
@@ -209,11 +209,17 @@ impl LinkGraph {
 
     fn remove_outbound_only(&mut self, source_doc_id: &str) {
         if let Some(old_edges) = self.forward.remove(source_doc_id) {
-            for edge in old_edges {
-                if let Some(rev) = self.reverse.get_mut(&edge.target_doc_id) {
+            let mut prev_target: Option<&str> = None;
+            for edge in &old_edges {
+                let target = edge.target_doc_id.as_str();
+                if prev_target == Some(target) {
+                    continue;
+                }
+                prev_target = Some(target);
+                if let Some(rev) = self.reverse.get_mut(target) {
                     rev.retain(|e| e.source_doc_id != source_doc_id);
                     if rev.is_empty() {
-                        self.reverse.remove(&edge.target_doc_id);
+                        self.reverse.remove(target);
                     }
                 }
             }
@@ -333,5 +339,239 @@ mod tests {
         // Unseeded empty workspace MUST report Partial instead of claiming "No backlinks".
         let unseeded = graph.backlinks("doc-target", &BTreeMap::new(), false, None);
         assert_eq!(unseeded.completeness, BacklinkCompleteness::Partial);
+    }
+
+    fn edge(source: &str, target: &str, block: &str, kind: OutboundRefKind) -> DocRefEdge {
+        DocRefEdge {
+            source_doc_id: source.into(),
+            target_doc_id: target.into(),
+            source_block_id: block.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn replace_edges_and_remove_doc_clear_consecutive_and_non_consecutive_same_target_edges() {
+        let mut graph = LinkGraph::new();
+        let live_clocks = BTreeMap::from([
+            ("doc-src".to_string(), 2_u64),
+            ("doc-other".to_string(), 1_u64),
+            ("target-a".to_string(), 1_u64),
+            ("target-b".to_string(), 1_u64),
+        ]);
+
+        graph.replace_edges(
+            "doc-other",
+            vec![edge(
+                "doc-other",
+                "target-a",
+                "b-other",
+                OutboundRefKind::InlineMention,
+            )],
+            1,
+        );
+        graph.replace_edges(
+            "doc-src",
+            vec![
+                edge("doc-src", "target-a", "b1", OutboundRefKind::InlineMention),
+                edge("doc-src", "target-a", "b2", OutboundRefKind::EmbedLinkedDoc),
+                edge("doc-src", "target-b", "b3", OutboundRefKind::InlineMention),
+                edge("doc-src", "target-a", "b4", OutboundRefKind::DatabaseCell),
+                edge("doc-src", "target-a", "b1", OutboundRefKind::InlineMention),
+            ],
+            1,
+        );
+
+        let initial_a = graph.backlinks("target-a", &live_clocks, true, None);
+        assert_eq!(
+            initial_a.items,
+            vec![
+                BacklinkItem {
+                    source_doc_id: "doc-other".into(),
+                    source_block_id: "b-other".into(),
+                    kind: OutboundRefKind::InlineMention,
+                    from_cloud_supplement: false,
+                },
+                BacklinkItem {
+                    source_doc_id: "doc-src".into(),
+                    source_block_id: "b1".into(),
+                    kind: OutboundRefKind::InlineMention,
+                    from_cloud_supplement: false,
+                },
+                BacklinkItem {
+                    source_doc_id: "doc-src".into(),
+                    source_block_id: "b2".into(),
+                    kind: OutboundRefKind::EmbedLinkedDoc,
+                    from_cloud_supplement: false,
+                },
+                BacklinkItem {
+                    source_doc_id: "doc-src".into(),
+                    source_block_id: "b4".into(),
+                    kind: OutboundRefKind::DatabaseCell,
+                    from_cloud_supplement: false,
+                },
+            ]
+        );
+        assert_eq!(
+            graph
+                .backlinks("target-b", &live_clocks, true, None)
+                .items
+                .len(),
+            1
+        );
+
+        // Updating doc-src at clock 2 must clear all old edges to target-a and target-b.
+        graph.replace_edges(
+            "doc-src",
+            vec![edge(
+                "doc-src",
+                "target-a",
+                "b5",
+                OutboundRefKind::InlineMention,
+            )],
+            2,
+        );
+        // Out-of-order stale clock 1 must be ignored.
+        graph.replace_edges(
+            "doc-src",
+            vec![edge(
+                "doc-src",
+                "target-b",
+                "b-stale",
+                OutboundRefKind::InlineMention,
+            )],
+            1,
+        );
+        assert_eq!(graph.indexed_clock("doc-src"), Some(2));
+        assert!(
+            graph
+                .backlinks("target-b", &live_clocks, true, None)
+                .items
+                .is_empty()
+        );
+        assert_eq!(
+            graph.backlinks("target-a", &live_clocks, true, None).items,
+            vec![
+                BacklinkItem {
+                    source_doc_id: "doc-other".into(),
+                    source_block_id: "b-other".into(),
+                    kind: OutboundRefKind::InlineMention,
+                    from_cloud_supplement: false,
+                },
+                BacklinkItem {
+                    source_doc_id: "doc-src".into(),
+                    source_block_id: "b5".into(),
+                    kind: OutboundRefKind::InlineMention,
+                    from_cloud_supplement: false,
+                },
+            ]
+        );
+
+        // Removing doc-src clears its remaining edge while preserving doc-other's edge.
+        graph.remove_doc("doc-src");
+        assert_eq!(graph.indexed_clock("doc-src"), None);
+        assert!(graph.outbound_edges("doc-src").is_empty());
+        assert_eq!(
+            graph.backlinks("target-a", &live_clocks, true, None).items,
+            vec![BacklinkItem {
+                source_doc_id: "doc-other".into(),
+                source_block_id: "b-other".into(),
+                kind: OutboundRefKind::InlineMention,
+                from_cloud_supplement: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn backlinks_deduplicates_local_and_cloud_overlap_with_local_precedence_and_clock_filter() {
+        let mut graph = LinkGraph::new();
+        graph.replace_edges(
+            "doc-local-behind",
+            vec![edge(
+                "doc-local-behind",
+                "target",
+                "b1",
+                OutboundRefKind::InlineMention,
+            )],
+            1,
+        );
+        graph.replace_edges("doc-local-current", Vec::new(), 5);
+
+        let live_clocks = BTreeMap::from([
+            ("doc-local-behind".to_string(), 3_u64),
+            ("doc-local-current".to_string(), 5_u64),
+            ("doc-unindexed".to_string(), 2_u64),
+            ("target".to_string(), 1_u64),
+        ]);
+        let cloud = vec![
+            CloudBacklinkHit {
+                source_doc_id: "doc-local-behind".into(),
+                source_block_id: "b1".into(),
+                kind: OutboundRefKind::InlineMention,
+                source_version: 3,
+            },
+            CloudBacklinkHit {
+                source_doc_id: "doc-local-behind".into(),
+                source_block_id: "b2".into(),
+                kind: OutboundRefKind::EmbedLinkedDoc,
+                source_version: 3,
+            },
+            CloudBacklinkHit {
+                source_doc_id: "doc-unindexed".into(),
+                source_block_id: "b3".into(),
+                kind: OutboundRefKind::InlineMention,
+                source_version: 2,
+            },
+            CloudBacklinkHit {
+                source_doc_id: "doc-unindexed".into(),
+                source_block_id: "b3".into(),
+                kind: OutboundRefKind::InlineMention,
+                source_version: 2,
+            },
+            CloudBacklinkHit {
+                source_doc_id: "doc-trashed".into(),
+                source_block_id: "b4".into(),
+                kind: OutboundRefKind::InlineMention,
+                source_version: 9,
+            },
+            CloudBacklinkHit {
+                source_doc_id: "target".into(),
+                source_block_id: "b5".into(),
+                kind: OutboundRefKind::InlineMention,
+                source_version: 9,
+            },
+            CloudBacklinkHit {
+                source_doc_id: "doc-local-current".into(),
+                source_block_id: "b6".into(),
+                kind: OutboundRefKind::InlineMention,
+                source_version: 5,
+            },
+        ];
+
+        let res = graph.backlinks("target", &live_clocks, true, Some(&cloud));
+        assert_eq!(res.completeness, BacklinkCompleteness::Partial);
+        assert_eq!(
+            res.items,
+            vec![
+                BacklinkItem {
+                    source_doc_id: "doc-local-behind".into(),
+                    source_block_id: "b1".into(),
+                    kind: OutboundRefKind::InlineMention,
+                    from_cloud_supplement: false,
+                },
+                BacklinkItem {
+                    source_doc_id: "doc-local-behind".into(),
+                    source_block_id: "b2".into(),
+                    kind: OutboundRefKind::EmbedLinkedDoc,
+                    from_cloud_supplement: true,
+                },
+                BacklinkItem {
+                    source_doc_id: "doc-unindexed".into(),
+                    source_block_id: "b3".into(),
+                    kind: OutboundRefKind::InlineMention,
+                    from_cloud_supplement: true,
+                },
+            ]
+        );
     }
 }
