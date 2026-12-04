@@ -8,6 +8,7 @@ mod menu_scroll;
 mod property_input;
 mod row_order;
 mod tag_input;
+mod visibility_menu;
 
 use std::{
     cell::{Cell, RefCell},
@@ -265,11 +266,14 @@ impl RenderOnce for Properties {
         );
         let palette = self.palette;
         let cache = Rc::clone(&scroll.read(app).cache);
-        let (custom_rows, backlinks) = self.shell.update(app, |shell, _| {
+        let (custom_rows, backlinks, settled) = self.shell.update(app, |shell, _| {
             cache
                 .borrow_mut()
                 .resolve(&mut shell.state.store, &self.doc)
         });
+        if !settled {
+            window.request_animation_frame();
+        }
         let state_ref = self.shell.read(app);
         let store = &state_ref.state.store;
         let Some(entry) = store.get_doc(&self.doc) else {

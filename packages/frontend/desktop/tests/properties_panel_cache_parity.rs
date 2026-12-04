@@ -1,11 +1,17 @@
 //! Web `0.27.5` name column of built-in and custom property rows in the inspector, and
 //! inspector rows that follow property, trash, and link edits.
 
-use affine_desktop::{
-    DesktopAppState, DesktopRoute, DesktopShellView, DocInspectorTab, palette_for,
-    register_desktop_fonts,
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    thread,
 };
-use affine_store::workspace_db::WorkspaceDbTableName;
+
+use affine_client::WorkspaceSession;
+use affine_desktop::{
+    DesktopAppState, DesktopRoute, DesktopShellView, DocInspectorTab, doc_store::SessionWriter,
+    palette_for, register_desktop_fonts,
+};
+use affine_store::{directory::DocMode, workspace_db::WorkspaceDbTableName};
 use anyhow::{Context as _, Result};
 use ui::{
     AppContext, Application, ApplicationHandle, Bounds, HeadlessPlatform, HeadlessWindow, Hsla,
@@ -78,6 +84,14 @@ impl Shell {
         })
     }
 
+    fn next_frame_callbacks(&self) -> Result<u64> {
+        self.app.update(|cx| {
+            cx.debug_state()["windows"][0]["frame"]["next_frame_callbacks"]
+                .as_u64()
+                .context("window next-frame callback count")
+        })
+    }
+
     fn click(&self, id: &str) -> Result<()> {
         let bounds = self
             .bounds(id)?
@@ -91,11 +105,11 @@ impl Shell {
     }
 
     fn icon_sprites(&self) -> Result<Vec<(SnapshotRect, Hsla)>> {
-        self.collect_icon_sprites(0)
+        self.collect_icon_sprites(0, 16.0)
     }
 
-    fn menu_icon_sprites(&self, menu: SnapshotRect) -> Result<Vec<(SnapshotRect, Hsla)>> {
-        let min_order = self.app.update(|cx| {
+    fn menu_order(&self, menu: SnapshotRect) -> Result<u32> {
+        self.app.update(|cx| {
             self.handle.update(cx, |_, window, _| {
                 window
                     .rendered_scene()
@@ -111,11 +125,37 @@ impl Shell {
                     .min()
                     .context("menu quad")
             })
-        })??;
-        self.collect_icon_sprites(min_order)
+        })?
     }
 
-    fn collect_icon_sprites(&self, min_order: u32) -> Result<Vec<(SnapshotRect, Hsla)>> {
+    fn label_colors(&self, min_order: u32, label: SnapshotRect) -> Result<Vec<Hsla>> {
+        self.app.update(|cx| {
+            self.handle.update(cx, |_, window, _| {
+                let scene = window.rendered_scene();
+                scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| (sprite.order, sprite.bounds.center(), sprite.color))
+                    .chain(
+                        scene
+                            .subpixel_sprites
+                            .iter()
+                            .map(|sprite| (sprite.order, sprite.bounds.center(), sprite.color)),
+                    )
+                    .filter(|(order, point, _)| {
+                        *order > min_order
+                            && point.x.0 >= label.x
+                            && point.x.0 <= label.right()
+                            && point.y.0 >= label.y
+                            && point.y.0 <= label.bottom()
+                    })
+                    .map(|(_, _, color)| color)
+                    .collect()
+            })
+        })
+    }
+
+    fn collect_icon_sprites(&self, min_order: u32, size: f32) -> Result<Vec<(SnapshotRect, Hsla)>> {
         self.app.update(|cx| {
             self.handle.update(cx, |_, window, _| {
                 window
@@ -126,8 +166,8 @@ impl Shell {
                         let w = sprite.bounds.size.width.0;
                         let h = sprite.bounds.size.height.0;
                         sprite.order >= min_order
-                            && (w - 16.0).abs() <= 0.1
-                            && (h - 16.0).abs() <= 0.1
+                            && (w - size).abs() <= 0.1
+                            && (h - size).abs() <= 0.1
                     })
                     .map(|sprite| {
                         (
@@ -233,6 +273,69 @@ fn inspector_rows_follow_property_trash_and_link_edits() -> Result<()> {
         shown(&format!("desktop.inspector.backlink.{source}"))?,
         "new link"
     );
+    Ok(())
+}
+
+#[test]
+fn inspector_retries_a_contended_property_read_and_stops_after_refresh() -> Result<()> {
+    const NOW: i64 = 1_764_301_000;
+    let (mut state, sessions) =
+        DesktopAppState::open_local(&Default::default(), ThemeMode::Light, "2026-12-04", NOW)?;
+    let workspace = state.store.active_workspace().id.clone();
+    let (_, session) = sessions
+        .into_iter()
+        .find(|(id, _)| id == &workspace)
+        .context("active session")?;
+    let directory = session.directory().shared_directory();
+    state.store.bind_writer(SessionWriter::new(
+        workspace,
+        Arc::new(Mutex::new(session)),
+        Default::default(),
+        NOW,
+    ));
+    let doc = state
+        .store
+        .create_doc("Property retry test", DocMode::Page, None, NOW);
+    let id = state
+        .store
+        .create_custom_property(&doc, "Status", "text")
+        .context("new property")?;
+    assert!(state.store.set_custom_property_value(&doc, &id, "Ready"));
+    state.navigate_active_pane(DesktopRoute::Doc(doc));
+    state.inspector_tab = Some(DocInspectorTab::Info);
+    let shell = Shell::new(state)?;
+    let row = format!("desktop.inspector.custom.{id}.name");
+    assert!(shell.bounds(&row)?.is_some(), "initial property row");
+    assert_eq!(shell.next_frame_callbacks()?, 0, "initial frame settled");
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        let mut guard = directory.lock().expect("session directory");
+        WorkspaceSession::edit_custom_property_in(guard.db_mut(), &id, None, None, true)
+            .expect("edit property")
+            .expect("deleted property");
+        locked_tx.send(()).expect("lock signal");
+        release_rx.recv().expect("release signal");
+    });
+
+    locked_rx.recv()?;
+    shell.edit(|_| ())?;
+    let held_row = shell.bounds(&row)?;
+    let held_callbacks = shell.next_frame_callbacks()?;
+    release_tx.send(())?;
+    writer.join().expect("property writer");
+
+    // The display drives the retry after the only shell notification.
+    shell.window.request_frame();
+    assert!(held_row.is_some(), "contended frame keeps the old row");
+    // The contended database backlinks read also schedules one callback.
+    assert_eq!(held_callbacks, 2, "both contended reads schedule a retry");
+    assert!(
+        shell.bounds(&row)?.is_none(),
+        "retry removes the deleted row"
+    );
+    assert_eq!(shell.next_frame_callbacks()?, 0, "refreshed frame settled");
     Ok(())
 }
 
@@ -414,96 +517,82 @@ fn builtin_rows_render_web_icons_aligned_with_custom_rows() -> Result<()> {
 }
 
 #[test]
-fn visibility_menu_renders_view_and_invisible_icons_and_selected_mark() -> Result<()> {
+fn visibility_menu_matches_web_geometry_and_colors_for_each_selection() -> Result<()> {
+    let modes = ["always-show", "hide-when-empty", "always-hide"];
     for theme in [ThemeMode::Light, ThemeMode::Dark] {
         let (state, ids) = state(theme);
         let shell = Shell::new(state)?;
         let trigger = format!("desktop.inspector.custom.{}.name", ids[0]);
-        let accent = palette_for(theme).accent;
-        let muted_icon = expected_icon_secondary(theme);
+        let palette = palette_for(theme);
+        let icon_primary = ui::rgb(match theme {
+            ThemeMode::Light => 0x7a7a7a,
+            ThemeMode::Dark => 0xf3f3f3,
+        })
+        .into();
 
-        shell.click(&trigger)?;
-        let menu = shell
-            .bounds("desktop.inspector.custom.menu.edit")?
-            .context("edit menu")?;
-        let sprites = shell.menu_icon_sprites(menu)?;
-        let always_show = shell
-            .bounds("desktop.inspector.custom.visibility.always-show")?
-            .context("always-show")?;
-        let hide_empty = shell
-            .bounds("desktop.inspector.custom.visibility.hide-when-empty")?
-            .context("hide-when-empty")?;
-        let always_hide = shell
-            .bounds("desktop.inspector.custom.visibility.always-hide")?
-            .context("always-hide")?;
+        for selected_mode in ["always-show", "hide-when-empty"] {
+            shell.click(&trigger)?;
+            let menu = shell
+                .bounds("desktop.inspector.custom.menu.edit")?
+                .context("edit menu")?;
+            let menu_order = shell.menu_order(menu)?;
+            let sprites = shell.collect_icon_sprites(menu_order, 20.0)?;
+            let mut prefixes = Vec::new();
+            for mode in modes {
+                let id = format!("desktop.inspector.custom.visibility.{mode}");
+                let bounds = shell.bounds(&id)?.with_context(|| id.clone())?;
+                let label = shell
+                    .bounds(&format!("{id}.label"))?
+                    .context("menu label")?;
+                let icons = sprites_in(&sprites, bounds);
+                let selected = mode == selected_mode;
+                assert_eq!(icons.len(), 1 + usize::from(selected), "{theme:?} {mode}");
+                let (prefix, color) = icons[0];
+                assert!((prefix.x - bounds.x - 4.0).abs() <= 0.1, "{theme:?} {mode}");
+                assert!(
+                    (label.x - prefix.right() - 8.0).abs() <= 0.1,
+                    "{theme:?} {mode}"
+                );
+                assert_hsla_close(
+                    color,
+                    if selected {
+                        palette.accent
+                    } else {
+                        icon_primary
+                    },
+                    mode,
+                );
+                if selected {
+                    assert_hsla_close(icons[1].1, palette.accent, "selected done");
+                }
+                let colors = shell.label_colors(menu_order, label)?;
+                assert!(!colors.is_empty(), "{theme:?} {mode}: missing label glyphs");
+                for color in colors {
+                    assert_hsla_close(
+                        color,
+                        if selected {
+                            palette.accent
+                        } else {
+                            palette.text_primary
+                        },
+                        mode,
+                    );
+                }
+                prefixes.push(prefix);
+            }
 
-        let show_icons = sprites_in(&sprites, always_show);
-        let empty_icons = sprites_in(&sprites, hide_empty);
-        let hide_icons = sprites_in(&sprites, always_hide);
-        assert_eq!(
-            show_icons.len(),
-            2,
-            "{theme:?}: selected always-show has prefix + done"
-        );
-        assert_eq!(
-            empty_icons.len(),
-            1,
-            "{theme:?}: unselected hide-when-empty has 1 icon"
-        );
-        assert_eq!(
-            hide_icons.len(),
-            1,
-            "{theme:?}: unselected always-hide has 1 icon"
-        );
-        assert_hsla_close(show_icons[0].1, accent, "selected prefix");
-        assert_hsla_close(show_icons[1].1, accent, "selected done");
-        assert_hsla_close(empty_icons[0].1, muted_icon, "hide-when-empty prefix");
-        assert_hsla_close(hide_icons[0].1, muted_icon, "always-hide prefix");
-
-        shell.click("desktop.inspector.custom.visibility.hide-when-empty")?;
-        shell.click(&trigger)?;
-        let menu = shell
-            .bounds("desktop.inspector.custom.menu.edit")?
-            .context("edit menu")?;
-        let sprites = shell.menu_icon_sprites(menu)?;
-        let image = shell.render_image()?;
-        let always_show = shell
-            .bounds("desktop.inspector.custom.visibility.always-show")?
-            .context("always-show")?;
-        let hide_empty = shell
-            .bounds("desktop.inspector.custom.visibility.hide-when-empty")?
-            .context("hide-when-empty")?;
-        let always_hide = shell
-            .bounds("desktop.inspector.custom.visibility.always-hide")?
-            .context("always-hide")?;
-        let show_icons = sprites_in(&sprites, always_show);
-        let empty_icons = sprites_in(&sprites, hide_empty);
-        let hide_icons = sprites_in(&sprites, always_hide);
-        assert_eq!(
-            show_icons.len(),
-            1,
-            "{theme:?}: unselected always-show has 1 icon"
-        );
-        assert_eq!(
-            empty_icons.len(),
-            2,
-            "{theme:?}: selected hide-when-empty has prefix + done"
-        );
-        assert_eq!(
-            hide_icons.len(),
-            1,
-            "{theme:?}: unselected always-hide has 1 icon"
-        );
-        assert_hsla_close(show_icons[0].1, muted_icon, "unselected always-show prefix");
-        assert_hsla_close(empty_icons[0].1, accent, "selected hide-when-empty prefix");
-        assert_hsla_close(empty_icons[1].1, accent, "selected hide-when-empty done");
-
-        let view_patch = icon_patch(&image, show_icons[0].0);
-        let invisible_patch = icon_patch(&image, hide_icons[0].0);
-        assert_ne!(
-            view_patch, invisible_patch,
-            "{theme:?}: always-show (ViewIcon) must differ from always-hide (InvisibleIcon)"
-        );
+            if selected_mode == "always-show" {
+                shell.click("desktop.inspector.custom.visibility.hide-when-empty")?;
+            } else {
+                let image = shell.render_image()?;
+                let view = icon_patch(&image, prefixes[0]);
+                let invisible = icon_patch(&image, prefixes[2]);
+                assert_ne!(
+                    view, invisible,
+                    "{theme:?}: ViewIcon and InvisibleIcon must have different shapes"
+                );
+            }
+        }
     }
     Ok(())
 }
