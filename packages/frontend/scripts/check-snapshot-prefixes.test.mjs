@@ -199,6 +199,20 @@ const EXTENDED_SNAPSHOT_PREFIXES = [
   'root.canvas',
 ];
 
+const EXPLORER_SNAPSHOT_PREFIXES = [
+  'desktop.explorer.display.group.',
+  'desktop.explorer.group_header.',
+  'desktop.explorer.group_select.',
+  'desktop.explorer.group_toggle.',
+  'desktop.explorer.pinned.add_option.',
+  'desktop.explorer.pinned.item.',
+  'desktop.explorer.pinned.remove.',
+  'desktop.explorer.quick_select.',
+  'desktop.explorer.quick_split.',
+  'desktop.explorer.quick_tab.',
+  'desktop.explorer.quick_trash.',
+];
+
 /**
  * Encodes an unsigned integer as LEB128.
  *
@@ -297,8 +311,8 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 215 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 215);
+test('verifies all 226 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 226);
   const firstBatchAdditions = ZERO_IN_PRODUCTION.slice(83, 177);
   assert.deepEqual(
     firstBatchAdditions,
@@ -310,7 +324,7 @@ test('verifies all 215 live prefixes including desktop production sources', () =
     [...firstBatchAdditions].sort(),
     'First ratchet batch must stay sorted lexicographically'
   );
-  const extendedAdditions = ZERO_IN_PRODUCTION.slice(177);
+  const extendedAdditions = ZERO_IN_PRODUCTION.slice(177, 215);
   assert.deepEqual(
     extendedAdditions,
     EXTENDED_SNAPSHOT_PREFIXES,
@@ -320,6 +334,11 @@ test('verifies all 215 live prefixes including desktop production sources', () =
     extendedAdditions,
     [...extendedAdditions].sort(),
     'Extended snapshot prefixes must stay sorted lexicographically'
+  );
+  assert.deepEqual(
+    ZERO_IN_PRODUCTION.slice(215),
+    EXPLORER_SNAPSHOT_PREFIXES,
+    'Explorer snapshot prefixes must match appended order'
   );
   assert.equal(
     new Set(ZERO_IN_PRODUCTION).size,
@@ -354,7 +373,10 @@ test('verifies all 215 live prefixes including desktop production sources', () =
       }
     }
   }
-  for (const prefix of EXTENDED_SNAPSHOT_PREFIXES) {
+  for (const prefix of [
+    ...EXTENDED_SNAPSHOT_PREFIXES,
+    ...EXPLORER_SNAPSHOT_PREFIXES,
+  ]) {
     for (const existing of ZERO_IN_PRODUCTION) {
       if (existing === prefix) continue;
       assert.equal(
@@ -375,13 +397,14 @@ test('verifies all 215 live prefixes including desktop production sources', () =
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 215);
+  assert.equal(Object.keys(result.counts).length, 226);
   for (const prefix of [
     ...DESKTOP_PREFIXES,
     ...NEW_DESKTOP_PREFIXES,
     ...SIDEBAR_AND_PANEL_PREFIXES,
     ...SNAPSHOT_RATCHET_ADDITIONS,
     ...EXTENDED_SNAPSHOT_PREFIXES,
+    ...EXPLORER_SNAPSHOT_PREFIXES,
   ]) {
     assert.ok(
       result.counts[prefix] >= 1,
@@ -457,6 +480,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
     ...SIDEBAR_AND_PANEL_PREFIXES,
     ...SNAPSHOT_RATCHET_ADDITIONS,
     ...EXTENDED_SNAPSHOT_PREFIXES,
+    ...EXPLORER_SNAPSHOT_PREFIXES,
   ]) {
     const payload = `${prefix}item-1`;
     const wasm = buildWasm([buildPassiveDataSection([payload])]);
@@ -473,10 +497,16 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
     assert.deepEqual(result.hits, expectedHits);
   }
 
-  for (const prefix of EXTENDED_SNAPSHOT_PREFIXES) {
+  for (const prefix of [
+    ...EXTENDED_SNAPSHOT_PREFIXES,
+    ...EXPLORER_SNAPSHOT_PREFIXES,
+  ]) {
     const splitAt = Math.floor(prefix.length / 2);
     const splitWasm = buildWasm([
-      buildPassiveDataSection([prefix.slice(0, splitAt), prefix.slice(splitAt)]),
+      buildPassiveDataSection([
+        prefix.slice(0, splitAt),
+        prefix.slice(splitAt),
+      ]),
     ]);
     const splitResult = scanWasmDataPrefixes(splitWasm);
     assert.equal(splitResult.ok, true, `split segment: ${prefix}`);
@@ -487,10 +517,19 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
   try {
     for (const [sample, pattern] of [
       ['desktop.qs.doc.doc-1', /desktop\.qs\.doc\./],
-      ['desktop.inspector.frame.item.frame-1', /desktop\.inspector\.frame\.item\./],
+      [
+        'desktop.inspector.frame.item.frame-1',
+        /desktop\.inspector\.frame\.item\./,
+      ],
       ['overlay.equation_editor.input', /overlay\.equation_editor\.input/],
-      ['desktop.collection_editor.doc.doc-1', /desktop\.collection_editor\.doc\./],
-      ['desktop.header.info.outgoing.doc-2', /desktop\.header\.info\.outgoing\./],
+      [
+        'desktop.collection_editor.doc.doc-1',
+        /desktop\.collection_editor\.doc\./,
+      ],
+      [
+        'desktop.header.info.outgoing.doc-2',
+        /desktop\.header\.info\.outgoing\./,
+      ],
       ['desktop.inspector.custom.menu.edit', /\.custom\.menu\./],
       ['overlay.pdf_viewer.titlebar', /overlay\.pdf_viewer\.titlebar/],
       ['page.database_cell_caret', /page\.database_cell_caret/],
@@ -509,6 +548,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       [
         'desktop.qs.doc.doc-1 desktop.qs.cmd.0 desktop.list.doc.a',
         ...EXTENDED_SNAPSHOT_PREFIXES,
+        ...EXPLORER_SNAPSHOT_PREFIXES,
       ].join(' '),
       'utf8'
     );
@@ -532,6 +572,10 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
           'desktop.inspector.frame.list',
           'desktop.inspector.tag.list',
           'desktop.explorer.menu',
+          'desktop.explorer.display.order.createdAt',
+          'desktop.explorer.display.qa.split',
+          'desktop.app_tabs.drop_indicator',
+          ...EXPLORER_SNAPSHOT_PREFIXES.map(prefix => prefix.slice(0, -1)),
           'desktop.sidebar',
           'desktop.sidebar.settings',
           'desktop.trash.restore_selected',
@@ -552,7 +596,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /215\/215 prefixes at 0/);
+    assert.match(passRun.stdout, /226\/226 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

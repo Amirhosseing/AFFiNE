@@ -42,7 +42,7 @@ import {
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 
 import {
@@ -562,18 +562,84 @@ async function checkHtmlPreviewWheel(page) {
     deltaX: 0,
     deltaY: 90,
   });
-  const wheels = await waitFor('the wheel event on the canvas', async () => {
-    assert.deepEqual(page.cspIssues, [], 'Chromium reports no CSP issues');
-    const state = await page.evaluate('window.previewWheelTest');
-    assert.deepEqual(state.violations, [], 'the page has no CSP violations');
-    return state.wheels.length && state.wheels;
-  });
+  let wheels;
+  try {
+    wheels = await waitFor('the wheel event on the canvas', async () => {
+      assert.deepEqual(page.cspIssues, [], 'Chromium reports no CSP issues');
+      const state = await page.evaluate('window.previewWheelTest');
+      assert.deepEqual(state.violations, [], 'the page has no CSP violations');
+      return state.wheels.length && state.wheels;
+    });
+  } catch (error) {
+    return failWithWheelDiagnostics(page, error, { x, y, iframe, hit });
+  }
   assert.deepEqual(wheels, [{ deltaY: 90, x, y, isTrusted: false }]);
   assert.equal(await page.evaluate(`${iframe}?.style.pointerEvents`), 'none');
   assert.equal(await page.evaluate(`${hit}?.tagName`), 'CANVAS');
   console.log(
     'HTML preview wheel passed: +90 reached the canvas, pointer hits returned to it, and Chromium reported zero CSP violations'
   );
+}
+
+/**
+ * @param {Pick<Awaited<ReturnType<typeof connect>>, 'ws' | 'send' | 'evaluate'>} page
+ * @param {unknown} error
+ * @param {{x: number, y: number, iframe: string, hit: string}} target
+ */
+export async function failWithWheelDiagnostics(
+  page,
+  error,
+  { x, y, iframe, hit }
+) {
+  if (page.ws.readyState !== WebSocket.OPEN) throw error;
+  const listeners = new AbortController();
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  let message;
+  try {
+    const interrupted = new Promise((_, reject) => {
+      const onDisconnect = () => reject(error);
+      const options = { once: true, signal: listeners.signal };
+      page.ws.addEventListener('close', onDisconnect, options);
+      page.ws.addEventListener('error', onDisconnect, options);
+      timer = setTimeout(() => reject(error), 1_000);
+    });
+    // Promise.all observes both CDP requests even after the race ends.
+    const [version, snapshot] = await Promise.race([
+      Promise.all([
+        page.send('Browser.getVersion'),
+        page.evaluate(`(() => {
+          const describe = element => element && {
+            tagName: element.tagName,
+            id: element.id,
+            className: element.getAttribute('class') ?? '',
+          };
+          const frame = ${iframe};
+          const state = window.previewWheelTest;
+          return {
+            activeElement: describe(document.activeElement),
+            iframe: frame && {
+              bounds: frame.getBoundingClientRect().toJSON(),
+              pointerEvents: frame.style.pointerEvents,
+              sandbox: frame.getAttribute('sandbox'),
+            },
+            hitElement: describe(${hit}),
+            wheelCount: state?.wheels.length ?? null,
+            lastWheel: state?.wheels.at(-1) ?? null,
+          };
+        })()`),
+      ]),
+      interrupted,
+    ]);
+    const diagnostics = { product: version.product, x, y, ...snapshot };
+    message = `${String(error)}\nHTML preview wheel diagnostics\n${JSON.stringify(diagnostics)}`;
+  } catch {
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    listeners.abort();
+  }
+  throw new Error(message, { cause: error });
 }
 
 async function main() {
@@ -929,4 +995,9 @@ async function checkTwoFirstOpens(debugPort, pkgDir, locks, save) {
   }
 }
 
-await main();
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  await main();
+}

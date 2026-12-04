@@ -235,6 +235,17 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'overlay.slash_menu.submenu',
   'page.database_cell_caret',
   'root.canvas',
+  'desktop.explorer.display.group.',
+  'desktop.explorer.group_header.',
+  'desktop.explorer.group_select.',
+  'desktop.explorer.group_toggle.',
+  'desktop.explorer.pinned.add_option.',
+  'desktop.explorer.pinned.item.',
+  'desktop.explorer.pinned.remove.',
+  'desktop.explorer.quick_select.',
+  'desktop.explorer.quick_split.',
+  'desktop.explorer.quick_tab.',
+  'desktop.explorer.quick_trash.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
