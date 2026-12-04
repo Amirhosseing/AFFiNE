@@ -1351,6 +1351,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_area_paste_prefers_html_with_legacy_and_numeric_references() {
+        let session = open_page(720, PlaygroundOptions::default(), |state| {
+            add(home(state), "t", table(&[["A", "B"], ["C", "D"]]));
+        });
+        select_table_area_by_drag(
+            &session,
+            cell_center(&session, 0, 0),
+            cell_center(&session, 1, 1),
+        );
+        let html = concat!(
+            "<table><tr><td>&#0000000000233;clair</td><td>&copy2026</td></tr>",
+            "<tr><td>&#65 text</td><td>&notin text</td></tr></table>",
+        );
+        paste_table_clipboard(
+            &session,
+            ui::ClipboardItem::new_string_with_json_metadata(
+                "TSV A\tTSV B\nTSV C\tTSV D".into(),
+                serde_json::json!({ "text/html": html }),
+            ),
+        );
+        let grid = session
+            .view(|view, _| view.page()?.read_table_block("t").ok().flatten())
+            .expect("read the pasted table");
+        assert_table_grid(&grid, &[&["éclair", "©2026"], &["A text", "¬in text"]]);
+    }
+
     fn table_edge(session: &Session, bar: &str) -> (f32, f32) {
         session.view(|v, _| {
             let layout = v.flow_layout().unwrap();

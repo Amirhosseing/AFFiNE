@@ -320,7 +320,7 @@ fn extract_from_html_snapshot(raw: &str) -> Option<Value> {
     {
         return Some(v);
     }
-    let unescaped = crate::clipboard::sanitize::decode_html_entities(attr);
+    let unescaped = crate::clipboard::sanitize::decode_html_entities_attr(attr);
     serde_json::from_str::<Value>(&unescaped).ok()
 }
 
@@ -746,5 +746,21 @@ pub(super) fn materialize_pasted_block_tree_with_offset(
         id: new_id,
         entries,
         children,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_from_html_snapshot;
+
+    #[test]
+    fn html_snapshot_attribute_preserves_legacy_entity_like_url_parameters() {
+        for html in [
+            r#"<div data-blocksuite-snapshot='{"url":"https://example.com/?a=1&copy=2&notin=3"}'></div>"#,
+            r#"<div data-blocksuite-snapshot="{&quot;url&quot;:&quot;https://example.com/?a=1&amp;copy=2&notin=3&quot;}"></div>"#,
+        ] {
+            let snapshot = extract_from_html_snapshot(html).expect("HTML snapshot");
+            assert_eq!(snapshot["url"], "https://example.com/?a=1&copy=2&notin=3");
+        }
     }
 }

@@ -6,7 +6,95 @@
 //! A lookup bisects the string by byte position and steps back to the record start,
 //! so the table needs no separate index.
 
-pub(super) const MAX_NAME_LEN: usize = 31;
+use std::borrow::Cow;
+
+const MAX_NAME_LEN: usize = 31;
+
+/// Decode HTML character references in text.
+pub fn decode_html_entities(input: &str) -> Cow<'_, str> {
+    decode_references(input, false)
+}
+
+/// Decode HTML character references in an attribute value.
+pub fn decode_html_entities_attr(input: &str) -> Cow<'_, str> {
+    decode_references(input, true)
+}
+
+fn decode_references(input: &str, in_attribute: bool) -> Cow<'_, str> {
+    let mut output = None;
+    let mut copied = 0;
+    for (amp, _) in input.match_indices('&') {
+        let text = &input[amp + 1..];
+        let mut numeric = [0; 4];
+        let reference = if let Some(digits) = text.strip_prefix('#') {
+            numeric_reference(digits)
+                .map(|(len, value)| (len + 1, &*value.encode_utf8(&mut numeric)))
+        } else {
+            named_reference(text, in_attribute)
+        };
+        if let Some((len, value)) = reference {
+            let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            out.push_str(&input[copied..amp]);
+            out.push_str(value);
+            copied = amp + 1 + len;
+        }
+    }
+    match output {
+        Some(mut out) => {
+            out.push_str(&input[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn named_reference(text: &str, in_attribute: bool) -> Option<(usize, &'static str)> {
+    let name = text
+        .bytes()
+        .take(MAX_NAME_LEN + 1)
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    if text.as_bytes().get(name) == Some(&b';')
+        && let Some(value) = decode(&text[..name])
+    {
+        return Some((name + 1, value));
+    }
+    let (len, value) = decode_legacy_prefix(text)?;
+    if in_attribute
+        && text
+            .as_bytes()
+            .get(len)
+            .is_some_and(|&byte| byte == b'=' || byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some((len, value))
+}
+
+fn numeric_reference(text: &str) -> Option<(usize, char)> {
+    let (radix, digits) = match text.strip_prefix(['x', 'X']) {
+        Some(digits) => (16, digits),
+        None => (10, text),
+    };
+    let significant = digits.trim_start_matches('0');
+    let mut len = digits.len() - significant.len();
+    let mut code = 0;
+    for byte in significant.bytes() {
+        let Some(digit) = char::from(byte).to_digit(radix) else {
+            break;
+        };
+        code = (code * radix + digit).min(0x11_0000);
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let semicolon = usize::from(digits.as_bytes().get(len) == Some(&b';'));
+    Some((
+        text.len() - digits.len() + len + semicolon,
+        decode_numeric(code),
+    ))
+}
 
 #[rustfmt::skip]
 const ENTITIES: &str = concat!(
@@ -313,7 +401,7 @@ const C1_REPLACEMENTS: [u16; 32] = [
 
 /// The character of the numeric reference to `code` (the numeric character reference end
 /// state of WHATWG HTML).
-pub(super) fn decode_numeric(code: u32) -> char {
+fn decode_numeric(code: u32) -> char {
     let code = match code {
         0x80..=0x9F => match C1_REPLACEMENTS[(code - 0x80) as usize] {
             0 => code,
@@ -329,7 +417,7 @@ pub(super) fn decode_numeric(code: u32) -> char {
 
 /// The longest named reference without `;` at the start of `text`, as its length and
 /// characters.
-pub(super) fn decode_legacy_prefix(text: &str) -> Option<(usize, &'static str)> {
+fn decode_legacy_prefix(text: &str) -> Option<(usize, &'static str)> {
     let name = LEGACY_NAMES
         .iter()
         .filter(|name| text.starts_with(**name))
@@ -338,7 +426,7 @@ pub(super) fn decode_legacy_prefix(text: &str) -> Option<(usize, &'static str)> 
 }
 
 /// Return the characters of the named reference `name` (without `&` and `;`).
-pub(super) fn decode(name: &str) -> Option<&'static str> {
+fn decode(name: &str) -> Option<&'static str> {
     let bytes = ENTITIES.as_bytes();
     let (mut low, mut high) = (0, bytes.len());
     while low < high {
@@ -384,6 +472,42 @@ mod tests {
         for missing in ["", "EACUTE", "AEli", "AEliga", "zzzz", "amp;"] {
             assert_eq!(decode(missing), None, "{missing}");
         }
+    }
+
+    #[test]
+    fn text_and_attribute_states_match_character_reference_rules() {
+        for (source, text, attr) in [
+            ("&copy=2", "©=2", "&copy=2"),
+            ("&notin text", "¬in text", "&notin text"),
+            ("&not;in &notin;", "¬in ∉", "¬in ∉"),
+            ("&copy &copyé", "© ©é", "© ©é"),
+            (
+                "&amp;notin; &unknown;",
+                "&notin; &unknown;",
+                "&notin; &unknown;",
+            ),
+            ("&#65 text &#x41G", "A text AG", "A text AG"),
+            (
+                "&# &#x &#X; &#xG &#+1;",
+                "&# &#x &#X; &#xG &#+1;",
+                "&# &#x &#X; &#xG &#+1;",
+            ),
+            (
+                "&#9999999999999999999999! &#x110000;",
+                "\u{FFFD}! \u{FFFD}",
+                "\u{FFFD}! \u{FFFD}",
+            ),
+        ] {
+            assert_eq!(decode_html_entities(source), text, "{source}");
+            assert_eq!(decode_html_entities_attr(source), attr, "{source}");
+        }
+        let zeros = "0".repeat(1024);
+        let source = format!("&#{zeros}233;clair &#x{zeros}E9;clair &#{zeros};");
+        assert_eq!(decode_html_entities(&source), "éclair éclair \u{FFFD}");
+        assert!(matches!(
+            decode_html_entities("plain &unknown;"),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

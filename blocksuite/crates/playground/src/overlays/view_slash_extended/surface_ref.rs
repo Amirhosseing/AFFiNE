@@ -16,6 +16,9 @@ use crate::PlaygroundView;
 
 use super::{SlashCommand, slash_surface_refs};
 
+const FRAME_BOUND: [f64; 4] = [0.0, 0.0, 1600.0, 900.0];
+const FRAME_PADDING: f64 = 20.0;
+
 /// Where a surface-ref Slash command runs.
 pub(super) struct SurfaceRefSlash<'a> {
     pub(super) command: SlashCommand,
@@ -34,10 +37,15 @@ pub(super) struct SurfaceRefSlash<'a> {
 #[derive(Default)]
 struct CanvasPlacement {
     surface_id: Option<String>,
-    bounds: Vec<[f64; 4]>,
+    obstacles: Vec<CanvasObstacle>,
     frame_count: usize,
     max_index: Option<String>,
     max_presentation_index: Option<String>,
+}
+
+struct CanvasObstacle {
+    bound: [f64; 4],
+    right_edge: f64,
 }
 
 impl CanvasPlacement {
@@ -50,7 +58,10 @@ impl CanvasPlacement {
                 for element in elements {
                     placement.record_index(&element.index);
                     if !element.hidden {
-                        placement.record_xywh(element.props.get("xywh").and_then(|v| v.as_str()));
+                        placement.record_xywh(
+                            element.props.get("xywh").and_then(|v| v.as_str()),
+                            element.rotate,
+                        );
                     }
                 }
                 for block in &child.children {
@@ -74,17 +85,37 @@ impl CanvasPlacement {
     }
 
     fn record_block(&mut self, block: &BlockNode) {
-        self.record_xywh(block.props.get("prop:xywh").and_then(|v| v.as_str()));
+        self.record_xywh(
+            block.props.get("prop:xywh").and_then(|v| v.as_str()),
+            block
+                .props
+                .get("prop:rotate")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+        );
         if let Some(index) = block.props.get("prop:index").and_then(|v| v.as_str()) {
             self.record_index(index);
         }
     }
 
-    fn record_xywh(&mut self, raw: Option<&str>) {
-        if let Some(Ok(bound)) = raw.map(serde_json::from_str::<[f64; 4]>)
-            && bound.iter().all(|v| v.is_finite())
+    fn record_xywh(&mut self, raw: Option<&str>, rotate: f64) {
+        let Some(Ok(xywh @ [x, y, w, h])) = raw.map(serde_json::from_str::<[f64; 4]>) else {
+            return;
+        };
+        let bound = if rotate == 0.0 || !rotate.is_finite() {
+            xywh
+        } else {
+            let (sin, cos) = rotate.to_radians().sin_cos();
+            let width = w * cos.abs() + h * sin.abs();
+            let height = w * sin.abs() + h * cos.abs();
+            [x + (w - width) / 2.0, y + (h - height) / 2.0, width, height]
+        };
+        let right_edge = x + w;
+        if right_edge.is_finite()
+            && (bound[0] + bound[2]).is_finite()
+            && (bound[1] + bound[3]).is_finite()
         {
-            self.bounds.push(bound);
+            self.obstacles.push(CanvasObstacle { bound, right_edge });
         }
     }
 
@@ -96,23 +127,31 @@ impl CanvasPlacement {
         }
     }
 
-    /// `findSpace` of the `0.27.5` surface-ref Slash menu: while `bound` intersects canvas
-    /// content (the open-interval test of `GridManager::search`), move it to `padding`
-    /// past the right edge of the rightmost content it intersects.
+    /// The grid searches rotated bounds. The Slash menu advances from the greatest
+    /// unrotated right edge among the hits.
     fn find_space(&self, mut bound: [f64; 4], padding: f64) -> [f64; 4] {
-        let intersects = |[x, y, w, h]: &[f64; 4], [bx, by, bw, bh]: &[f64; 4]| {
-            *x < bx + bw && x + w > *bx && *y < by + bh && y + h > *by
-        };
-        while let Some(right) = self
-            .bounds
-            .iter()
-            .filter(|content| intersects(content, &bound))
-            .map(|[x, _, w, _]| x + w)
-            .reduce(f64::max)
-        {
-            bound[0] = right + padding;
+        let [_, by, bw, bh] = bound;
+        loop {
+            let mut right_edge = f64::NEG_INFINITY;
+            let mut visible_right = f64::NEG_INFINITY;
+            for obstacle in &self.obstacles {
+                let [x, y, w, h] = obstacle.bound;
+                if x < bound[0] + bw && x + w > bound[0] && y < by + bh && y + h > by {
+                    right_edge = right_edge.max(obstacle.right_edge);
+                    visible_right = visible_right.max(x + w);
+                }
+            }
+            if right_edge == f64::NEG_INFINITY {
+                return bound;
+            }
+            let next = right_edge + padding;
+            // A rotated bound can extend past the next position and keep the same hit.
+            bound[0] = if next < visible_right {
+                visible_right + padding
+            } else {
+                next
+            };
         }
-        bound
     }
 }
 
@@ -291,7 +330,7 @@ impl PlaygroundView {
         };
         let new_target = match at.command {
             SlashCommand::EdgelessFrame => {
-                let [x, y, w, h] = placement.find_space([0.0, 0.0, 1600.0, 900.0], 20.0);
+                let [x, y, w, h] = placement.find_space(FRAME_BOUND, FRAME_PADDING);
                 Some(NewTarget::Frame {
                     // `EdgelessFrameManager::_addFrameBlock`.
                     title: format!("Frame {}", placement.frame_count + 1),
@@ -371,7 +410,13 @@ impl PlaygroundView {
 
 #[cfg(test)]
 mod tests {
-    use super::CanvasPlacement;
+    use super::{CanvasObstacle, CanvasPlacement, FRAME_BOUND, FRAME_PADDING};
+    use blocksuite_playground_doc::{
+        DocResult,
+        schema::{BlockSpec, SurfaceElementSpec},
+        session::PageDocSession,
+    };
+    use y_octo::{Any, SessionValue};
 
     #[test]
     fn find_space_moves_past_intersecting_content_only() {
@@ -398,7 +443,13 @@ mod tests {
             (vec![[100.0, 100.0, 400.0, 300.0]], 150.0, 650.0),
         ] {
             let placement = CanvasPlacement {
-                bounds: content.clone(),
+                obstacles: content
+                    .iter()
+                    .map(|&bound| CanvasObstacle {
+                        bound,
+                        right_edge: bound[0] + bound[2],
+                    })
+                    .collect(),
                 ..CanvasPlacement::default()
             };
             assert_eq!(
@@ -407,5 +458,70 @@ mod tests {
                 "{content:?} padding {padding}"
             );
         }
+    }
+
+    #[test]
+    fn slash_frame_uses_rotated_shape_bounds_from_document() -> DocResult {
+        for (first_width, rotate, expected_x) in [
+            (1020, 0, 1040.0),
+            (1020, 90, 2320.0),
+            (1200, 0, 1220.0),
+            (1200, 90, 2320.0),
+        ] {
+            let mut page = PageDocSession::new("page", 1)?;
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: String::new(),
+                },
+                None,
+                None,
+                1,
+            )?;
+            page.add_block("surface", BlockSpec::Surface, Some("root"), None, 2)?;
+            for (id, index, xywh) in [
+                ("first", "a0", format!("[0,0,{first_width},800]")),
+                ("second", "a1", "[1900,920,400,40]".into()),
+            ] {
+                page.add_surface_element(
+                    "surface",
+                    id,
+                    index,
+                    SurfaceElementSpec::Shape {
+                        shape_type: "rect".into(),
+                        xywh,
+                        seed: 1,
+                        filled: true,
+                        text: None,
+                    },
+                    3,
+                )?;
+            }
+            page.set_surface_element_field(
+                "surface",
+                "second",
+                "rotate",
+                SessionValue::Any(Any::Integer(rotate)),
+                4,
+            )?;
+            let snapshot = page.read_page_snapshot()?;
+            let placement = CanvasPlacement::read(snapshot.root.as_ref().expect("page root"));
+            assert_eq!(
+                placement.find_space(FRAME_BOUND, FRAME_PADDING),
+                [expected_x, 0.0, 1600.0, 900.0],
+                "first width {first_width}, rotation {rotate}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn find_space_clears_a_rotated_bound_that_extends_past_the_next_position() {
+        let mut placement = CanvasPlacement::default();
+        placement.record_xywh(Some("[100,0,40,400]"), 90.0);
+        assert_eq!(
+            placement.find_space(FRAME_BOUND, FRAME_PADDING),
+            [340.0, 0.0, 1600.0, 900.0]
+        );
     }
 }

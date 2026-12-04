@@ -1,11 +1,12 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
 
 use serde_json::json;
 use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 
 use super::{
     BlockSpec, ListType, ParagraphType, Slice, SliceBlock, escape,
-    sanitize::{decode_html_entities, sanitize_url, split_html_tag, strip_dangerous_html},
+    html_entities::{decode_html_entities, decode_html_entities_attr},
+    sanitize::{sanitize_url, split_html_tag, strip_dangerous_html},
     table_html::TableBlock,
     text_value,
 };
@@ -94,15 +95,6 @@ pub(super) fn blocks_html(blocks: &[SliceBlock]) -> String {
         i += 1;
     }
     out
-}
-
-fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
 }
 
 const URI_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$";
@@ -237,7 +229,7 @@ pub fn decode_html_snapshot(s: &str) -> Option<String> {
     }
 }
 
-fn attr<'a>(mut attrs: &'a str, key: &str) -> Option<&'a str> {
+fn attr<'a>(mut attrs: &'a str, key: &str) -> Option<Cow<'a, str>> {
     while !attrs.trim().is_empty() {
         attrs = attrs.trim_start();
         let end = attrs
@@ -257,7 +249,7 @@ fn attr<'a>(mut attrs: &'a str, key: &str) -> Option<&'a str> {
             attrs.split_at(end)
         };
         if name.eq_ignore_ascii_case(key) {
-            return Some(value);
+            return Some(decode_html_entities_attr(value));
         }
         attrs = rest;
     }
@@ -334,7 +326,7 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
             }
             current.get_or_insert_with(|| SliceBlock::plain_block("", blocks.len()));
             delta.push(TextDeltaOp::Insert {
-                insert: TextInsert::Text(unescape(raw)),
+                insert: TextInsert::Text(decode_html_entities(raw).into_owned()),
                 format: (!marks.is_empty())
                     .then(|| marks.iter().cloned().collect::<TextAttributes>()),
             });
@@ -425,8 +417,7 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                         props: BTreeMap::new(),
                         children: Vec::new(),
                     };
-                    b.props
-                        .insert("latex".into(), json!(decode_html_entities(latex)));
+                    b.props.insert("latex".into(), json!(latex));
                     push_finished(b, &mut li_stack, &mut blocks);
                     continue;
                 }
@@ -510,7 +501,7 @@ pub(super) fn parse_html_blocks(raw_html: &str) -> Option<Slice> {
                     }
                 } else if key == "link" {
                     if let Some(href) = attr(attrs, "href")
-                        && let Some(clean) = sanitize_url(&decode_html_entities(href))
+                        && let Some(clean) = sanitize_url(&href)
                     {
                         marks.push((key.into(), Any::String(clean)));
                     }
@@ -537,6 +528,53 @@ mod tests {
         let golden = "DISwdg1gpgJgCgQwOZQASFo5Q4aasHwbg2vaA";
         assert_eq!(encode_html_snapshot(input), golden);
         assert_eq!(decode_html_snapshot(golden).as_deref(), Some(input));
+    }
+
+    #[test]
+    fn html_paste_decodes_text_and_keeps_legacy_link_parameters() {
+        let html = concat!(
+            "<p>&#0000000000233;clair &amp; &check; &notin; &notin text &#65 text</p>",
+            "<ul><li>&copy=2 &amp;notin; &#9999999999999999999;</li></ul>",
+            r#"<p><a href="https://example.com/?a=1&copy=2&notin=3&amp;b=4">link</a></p>"#,
+        );
+        let parsed = Slice::from_html(html).expect("HTML slice");
+        assert_eq!(parsed.content.len(), 3);
+        assert_eq!(parsed.content[0].plain(), "éclair & ✓ ∉ ¬in text A text");
+        assert_eq!(parsed.content[1].plain(), "©=2 &notin; �");
+        assert_eq!(parsed.content[2].plain(), "link");
+        assert_eq!(
+            parsed.content[2].delta(),
+            vec![TextDeltaOp::Insert {
+                insert: TextInsert::Text("link".into()),
+                format: Some(TextAttributes::from([(
+                    "link".into(),
+                    Any::String("https://example.com/?a=1&copy=2&notin=3&b=4".into()),
+                )])),
+            }]
+        );
+    }
+
+    #[test]
+    fn html_table_paste_uses_text_character_references() {
+        let parsed = Slice::from_html(concat!(
+            "<table><tr><td>&#00000000065;</td><td>&#65 text</td>",
+            "<td>&notin text</td><td>&#0000000000233;clair</td>",
+            "<td>&copy2026</td></tr></table>",
+        ))
+        .expect("table slice");
+        assert_eq!(parsed.content.len(), 1);
+        let table = &parsed.content[0];
+        assert_eq!(table.flavour, "affine:table");
+        for (key, expected) in [
+            ("row-0:col-0", "A"),
+            ("row-0:col-1", "A text"),
+            ("row-0:col-2", "¬in text"),
+            ("row-0:col-3", "éclair"),
+            ("row-0:col-4", "©2026"),
+        ] {
+            let cell = &table.props["cells"][key];
+            assert_eq!(cell["text"]["delta"][0]["insert"], expected, "{key}");
+        }
     }
 
     #[test]

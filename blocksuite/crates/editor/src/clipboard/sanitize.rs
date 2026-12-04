@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 
+pub use super::html_entities::decode_html_entities_attr;
 use super::{Slice, SliceBlock, html_entities};
 
 /// Tags whose opening tag, closing tag, and inner text payload must be dropped completely.
@@ -15,57 +16,7 @@ const DROP_WITH_CONTENT_TAGS: &[&str] = &[
 
 /// Decode named and numeric HTML character references in one pass.
 pub fn decode_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp + 1..];
-        match push_character_reference(rest, &mut out) {
-            Some(len) => rest = &rest[len..],
-            None => out.push('&'),
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Push the characters of the character reference at the start of `text` (just after its
-/// `&`) and return its length. A legacy name without `;` followed by `=` or an ASCII
-/// alphanumeric stays text, as in an HTML attribute value, so `?a=1&copy=2` keeps `&copy`.
-fn push_character_reference(text: &str, out: &mut String) -> Option<usize> {
-    if let Some(semi) = text
-        .bytes()
-        .take(html_entities::MAX_NAME_LEN + 1)
-        .position(|byte| byte == b';')
-    {
-        let entity = &text[..semi];
-        let numeric = match entity {
-            numeric if numeric.starts_with('#') && numeric.len() > 10 => None,
-            s if s.starts_with("#x") || s.starts_with("#X") => {
-                u32::from_str_radix(&s[2..], 16).ok()
-            }
-            s if s.starts_with('#') => s[1..].parse::<u32>().ok(),
-            _ => None,
-        };
-        if let Some(code) = numeric {
-            out.push(html_entities::decode_numeric(code));
-            return Some(semi + 1);
-        }
-        if let Some(value) = html_entities::decode(entity) {
-            out.push_str(value);
-            return Some(semi + 1);
-        }
-    }
-    let (len, value) = html_entities::decode_legacy_prefix(text)?;
-    if text
-        .as_bytes()
-        .get(len)
-        .is_some_and(|&byte| byte == b'=' || byte.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    out.push_str(value);
-    Some(len)
+    html_entities::decode_html_entities(input).into_owned()
 }
 
 /// Validate an inbound URL against the strict AFFiNE allowlist without mutating
@@ -84,7 +35,7 @@ pub fn sanitize_url(raw: &str) -> Option<String> {
     }
     // Decode entities only on a temporary probe so entity-obfuscated schemes such as
     // `j&#x61;vascript:` cannot slip past validation while keeping valid URLs intact.
-    let decoded_probe = decode_html_entities(trimmed);
+    let decoded_probe = decode_html_entities_attr(trimmed);
     if decoded_probe.chars().any(|c| c.is_ascii_control()) {
         return None;
     }
@@ -296,15 +247,11 @@ mod tests {
             ("&nbsp;&euro;&copy;&apos;", "\u{a0}€©'"),
             ("&lt;&gt;&quot;&amp;", "<>\"&"),
             ("&#233;&#x3B1;&#X20AC;", "éα€"),
-            (
-                "&amp;eacute; &EACUTE; &eacutex",
-                "&eacute; &EACUTE; &eacutex",
-            ),
+            ("&amp;eacute; &EACUTE; &eacutex", "&eacute; &EACUTE; éx"),
             (
                 "Tom &amp Jerry &copy 2026 &eacute",
                 "Tom & Jerry \u{a9} 2026 \u{e9}",
             ),
-            ("?a=1&copy=2&amp=3&notin", "?a=1&copy=2&amp=3&notin"),
             (
                 "&#x80;&#128;&#x85;&#x93;&#x94;&#x81;",
                 "\u{20AC}\u{20AC}\u{2026}\u{201C}\u{201D}\u{81}",
@@ -316,12 +263,23 @@ mod tests {
     }
 
     #[test]
+    fn decode_html_entities_distinguishes_text_and_attribute_query_strings() {
+        let query = "?a=1&copy=2&amp=3&notin";
+        assert_eq!(decode_html_entities(query), "?a=1©=2&=3¬in");
+        assert_eq!(decode_html_entities_attr(query), query);
+    }
+
+    #[test]
     fn sanitize_url_blocks_xss_vectors_and_allows_safe_schemes() {
         let allowed = [
             ("https://affine.pro/docs", Some("https://affine.pro/docs")),
             (
                 "http://example.com:8080/a?b=1",
                 Some("http://example.com:8080/a?b=1"),
+            ),
+            (
+                "https://example.com/?a=1&copy=2&notin=3",
+                Some("https://example.com/?a=1&copy=2&notin=3"),
             ),
             ("mailto:user@example.com", Some("mailto:user@example.com")),
             ("tel:+1-555-0100", Some("tel:+1-555-0100")),
@@ -342,6 +300,9 @@ mod tests {
             "  \tjava\nscript:alert(1)",
             "j&#x61;vascript:alert(1)",
             "&#106;avascript:alert(1)",
+            "j&#0000000000097;vascript:alert(1)",
+            "https://example.com/&#000000000009;x",
+            "https://example.com/&#9 x",
             "vbscript:msgbox(1)",
             "data:text/html,<script>alert(1)</script>",
             "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
