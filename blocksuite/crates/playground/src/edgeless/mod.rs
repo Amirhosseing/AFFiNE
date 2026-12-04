@@ -13,6 +13,8 @@ mod canvas_interaction_tests;
 mod commands;
 mod commit;
 mod connector_edit;
+mod copy_as_image;
+pub(crate) use copy_as_image::render_edgeless_capture;
 mod copy_cut;
 #[cfg(test)]
 mod edgeless_canvas_media_tests;

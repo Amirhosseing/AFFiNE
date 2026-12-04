@@ -471,7 +471,7 @@ impl PlaygroundView {
         // Prepare the spatial scene once before building floating selection chrome so
         // `painted_items` reflects same-frame font-size, stroke-width, and lock updates.
         let prepared = {
-            let doc_dir: &dyn crate::directory::WorkspaceDocDirectory = self
+            let doc_dir = self
                 .custom_doc_directory
                 .as_deref()
                 .unwrap_or(&self.default_doc_directory);
@@ -496,7 +496,17 @@ impl PlaygroundView {
                 editing_selection: None,
                 local_collapsed: Some(&self.flow.local_collapsed),
             };
-            edgeless::prepare_edgeless_scene(&mut self.edgeless, &prep_input, window)
+            let prepared =
+                edgeless::prepare_edgeless_scene(&mut self.edgeless, &prep_input, window);
+            if self.edgeless.capture_keep_ids.is_some() {
+                return edgeless::render_edgeless_capture(
+                    &mut self.edgeless,
+                    prepared,
+                    &prep_input,
+                    window,
+                );
+            }
+            prepared
         };
         let (canvas_controls, mut toolbar) = if presenting {
             self.presentation_controls(vp_size, palette, cx)
@@ -517,7 +527,7 @@ impl PlaygroundView {
             self.render_edgeless_note_headers(palette, viewport_width, viewport_height, cx);
         let caption_elements =
             self.edgeless_caption_elements(window, palette, self.caret_blink_alpha(now_ms));
-        let doc_dir: &dyn crate::directory::WorkspaceDocDirectory = self
+        let doc_dir = self
             .custom_doc_directory
             .as_deref()
             .unwrap_or(&self.default_doc_directory);
@@ -676,22 +686,8 @@ impl ui::Render for PlaygroundView {
         }
 
         let presences = self.remote_presences(&palette);
-        let switcher_left = ((viewport_width - PILL_WIDTH) / 2.0).floor().max(0.0);
-        let mode_switcher = self.render_mode_switcher(&palette, switcher_left, window, cx);
-        let doc_panel_toggle = self.render_doc_panel_toggle(&palette, viewport_width < 440.0, cx);
-        let theme_toggle = self.render_theme_toggle(&palette, cx);
-        let presence_room = viewport_width
-            - TOPBAR_EDGE
-            - THEME_TOGGLE_SIZE
-            - 8.0
-            - (switcher_left + PILL_WIDTH + 8.0);
-        let badges = Self::render_presence(
-            &presences,
-            &palette,
-            presence_room,
-            viewport_width < 720.0,
-            window,
-        );
+        let topbar = (!self.hide_chrome)
+            .then(|| self.render_topbar(&palette, viewport_width, &presences, window, cx));
 
         self.sync_embeds_shielded();
 
@@ -711,24 +707,26 @@ impl ui::Render for PlaygroundView {
         #[cfg(target_arch = "wasm32")]
         self.reconcile_wasm_html_embeds(viewport_width, viewport_height);
         let mut popovers = Vec::new();
-        if let Some((_, layout, _)) = self.active_overlay_target() {
-            popovers.extend(self.database_popover_elements(&layout, window, cx));
-            popovers.extend(self.database_dnd_overlay_elements(window, cx));
+        if self.edgeless.capture_keep_ids.is_none() {
+            if let Some((_, layout, _)) = self.active_overlay_target() {
+                popovers.extend(self.database_popover_elements(&layout, window, cx));
+                popovers.extend(self.database_dnd_overlay_elements(window, cx));
+            }
+            if self.mode == PlaygroundMode::Edgeless {
+                self.sync_hover_link_popup(self.now_ms(cx));
+            }
+            popovers.extend(self.overlay_popovers(&palette, window, cx));
+            popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
+            popovers.extend(self.render_database_record_sheet(&palette, window, cx));
+            popovers.extend(self.render_doc_panel(
+                &palette,
+                viewport_width,
+                viewport_height,
+                window.layout_direction(),
+                cx,
+            ));
+            popovers.extend(self.render_pdf_viewer(&palette, window, cx));
         }
-        if self.mode == PlaygroundMode::Edgeless {
-            self.sync_hover_link_popup(self.now_ms(cx));
-        }
-        popovers.extend(self.overlay_popovers(&palette, window, cx));
-        popovers.extend(self.render_touch_selection_menu(&palette, window, cx));
-        popovers.extend(self.render_database_record_sheet(&palette, window, cx));
-        popovers.extend(self.render_doc_panel(
-            &palette,
-            viewport_width,
-            viewport_height,
-            window.layout_direction(),
-            cx,
-        ));
-        popovers.extend(self.render_pdf_viewer(&palette, window, cx));
         if self.images.has_droppable_pending() {
             window.request_animation_frame();
         }
@@ -751,44 +749,8 @@ impl ui::Render for PlaygroundView {
                     }
                 }),
             );
-        if !self.hide_chrome {
-            let topbar_h = self.topbar_height();
-            root = root.snapshot("root.canvas", None).child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .w_full()
-                    .h(px(topbar_h))
-                    .bg(palette.panel)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .snapshot("chrome.topbar", Some("root.canvas"))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(TOPBAR_EDGE))
-                            .top(px(0.0))
-                            .h(px(topbar_h - 1.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(doc_panel_toggle)
-                            .children(self.render_nav_back(&palette, cx)),
-                    )
-                    .child(mode_switcher)
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(TOPBAR_EDGE))
-                            .top(px(0.0))
-                            .h(px(topbar_h - 1.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .children(badges)
-                            .child(theme_toggle),
-                    ),
-            );
+        if let Some(topbar) = topbar {
+            root = root.snapshot("root.canvas", None).child(topbar);
         } else {
             root = root.child(self.embedded_origin_probe());
         }

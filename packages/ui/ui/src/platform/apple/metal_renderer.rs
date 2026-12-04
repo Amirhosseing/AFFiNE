@@ -5,7 +5,6 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
-#[cfg(any(test, feature = "harness"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -26,7 +25,6 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "harness"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
@@ -707,7 +705,6 @@ impl MetalRenderer {
     ///
     /// Note: This requires a layer-backed renderer. For headless rendering,
     /// use `render_scene_to_image()` instead.
-    #[cfg(any(test, feature = "harness"))]
     pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
         let layer = self
             .layer
@@ -746,7 +743,6 @@ impl MetalRenderer {
 
     /// Encodes a scene into a new offscreen texture and returns `(target_texture, command_buffer, uses_shared_storage)`
     /// without committing the command buffer.
-    #[cfg(any(test, feature = "harness"))]
     #[allow(clippy::type_complexity)]
     pub fn encode_offscreen_frame(
         &mut self,
@@ -788,7 +784,6 @@ impl MetalRenderer {
 
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
-    #[cfg(any(test, feature = "harness"))]
     fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
         let (target_texture, command_buffer, uses_shared_storage) =
             self.encode_offscreen_frame(scene, size)?;
@@ -1370,7 +1365,6 @@ pub(crate) fn new_command_encoder_for_texture(
     Ok(command_encoder)
 }
 
-#[cfg(any(test, feature = "harness"))]
 fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
     let width = texture.width() as u32;
     let height = texture.height() as u32;

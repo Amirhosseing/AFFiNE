@@ -120,6 +120,10 @@ impl EdgelessElementToolbarHost for PlaygroundView {
             self.open_edgeless_linked_doc(mode, window, cx);
             return;
         }
+        if matches!(action, EdgelessElementAction::CopyAsImage) {
+            self.edgeless_copy_as_image(window, cx);
+            return;
+        }
         if matches!(
             action,
             EdgelessElementAction::MediaCaption | EdgelessElementAction::MediaOpenLink
@@ -355,6 +359,10 @@ impl PlaygroundView {
             EdgelessElementAction::Copy => {
                 self.dismiss_edgeless_element_popovers();
                 self.edgeless_copy_selection(false, cx);
+                return;
+            }
+            EdgelessElementAction::CopyAsImage => {
+                self.dismiss_edgeless_element_popovers();
                 return;
             }
             EdgelessElementAction::Group => {

@@ -280,6 +280,14 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             destructive: false,
         });
     }
+    clip_section.push(MoreMenuItem {
+        id: "copy_as_image",
+        label: "Copy as image",
+        icon: "ImageIcon",
+        shortcut: None,
+        action: EdgelessElementAction::CopyAsImage,
+        destructive: false,
+    });
     if let Some(sb) = &summary.surface_block {
         if matches!(
             sb.kind,

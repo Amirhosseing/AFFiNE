@@ -16,7 +16,6 @@ use crate::{
 use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-#[cfg(any(test, feature = "harness"))]
 use image::RgbaImage;
 
 use crate::gpui_util::ResultExt;
@@ -2487,7 +2486,6 @@ impl PlatformWindow for MacWindow {
         NSBeep()
     }
 
-    #[cfg(any(test, feature = "harness"))]
     fn render_to_image(&self, scene: &crate::Scene) -> Result<RgbaImage> {
         let mut this = self.0.lock();
         this.renderer.render_to_image(scene)

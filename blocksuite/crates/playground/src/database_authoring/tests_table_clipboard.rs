@@ -163,20 +163,27 @@ fn select_and_multi_select_clipboard_preserve_comma_labels_and_option_ids() {
             table.undo();
             assert_eq!(table.read().cells, before);
         }
-        for (src, text, ids) in [
-            ("r1", "Sales, APAC", vec!["target-combined".to_string()]),
+        let multi = column_type == "multi-select";
+        let cell = |ids: &[&str]| {
+            if multi {
+                DatabaseCellValue::MultiSelect(ids.iter().map(|id| id.to_string()).collect())
+            } else {
+                DatabaseCellValue::Text(ids[0].to_string())
+            }
+        };
+        // (source row, copied text, cell after a table paste, cell after a plain-text paste)
+        for (src, text, copied, typed) in [
+            (
+                "r1",
+                "Sales, APAC",
+                cell(&["target-combined"]),
+                cell(&["target-sales", "target-apac"]),
+            ),
             (
                 "r2",
-                if column_type == "multi-select" {
-                    "Sales,APAC"
-                } else {
-                    "APAC"
-                },
-                if column_type == "multi-select" {
-                    vec!["target-sales".to_string(), "target-apac".to_string()]
-                } else {
-                    vec!["target-apac".to_string()]
-                },
+                if multi { "Sales,APAC" } else { "APAC" },
+                cell(&["target-sales", "target-apac"][usize::from(!multi)..]),
+                cell(&["target-sales", "target-apac"][usize::from(!multi)..]),
             ),
         ] {
             table.select_cell(src, "sales");
@@ -188,14 +195,9 @@ fn select_and_multi_select_clipboard_preserve_comma_labels_and_option_ids() {
             });
             table.select_cell("r2", "destination");
             table.key("v", undo_modifiers());
-            let value = if column_type == "multi-select" {
-                DatabaseCellValue::MultiSelect(ids)
-            } else {
-                DatabaseCellValue::Text(ids[0].clone())
-            };
             assert_eq!(
                 table.read().cells[&("r2".into(), "destination".into())],
-                value
+                copied
             );
             table.undo();
             assert_eq!(table.read().cells, before);
@@ -203,17 +205,44 @@ fn select_and_multi_select_clipboard_preserve_comma_labels_and_option_ids() {
             table.paste_text(text);
             assert_eq!(
                 table.read().cells[&("r2".into(), "destination".into())],
-                value
+                typed
             );
             table.undo();
             assert_eq!(table.read().cells, before);
         }
-        table.select_cell("r2", "sales");
-        table.paste_text("Sales, APAC");
-        assert_eq!(
-            table.read().cells[&("r2".into(), "sales".into())],
-            before[&("r1".into(), "sales".into())]
-        );
+        // Foreign text splits at every comma, even where an option holds the
+        // whole text or a prefix of it.
+        let columns = table.read().columns;
+        table.select_cell("r2", "destination");
+        table.paste_text("Sales, APAC, EMEA");
+        let after = table.read();
+        let options = after
+            .columns
+            .iter()
+            .find(|column| column.id == "destination")
+            .unwrap()
+            .select_options();
+        let labels: Vec<_> = after.cells[&("r2".into(), "destination".into())]
+            .as_string_list()
+            .iter()
+            .map(|id| {
+                &options
+                    .iter()
+                    .find(|option| option.id == *id)
+                    .unwrap()
+                    .value
+            })
+            .cloned()
+            .collect();
+        let expected: &[&str] = if multi {
+            &["Sales", "APAC", "EMEA"]
+        } else {
+            &["Sales"]
+        };
+        assert_eq!(labels, expected);
+        table.undo();
+        assert_eq!(table.read().cells, before);
+        assert_eq!(table.read().columns, columns);
     }
 }
 

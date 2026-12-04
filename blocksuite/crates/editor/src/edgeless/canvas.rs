@@ -123,6 +123,8 @@ pub struct EdgelessCanvasState {
     pub last_frame_relayouts: u64,
     /// Notes and synced-doc embeds that can carry a header, indexed per page snapshot.
     pub note_headers: NoteHeaderIndexCache,
+    /// Temporary whitelist of element ids kept visible during offscreen image capture.
+    pub capture_keep_ids: Option<BTreeSet<String>>,
 }
 
 /// A root Note that can carry a header: its position in `root.children` and its id hash.

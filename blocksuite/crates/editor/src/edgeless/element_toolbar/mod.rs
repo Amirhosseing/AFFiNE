@@ -204,6 +204,7 @@ pub enum EdgelessElementAction {
     Copy,
     CopyElementLink,
     CopyAsMarkdown,
+    CopyAsImage,
     OpenLinkedDoc(EdgelessDocOpenMode),
     TurnIntoLinkedDoc,
     CreateLinkedDoc,

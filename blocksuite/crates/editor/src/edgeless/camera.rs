@@ -110,7 +110,7 @@ pub struct EdgelessCamera {
     pub pan_x: f32,
     /// World Y coordinate at the top-left of the viewport.
     pub pan_y: f32,
-    /// Uniform zoom factor in `[MIN_ZOOM, MAX_ZOOM]`.
+    /// Positive zoom factor. Interactive zoom stays in `[MIN_ZOOM, MAX_ZOOM]`.
     pub zoom: f32,
 }
 
@@ -151,7 +151,7 @@ impl EdgelessCamera {
         screen: Point<Pixels>,
         viewport_origin: Point<Pixels>,
     ) -> Point<Pixels> {
-        let z = self.zoom.max(MIN_ZOOM);
+        let z = self.zoom.max(f32::MIN_POSITIVE);
         point(
             px((f32::from(screen.x) - f32::from(viewport_origin.x)) / z + self.pan_x),
             px((f32::from(screen.y) - f32::from(viewport_origin.y)) / z + self.pan_y),
@@ -171,7 +171,7 @@ impl EdgelessCamera {
 
     /// Visible world-space rectangle covered by a viewport of `viewport_size`.
     pub fn visible_world_bounds(&self, viewport_size: Size<Pixels>) -> WorldRect {
-        let z = self.zoom.max(MIN_ZOOM);
+        let z = self.zoom.max(f32::MIN_POSITIVE);
         WorldRect::new(
             self.pan_x,
             self.pan_y,
@@ -288,7 +288,7 @@ impl EdgelessCamera {
 
     /// World coordinate at the center of `viewport_size`.
     pub fn viewport_center_world(&self, viewport_size: Size<Pixels>) -> (f32, f32) {
-        let z = self.zoom.max(MIN_ZOOM);
+        let z = self.zoom.max(f32::MIN_POSITIVE);
         (
             self.pan_x + f32::from(viewport_size.width) / (2.0 * z),
             self.pan_y + f32::from(viewport_size.height) / (2.0 * z),

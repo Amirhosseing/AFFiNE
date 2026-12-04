@@ -5,7 +5,7 @@ use ui::{
 
 use crate::{
     PILL_EDGELESS_X, PILL_PAGE_X, PILL_WIDTH, PlaygroundMode, PlaygroundTheme, PlaygroundView,
-    THEME_TOGGLE_SIZE,
+    THEME_TOGGLE_SIZE, TOPBAR_EDGE,
     block_flow::RemotePresence,
     theme::{FONT_SANS, Palette},
 };
@@ -301,5 +301,67 @@ impl PlaygroundView {
             badges.push(badge.into_any_element());
         }
         badges
+    }
+
+    pub(super) fn render_topbar(
+        &mut self,
+        palette: &Palette,
+        viewport_width: f32,
+        presences: &[RemotePresence],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let switcher_left = ((viewport_width - PILL_WIDTH) / 2.0).floor().max(0.0);
+        let mode_switcher = self.render_mode_switcher(palette, switcher_left, window, cx);
+        let doc_panel_toggle = self.render_doc_panel_toggle(palette, viewport_width < 440.0, cx);
+        let theme_toggle = self.render_theme_toggle(palette, cx);
+        let presence_room = viewport_width
+            - TOPBAR_EDGE
+            - THEME_TOGGLE_SIZE
+            - 8.0
+            - (switcher_left + PILL_WIDTH + 8.0);
+        let badges = Self::render_presence(
+            presences,
+            palette,
+            presence_room,
+            viewport_width < 720.0,
+            window,
+        );
+        let topbar_h = self.topbar_height();
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(topbar_h))
+            .bg(palette.panel)
+            .border_b_1()
+            .border_color(palette.border)
+            .snapshot("chrome.topbar", Some("root.canvas"))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(TOPBAR_EDGE))
+                    .top(px(0.0))
+                    .h(px(topbar_h - 1.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(doc_panel_toggle)
+                    .children(self.render_nav_back(palette, cx)),
+            )
+            .child(mode_switcher)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(TOPBAR_EDGE))
+                    .top(px(0.0))
+                    .h(px(topbar_h - 1.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .children(badges)
+                    .child(theme_toggle),
+            )
+            .into_any_element()
     }
 }

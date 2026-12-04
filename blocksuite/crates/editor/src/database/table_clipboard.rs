@@ -301,8 +301,7 @@ fn write_cells<'a>(
                                     })
                                     .collect()
                             }
-                            _ => option_labels_from_text(&value, options)
-                                .into_iter()
+                            _ => option_labels_from_text(&value)
                                 .map(|label| (label, None))
                                 .collect::<Vec<_>>(),
                         };
@@ -385,25 +384,10 @@ fn write_cells<'a>(
     .map(|commit| commit.is_some())
 }
 
-fn option_labels_from_text<'a>(value: &'a str, options: &[DatabaseSelectOption]) -> Vec<&'a str> {
-    if options.iter().any(|option| option.value == value) {
-        return vec![value];
-    }
-
-    let mut remaining = value.trim();
-    let mut labels = Vec::new();
-    while !remaining.is_empty() {
-        let (label, rest) = remaining
-            .match_indices(',')
-            .map(|(end, _)| (remaining[..end].trim_end(), &remaining[end + 1..]))
-            .chain(std::iter::once((remaining, "")))
-            .rfind(|(label, _)| options.iter().any(|opt| opt.value == *label))
-            .unwrap_or_else(|| remaining.split_once(',').unwrap_or((remaining, "")));
-        let label = label.trim_end();
-        if !label.is_empty() {
-            labels.push(label);
-        }
-        remaining = rest.trim_start();
-    }
-    labels
+/// BlockSuite `fromString` for select columns: split at every comma, trim, drop empties.
+fn option_labels_from_text(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
 }
