@@ -174,7 +174,7 @@ fn filter(key: &str, method: &str, value: Option<&str>) -> CollectionFilter {
 }
 
 #[test]
-fn collection_editor_opens_in_the_mode_of_each_entry_and_cancels_without_writing() {
+fn collection_editor_opens_in_the_mode_of_each_entry_and_closes_only_on_cancel() {
     let storage = Rc::new(LocalUpdates::default());
     let app = Shell::open(&storage, (1280, 800));
     let before = app.collection();
@@ -217,15 +217,19 @@ fn collection_editor_opens_in_the_mode_of_each_entry_and_cancels_without_writing
         );
         app.click("desktop.collection_editor.mode.pages");
         app.click(&format!("desktop.collection_editor.doc.{}", "doc-board"));
-        // Escape and the backdrop cancel the edit.
-        if index == 0 {
-            app.key("escape");
-        } else if index == 1 {
-            app.click("desktop.collection_editor.cancel");
-        } else {
-            // The dialog covers the middle of the backdrop.
-            app.press_at(point(px(8.0), px(8.0)), MouseButton::Left);
-        }
+        // As the persistent web modal, Escape and the backdrop keep the dialog and the draft.
+        app.key("escape");
+        // The dialog covers the middle of the backdrop.
+        app.press_at(point(px(8.0), px(8.0)), MouseButton::Left);
+        let draft = app.shell(|shell, _, _| {
+            shell
+                .state
+                .collection_editor
+                .as_ref()
+                .map(|editor| editor.value.allow_list.clone())
+        });
+        assert_eq!(draft, Some(vec!["doc-board".to_owned()]), "entry {index}");
+        app.click("desktop.collection_editor.cancel");
         assert!(!app.editor_open(), "entry {index}");
         assert_eq!(app.collection(), before, "entry {index}");
     }
@@ -566,5 +570,107 @@ fn collection_date_filters_read_document_times_in_the_local_zone() {
             });
             assert_eq!(matched, expected, "{tz} {updated} {method} {value}");
         }
+    }
+}
+
+#[test]
+fn collection_editor_lists_build_again_only_when_a_revision_that_they_read_changes() {
+    use affine_client::WorkspaceSession;
+    use affine_store::directory::DocMode;
+
+    use super::EditorView;
+    use crate::doc_store::DesktopDocStore;
+
+    let mut store = DesktopDocStore::seed_showcase("2026-12-03");
+    let now = 1_900_000_000_000;
+    let memo = store.create_doc("Cache memo", DocMode::Page, None, now);
+    let state = store
+        .create_custom_property(&memo, "Review state", "text")
+        .expect("property");
+    // A saved collection that filters by the property keeps the property tables current.
+    assert!(store.create_collection("Review"));
+    let mut record = store
+        .collections
+        .iter()
+        .find(|collection| collection.name == "Review")
+        .and_then(|collection| store.collection_record(&collection.id))
+        .expect("collection");
+    record.filters = vec![CollectionFilter {
+        kind: "property".into(),
+        key: state.clone(),
+        method: "is".into(),
+        value: Some("ready".into()),
+    }];
+    assert!(store.update_collection(record.clone()));
+
+    let mut view = EditorView::default();
+    let mut today = "2026-12-03".to_owned();
+    let mut search = String::new();
+    type Edit = fn(&mut DesktopDocStore, &mut WorkspaceCollection, &mut String, &mut String);
+    // (step, edit, list builds, the filters match the memo)
+    let steps: [(&str, Edit, u64, bool); 7] = [
+        ("first frame", |_, _, _, _| {}, 2, false),
+        ("warm frame", |_, _, _, _| {}, 0, false),
+        (
+            "draft filter",
+            |_, record, _, _| record.filters.push(filter("title", "match", Some("Cache"))),
+            1,
+            false,
+        ),
+        (
+            "search",
+            |_, _, _, search| *search = "cache".into(),
+            1,
+            false,
+        ),
+        (
+            "rename",
+            |store, _, _, _| {
+                let memo = store.visible_docs()[0].id.clone();
+                assert!(store.rename_doc(&memo, "Cache memo 2", 1_900_000_000_001));
+            },
+            2,
+            false,
+        ),
+        (
+            "table write without a store command",
+            |store, record, _, _| {
+                let memo = store.visible_docs()[0].id.clone();
+                let written = WorkspaceSession::set_custom_property_value_in(
+                    store.directory.db_mut(),
+                    &memo,
+                    &record.filters[0].key,
+                    "ready",
+                )
+                .expect("write");
+                assert!(written.is_some());
+            },
+            2,
+            true,
+        ),
+        (
+            "local date",
+            |_, _, today, _| *today = "2026-12-04".into(),
+            1,
+            true,
+        ),
+    ];
+    for (step, edit, builds, matched) in steps {
+        edit(&mut store, &mut record, &mut today, &mut search);
+        let before = view.builds;
+        let filtered = view.rules_match(&store, &record, &today);
+        let pages = view.page_match(&store, &search);
+        assert_eq!(view.builds - before, builds, "{step}");
+        assert_eq!(filtered.contains(&memo), matched, "{step}");
+        assert_eq!(
+            &*filtered,
+            store.filtered_doc_ids(&record).as_slice(),
+            "{step}"
+        );
+        assert_eq!(
+            &*pages,
+            super::pages_mode::page_doc_ids(&store, &search).as_slice(),
+            "{step}"
+        );
     }
 }

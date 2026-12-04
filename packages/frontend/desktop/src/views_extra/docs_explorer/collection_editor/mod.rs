@@ -8,7 +8,10 @@ mod rules_mode;
 #[cfg(test)]
 mod tests;
 
-use affine_client::domain::LocalCalendar;
+use std::rc::Rc;
+
+use affine_client::domain::{CollectionRule, LocalCalendar};
+use affine_store::workspace_db::{CollectionFilter, WorkspaceCollection};
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
     AnyElement, App, Context, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -33,8 +36,12 @@ use crate::{
 const MAX_WIDTH: f32 = 944.0;
 /// The height of one document row (`DocListItemComponent`).
 const ROW_HEIGHT: f32 = 42.0;
-/// The height of the bars above and below the content: 20 px padding around a 24 px line.
+/// The height of the bar above the content: 20 px padding around a 24 px line, and the
+/// border.
 const BAR_HEIGHT: f32 = 65.0;
+/// The height of the bar below the content (`rulesBottom` and the `SelectorLayout` footer):
+/// 20 px padding around a 28 px button, and the border.
+const FOOTER_HEIGHT: f32 = 69.0;
 /// The height of the row that holds the mode switch: `16px 16px 8px` padding around it.
 const TAB_ROW_HEIGHT: f32 = 56.0;
 
@@ -88,6 +95,102 @@ struct EditorView {
     menu_scroll: f32,
     list_scroll: f32,
     preview_scroll: f32,
+    rules_match: Option<RulesMatch>,
+    page_match: Option<PageMatch>,
+    /// Counts the builds of the two document lists.
+    builds: u64,
+}
+
+/// The revisions that the document lists of the dialog depend on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListRevision {
+    workspace: usize,
+    meta_rev: u64,
+    properties: Option<(usize, bool, Option<u64>, Option<u64>)>,
+}
+
+impl ListRevision {
+    fn of(store: &DesktopDocStore) -> Self {
+        // The views read the custom property tables again when a saved collection filters by
+        // a custom property, so that the key below is current.
+        store.views();
+        Self {
+            workspace: store.active_workspace_idx,
+            meta_rev: store.derived.meta_rev,
+            properties: store.properties_cache_key(),
+        }
+    }
+}
+
+/// The documents that the filters of the draft match.
+struct RulesMatch {
+    revision: ListRevision,
+    today: String,
+    filters: Vec<CollectionFilter>,
+    ids: Rc<[String]>,
+}
+
+/// The documents that the search of `Docs` mode finds.
+struct PageMatch {
+    revision: ListRevision,
+    search: String,
+    ids: Rc<[String]>,
+}
+
+impl EditorView {
+    /// The documents that `filters` match, built again only when the filters, the local
+    /// date, the metadata, or the custom property tables change.
+    fn rules_match(
+        &mut self,
+        store: &DesktopDocStore,
+        record: &WorkspaceCollection,
+        today: &str,
+    ) -> Rc<[String]> {
+        let revision = ListRevision::of(store);
+        // The views keep the property tables current only for saved property filters. A draft
+        // property filter without one reads the tables on each build.
+        let tables_current = !record.filters.iter().any(|f| f.kind == "property")
+            || store.collections.iter().flat_map(|c| &c.rules).any(|rule| {
+                matches!(rule, CollectionRule::Filter(rule) if rule.params().kind == "property")
+            });
+        if let Some(cached) = &self.rules_match
+            && tables_current
+            && cached.revision == revision
+            && cached.today == today
+            && cached.filters == record.filters
+        {
+            return Rc::clone(&cached.ids);
+        }
+        let ids: Rc<[String]> = store.filtered_doc_ids(record).into();
+        self.builds += 1;
+        self.rules_match = Some(RulesMatch {
+            revision: ListRevision::of(store),
+            today: today.to_owned(),
+            filters: record.filters.clone(),
+            ids: Rc::clone(&ids),
+        });
+        ids
+    }
+
+    /// The documents of `Docs` mode for `search`, built again only when the search or the
+    /// metadata changes.
+    fn page_match(&mut self, store: &DesktopDocStore, search: &str) -> Rc<[String]> {
+        let revision = ListRevision::of(store);
+        if let Some(cached) = &self.page_match
+            && cached.revision == revision
+            && cached.search == search
+        {
+            return Rc::clone(&cached.ids);
+        }
+        let ids: Rc<[String]> = pages_mode::page_doc_ids(store, search).into();
+        self.builds += 1;
+        self.page_match = Some(PageMatch {
+            revision,
+            search: search.to_owned(),
+            ids: Rc::clone(&ids),
+        });
+        ids
+    }
 }
 
 /// Everything that the parts of the dialog read and change.
@@ -219,22 +322,33 @@ impl DesktopShellView {
         let height = f32::from(viewport.height) * 0.8;
         let store = &self.state.store;
         let (body, menu) = if editor.rules {
-            rules_mode::render(editor, store, &ecx, (width, height), window, cx)
+            let filtered = if editor.value.filters.is_empty() {
+                Rc::from([])
+            } else {
+                let today = &self.state.today_date;
+                ecx.view
+                    .update(cx, |view, _| view.rules_match(store, &editor.value, today))
+            };
+            rules_mode::render(editor, store, &filtered, &ecx, (width, height), window, cx)
         } else {
+            let ids = ecx
+                .view
+                .update(cx, |view, _| view.page_match(store, &editor.search));
             (
-                pages_mode::render(editor, store, &ecx, height, window, cx),
+                pages_mode::render(editor, store, &ids, &ecx, height, window, cx),
                 None,
             )
         };
         let keys = {
             let ecx = ecx.clone();
             // Other keys go on to the text input of the focused field. The workbench ignores
-            // keys while the dialog is open.
+            // keys while the dialog is open. As the persistent web modal, `Escape` closes only
+            // an open menu: only `Cancel` and `Save` close the dialog.
             move |event: &ui::KeyDownEvent, window: &mut Window, app: &mut App| {
                 let menu = ecx.view.read(app).menu.is_some();
                 match event.keystroke.key.as_str() {
                     "escape" if menu => ecx.set_menu(app, None),
-                    "escape" => ecx.cancel(app),
+                    "escape" => {}
                     "down" if menu => filter_menu::move_highlight(&ecx, 1, window, app),
                     "up" if menu => filter_menu::move_highlight(&ecx, -1, window, app),
                     "enter" | "space" if menu => {
@@ -266,7 +380,6 @@ impl DesktopShellView {
             ))
             .child(body)
             .children(menu);
-        let dismiss = ecx.clone();
         let layer = div()
             .id("desktop.collection_editor.layer")
             .track_focus(focus)
@@ -289,8 +402,7 @@ impl DesktopShellView {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .bg(palette.scrim)
-                    .on_click(move |_, _, app| dismiss.cancel(app)),
+                    .bg(palette.scrim),
             )
             .child(card);
         Some(
@@ -453,16 +565,15 @@ fn doc_row(
         )
 }
 
-/// A list of `heights.len()` rows in `height` pixels that mounts only the rows in view.
+/// The rows of `list` in `height` pixels. Only the rows in view mount.
 fn virtual_rows(
     id: &'static str,
-    heights: Vec<f32>,
+    list: VirtualList,
     height: f32,
     (view, preview): (&Entity<EditorView>, bool),
     app: &App,
     mut row: impl FnMut(usize) -> AnyElement,
 ) -> ui::Stateful<ui::Div> {
-    let list = VirtualList::variable(heights);
     let max_scroll = (list.total_height() - height).max(0.0);
     let stored = if preview {
         view.read(app).preview_scroll

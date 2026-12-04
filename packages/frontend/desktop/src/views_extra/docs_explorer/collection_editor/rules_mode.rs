@@ -5,41 +5,30 @@ use ui::{
     AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, svg,
 };
+use ui_kit::VirtualList;
 use ui_tokens::icons;
 
 use super::{
-    BAR_HEIGHT, EditorCx, ROW_HEIGHT, TAB_ROW_HEIGHT, action_buttons, doc_row, empty_state,
-    filter_bar, filter_menu, mode_switch, virtual_rows,
+    BAR_HEIGHT, EditorCx, FOOTER_HEIGHT, ROW_HEIGHT, TAB_ROW_HEIGHT, action_buttons, doc_row,
+    empty_state, filter_bar, filter_menu, mode_switch, virtual_rows,
 };
 use super::{button, button_with_fill};
 use crate::{DesktopFlexExt as _, doc_store::DesktopDocStore, state::CollectionEditor};
 
 /// The height of the empty state in the preview (`RulesEmpty`).
 const EMPTY_HEIGHT: f32 = 300.0;
-/// The height of the `Selected docs` header in the preview.
-const GROUP_HEIGHT: f32 = 42.0;
-
-enum PreviewRow<'a> {
-    Doc(&'a str),
-    Empty,
-    AllowListHeader,
-}
 
 /// Returns the dialog body and the open menu.
 pub(super) fn render(
     editor: &CollectionEditor,
     store: &DesktopDocStore,
+    filtered: &[String],
     ecx: &EditorCx,
     (width, height): (f32, f32),
     window: &mut Window,
     app: &mut App,
 ) -> (Div, Option<AnyElement>) {
     let palette = ecx.palette;
-    let filtered = if editor.value.filters.is_empty() {
-        Vec::new()
-    } else {
-        store.filtered_doc_ids(&editor.value)
-    };
     let viewport = f32::from(window.viewport_size().height);
     let menu = ecx.view.read(app).menu.and_then(|(menu, position)| {
         filter_menu::render(menu, editor, store, ecx, viewport, app).map(|panel| {
@@ -109,7 +98,7 @@ pub(super) fn render(
                 .child(filter_bar::render(editor, store, ecx, window, app))
                 .child(allow_list(editor, store, ecx)),
         ));
-    let body_height = (height - 2.0 * BAR_HEIGHT).max(0.0);
+    let body_height = (height - BAR_HEIGHT - FOOTER_HEIGHT).max(0.0);
     let mut columns = div()
         .flex()
         .flex_1()
@@ -125,7 +114,7 @@ pub(super) fn render(
                 .w(px(width * 2.0 / 3.0))
                 .border_l_1()
                 .border_color(palette.border)
-                .child(preview(editor, store, &filtered, ecx, body_height, app)),
+                .child(preview(editor, store, filtered, ecx, body_height, app)),
         );
     }
     let toggle_preview = ecx.clone();
@@ -137,8 +126,7 @@ pub(super) fn render(
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .min_h(px(BAR_HEIGHT))
-        .py(px(16.0))
+        .py(px(20.0))
         .px(px(24.0))
         .border_t_1()
         .border_color(palette.border)
@@ -358,7 +346,8 @@ fn allow_list(editor: &CollectionEditor, store: &DesktopDocStore, ecx: &EditorCx
     section.child(chips)
 }
 
-/// The documents that the filters match, then the `Selected docs` group.
+/// The documents that the filters match, or the empty state, then the `Selected docs` header
+/// and the allowed documents. The header has the height of a document row.
 fn preview(
     editor: &CollectionEditor,
     store: &DesktopDocStore,
@@ -368,38 +357,59 @@ fn preview(
     app: &App,
 ) -> ui::Stateful<Div> {
     let palette = ecx.palette;
-    let mut rows: Vec<PreviewRow> = if filtered.is_empty() {
-        vec![PreviewRow::Empty]
+    let allowed = &editor.value.allow_list;
+    let (list, head) = if filtered.is_empty() {
+        let mut heights = vec![ROW_HEIGHT; allowed.len() + 2];
+        heights[0] = EMPTY_HEIGHT;
+        (VirtualList::variable(heights), 1)
     } else {
-        filtered.iter().map(|id| PreviewRow::Doc(id)).collect()
+        let head = filtered.len();
+        (
+            VirtualList::fixed(head + 1 + allowed.len(), ROW_HEIGHT),
+            head,
+        )
     };
-    rows.push(PreviewRow::AllowListHeader);
-    rows.extend(editor.value.allow_list.iter().map(|id| PreviewRow::Doc(id)));
-    let heights = rows
-        .iter()
-        .map(|row| match row {
-            PreviewRow::Doc(_) => ROW_HEIGHT,
-            PreviewRow::Empty => EMPTY_HEIGHT,
-            PreviewRow::AllowListHeader => GROUP_HEIGHT,
-        })
-        .collect();
     let no_rules = editor.value.filters.is_empty();
+    let doc = |id: &str| {
+        store.get_doc(id).map_or_else(
+            || div().h(px(ROW_HEIGHT)).into_any_element(),
+            |entry| {
+                doc_row(&entry.meta, None, palette)
+                    .mx(px(12.0))
+                    .into_any_element()
+            },
+        )
+    };
     virtual_rows(
         "desktop.collection_editor.preview_list",
-        heights,
+        list,
         height,
         (&ecx.view, true),
         app,
-        |index| match rows[index] {
-            PreviewRow::Doc(id) => store.get_doc(id).map_or_else(
-                || div().h(px(ROW_HEIGHT)).into_any_element(),
-                |entry| {
-                    doc_row(&entry.meta, None, palette)
-                        .mx(px(12.0))
-                        .into_any_element()
-                },
-            ),
-            PreviewRow::Empty => div()
+        |index| {
+            if index > head {
+                return doc(&allowed[index - head - 1]);
+            }
+            if index == head {
+                return div()
+                    .flex()
+                    .items_center()
+                    .h(px(ROW_HEIGHT))
+                    .mx(px(12.0))
+                    .px(px(8.0))
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .text_size(px(14.0))
+                    .line_height(px(22.0))
+                    .text_color(palette.text_secondary)
+                    .child("Selected docs")
+                    .into_any_element();
+            }
+            if !filtered.is_empty() {
+                return doc(&filtered[index]);
+            }
+            div()
                 .flex()
                 .h(px(EMPTY_HEIGHT))
                 .child(if no_rules {
@@ -421,21 +431,7 @@ fn preview(
                         palette,
                     )
                 })
-                .into_any_element(),
-            PreviewRow::AllowListHeader => div()
-                .flex()
-                .items_center()
-                .h(px(GROUP_HEIGHT))
-                .mx(px(12.0))
-                .px(px(8.0))
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(palette.border)
-                .text_size(px(14.0))
-                .line_height(px(22.0))
-                .text_color(palette.text_secondary)
-                .child("Selected docs")
-                .into_any_element(),
+                .into_any_element()
         },
     )
 }

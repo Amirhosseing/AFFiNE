@@ -474,10 +474,13 @@ mod tests {
         assert!(!shell.contains("desktop.list.doc.doc-sync"));
         assert!(shell.contains("desktop.explorer.pinned.edit"));
 
-        // Edit button opens CollectionEditor for the active pinned collection.
+        // Edit button opens CollectionEditor for the active pinned collection. Escape keeps
+        // it open, and Cancel closes it.
         shell.click("desktop.explorer.pinned.edit");
         assert!(shell.contains("desktop.collection_editor"));
         shell.key("escape");
+        assert!(shell.contains("desktop.collection_editor"));
+        shell.click("desktop.collection_editor.cancel");
         assert!(!shell.contains("desktop.collection_editor"));
 
         // Deleting the active pinned collection cleans it up automatically and returns to `All`.

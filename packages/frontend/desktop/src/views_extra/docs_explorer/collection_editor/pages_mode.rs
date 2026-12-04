@@ -4,11 +4,12 @@ use ui::{
     App, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
+use ui_kit::VirtualList;
 
 use super::button;
 use super::{
-    BAR_HEIGHT, EditorCx, ROW_HEIGHT, TAB_ROW_HEIGHT, action_buttons, doc_row, empty_state,
-    mode_switch, virtual_rows,
+    BAR_HEIGHT, EditorCx, FOOTER_HEIGHT, ROW_HEIGHT, TAB_ROW_HEIGHT, action_buttons, doc_row,
+    empty_state, mode_switch, virtual_rows,
 };
 use crate::{DesktopFlexExt as _, doc_store::DesktopDocStore, state::CollectionEditor};
 
@@ -27,6 +28,7 @@ pub(super) fn page_doc_ids(store: &DesktopDocStore, search: &str) -> Vec<String>
 pub(super) fn render(
     editor: &CollectionEditor,
     store: &DesktopDocStore,
+    ids: &[String],
     ecx: &EditorCx,
     height: f32,
     window: &mut Window,
@@ -42,17 +44,16 @@ pub(super) fn render(
         app,
         |editor, text| editor.search = text.to_owned(),
     );
-    let ids = page_doc_ids(store, &editor.search);
-    let list_height = (height - 2.0 * BAR_HEIGHT - TAB_ROW_HEIGHT).max(0.0);
+    let list_height = (height - BAR_HEIGHT - FOOTER_HEIGHT - TAB_ROW_HEIGHT).max(0.0);
     let list = if ids.is_empty() {
         let tip = (!editor.search.trim().is_empty())
             .then(|| format!("No doc titles contain {}", editor.search.trim()));
         empty_state("desktop.collection_editor.empty", "Empty", tip, palette).into_any_element()
     } else {
-        let selected = editor.value.allow_list.clone();
+        let selected = &editor.value.allow_list;
         virtual_rows(
             "desktop.collection_editor.list",
-            vec![ROW_HEIGHT; ids.len()],
+            VirtualList::fixed(ids.len(), ROW_HEIGHT),
             list_height,
             (&ecx.view, false),
             app,
@@ -121,8 +122,7 @@ pub(super) fn render(
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .min_h(px(BAR_HEIGHT))
-                .py(px(16.0))
+                .py(px(20.0))
                 .px(px(24.0))
                 .border_t_1()
                 .border_color(palette.border)
