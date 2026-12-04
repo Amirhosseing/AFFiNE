@@ -730,7 +730,7 @@ jobs:
         if: needs.changes.outputs.desktop-leaf-only != 'true'
         run: |
           mkdir -p artifacts
-          cargo build --locked --profile test -p playground --features harness --bin bs-harness
+          cargo build --locked --profile test -p affine-desktop -p playground --features playground/harness --bin bs-harness
           ./target/debug/bs-harness render \
             --out artifacts/macos-run1.png \
             --snapshot artifacts/macos-run1.json \
@@ -748,6 +748,7 @@ jobs:
           echo "Run 1 SHA256: $sha1"
           echo "Run 2 SHA256: $sha2"
           test "$sha1" = "$sha2"
+          cmp artifacts/macos-run1.json artifacts/macos-run2.json
           ./target/debug/bs-harness audit --snapshot artifacts/macos-run1.json
 
       - name: Upload macOS headless artifacts
