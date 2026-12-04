@@ -365,6 +365,7 @@ impl RenderOnce for QuickSearchModal {
                     .absolute()
                     .inset_0()
                     .occlude()
+                    .bg(palette.scrim)
                     .on_click(move |_, window, app| {
                         shell.update(app, |shell, cx| shell.dismiss_modal(window, cx));
                     }),
@@ -381,7 +382,7 @@ impl RenderOnce for QuickSearchModal {
                     .bg(panel)
                     .border_1()
                     .border_color(palette.border)
-                    .shadow(crate::theme_shadow(mode, "--affine-cmd-shadow"))
+                    .shadow(crate::theme_shadow(mode, "--affine-popover-shadow"))
                     .font_family(FONT_SANS)
                     .child(input)
                     .child(
@@ -408,6 +409,7 @@ impl RenderOnce for QuickSearchModal {
                                     .absolute()
                                     .top(px(-scroll_y))
                                     .w_full()
+                                    .pr(px(8.0))
                                     .flex()
                                     .flex_col()
                                     .child(div().h(px(before)).flex_shrink(0.0))
@@ -899,7 +901,7 @@ mod tests {
                         assert_eq!(rows.len(), expected_count, "{delta}");
                         assert!(rows.iter().all(|(_, row)| {
                             row.bounds.x == modal.x + 6.0
-                                && row.bounds.width == 628.0
+                                && row.bounds.width == 620.0
                                 && row.bounds.height == 44.0
                         }));
                         if let Some(first_tag) = first_tag {
@@ -1046,6 +1048,128 @@ mod tests {
             if peek {
                 key(&window, "escape");
             }
+        }
+    }
+
+    #[test]
+    fn quick_search_backdrop_scrim_popover_shadow_and_scrollbar_clearance() {
+        use ui::Background;
+
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let (app, handle, window) = open_test_shell(theme);
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| shell.open_search(window, cx))
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, _| {
+                        let state = shell.state();
+                        let qs = &state.quick_search;
+                        let items = qs.items_with_split(&state.store, &state.split);
+                        let ends = row_ends(&items);
+                        let content_height = ends.last().copied().unwrap_or(0.0);
+                        let visible_height = list_height(&ends, content_height, 1280.0, 800.0, 422.0);
+                        assert!(content_height > visible_height);
+
+                        let palette = crate::palette_for(theme);
+                        let snapshot = window.frame_snapshot();
+                        let backdrop = snapshot.elements["desktop.qs.backdrop"].bounds;
+                        let modal = snapshot.elements["desktop.qs.modal"].bounds;
+                        let scene = window.rendered_scene();
+
+                        let scrim = Background::from(palette.scrim);
+                        let backdrop_bounds = Bounds::new(
+                            point(px(backdrop.x), px(backdrop.y)),
+                            size(px(backdrop.width), px(backdrop.height)),
+                        )
+                        .scale(1.0);
+                        assert!(
+                            scene
+                                .quads
+                                .iter()
+                                .any(|q| q.bounds == backdrop_bounds && q.background == scrim),
+                            "{theme:?}: desktop.qs.backdrop must paint palette.scrim"
+                        );
+
+                        let expected_shadows: Vec<ui::BoxShadow> =
+                            crate::theme_shadow(theme, "--affine-popover-shadow");
+                        let expected_blur = f32::from(expected_shadows[0].blur_radius);
+                        assert!(
+                            scene
+                                .shadows
+                                .iter()
+                                .any(|s| (s.blur_radius.as_f32() - expected_blur).abs() < 0.01),
+                            "{theme:?}: modal must use --affine-popover-shadow"
+                        );
+                        assert!(
+                            scene.shadows.iter().all(|s| s.blur_radius.as_f32() < 60.0),
+                            "{theme:?}: modal must not use 80px --affine-cmd-shadow halo"
+                        );
+
+                        let scrollbar_color = Background::from(palette.border_strong);
+                        let scrollbar_x = modal.x + modal.width - 10.0;
+                        assert!(
+                            scene.quads.iter().any(|q| {
+                                q.background == scrollbar_color
+                                    && (q.bounds.size.width.as_f32() - 4.0).abs() < 0.01
+                                    && (q.bounds.origin.x.as_f32() - scrollbar_x).abs() < 0.5
+                            }),
+                            "{theme:?}: expected 4px scrollbar at x={scrollbar_x}"
+                        );
+
+                        let doc_rows: Vec<_> = snapshot
+                            .elements
+                            .iter()
+                            .filter(|(id, _)| id.starts_with("desktop.qs.doc."))
+                            .collect();
+                        assert!(!doc_rows.is_empty());
+                        for (id, el) in doc_rows {
+                            let row_right = el.bounds.x + el.bounds.width;
+                            assert!(
+                                row_right <= scrollbar_x - 4.0,
+                                "{theme:?}: row {id} right={row_right} must clear scrollbar_x={scrollbar_x}"
+                            );
+                            // Timestamp sits inside the row's 12px right padding.
+                            assert!(
+                                scrollbar_x - (row_right - 12.0) >= 8.0,
+                                "{theme:?}: timestamp in {id} must keep >= 8px clearance from scrollbar"
+                            );
+                        }
+                    })
+                    .expect("desktop view");
+            });
+        }
+    }
+
+    #[test]
+    fn quick_search_saves_evidence_when_requested() {
+        let Some(dir) = std::env::var_os("AFFINE_34E1_EVIDENCE_DIR") else {
+            return;
+        };
+        let phase = std::env::var("AFFINE_34E1_EVIDENCE_PHASE").unwrap_or_else(|_| "after".into());
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create evidence dir");
+        for (theme, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            let (app, handle, window) = open_test_shell(theme);
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        shell.open_search(window, cx);
+                    })
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            let image = app.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| window.render_to_image().expect("render"))
+                    .expect("desktop view")
+            });
+            image
+                .save(dir.join(format!("{phase}-qs-{tag}.png")))
+                .expect("save quick search evidence");
         }
     }
 }

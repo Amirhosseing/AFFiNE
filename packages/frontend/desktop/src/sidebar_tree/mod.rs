@@ -25,7 +25,7 @@ use rows::render_row;
 
 const ROW_GAP: f32 = 2.0;
 const OVERSCAN_PX: f32 = 240.0;
-const TREE_BOTTOM: f32 = 12.0;
+const TREE_BOTTOM: f32 = 8.0;
 pub(super) const SPLIT_BREAKPOINT: ui::Pixels = px(640.0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +143,7 @@ pub(super) fn open_sidebar_route(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SidebarRow {
     Trash,
+    Import,
     Empty(&'static str, usize),
     EmptySection(SidebarSection),
     Section(SidebarSection),
@@ -229,6 +230,7 @@ impl SidebarRowKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowRef {
     Trash,
+    Import,
     Empty(&'static str, u16),
     EmptySection(SidebarSection),
     Section(SidebarSection),
@@ -541,7 +543,10 @@ fn build_row_refs_with_lookup(
                     }
                 }
             }
-            SidebarSection::Others => rows.push(RowRef::Trash),
+            SidebarSection::Others => {
+                rows.push(RowRef::Trash);
+                rows.push(RowRef::Import);
+            }
         }
         if start == rows.len() {
             rows.push(RowRef::EmptySection(section));
@@ -639,6 +644,7 @@ fn materialize_row(
 ) -> Option<SidebarRow> {
     match row_ref {
         RowRef::Trash => Some(SidebarRow::Trash),
+        RowRef::Import => Some(SidebarRow::Import),
         RowRef::EmptySection(section) => Some(SidebarRow::EmptySection(*section)),
         RowRef::Empty(msg, depth) => Some(SidebarRow::Empty(msg, usize::from(*depth))),
         RowRef::Section(section) => Some(SidebarRow::Section(*section)),
@@ -744,6 +750,7 @@ pub(crate) fn render_tree_rows(
         .flex_col()
         .w_full()
         .gap(px(ROW_GAP))
+        .pb(px(TREE_BOTTOM))
         .flex_1()
         .min_h_0();
     // The flex gap after each spacer is part of the extent of the rows it stands in for.

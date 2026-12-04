@@ -26,7 +26,7 @@ pub(crate) use controls::Popup;
 pub(crate) use tree_menu::{TreeMenu, TreeTarget, add_doc_or_folder};
 
 const TREE_TOP: f32 = 146.0;
-const FOOTER_HEIGHT: f32 = 42.0;
+const FOOTER_HEIGHT: f32 = 39.0;
 const DRAWER_BREAKPOINT: f32 = 700.0;
 #[cfg(target_arch = "wasm32")]
 const SHOW_LINKED_DOC_KEY: &str = "affine.desktop.showLinkedDocInSidebar";
@@ -178,7 +178,7 @@ pub(crate) fn render_sidebar(
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
 ) -> impl IntoElement + use<> {
-    let tree_height = (viewport_height - TREE_TOP - FOOTER_HEIGHT).max(0.0);
+    let tree_height = (viewport_height - TREE_TOP - FOOTER_HEIGHT - 1.0).max(0.0);
     let tree = render_tree_rows(rows, sidebar, store, active_route, tree_height, palette, cx);
     let journal_selected = match active_route {
         DesktopRoute::Journals => true,
@@ -220,8 +220,11 @@ pub(crate) fn render_sidebar(
         .min_h_0()
         .px(px(8.0))
         .overflow_hidden()
-        .when(scroll > 0.0, |el| {
-            el.border_t_1().border_color(palette.border)
+        .border_t_1()
+        .border_color(if scroll > 0.0 {
+            palette.border
+        } else {
+            ui::transparent_black()
         })
         .on_scroll(cx.listener(|this, event: &ui::ScrollEvent, _, cx| {
             let dy: f32 = event.delta.pixel_delta(px(20.0)).y.into();
@@ -257,6 +260,14 @@ pub(crate) fn render_sidebar(
         this.state.sidebar.dismiss_popups();
         this.open_settings(window, cx);
     }));
+    let footer = div()
+        .h(px(FOOTER_HEIGHT))
+        .flex_shrink(0.0)
+        .border_t_1()
+        .border_color(palette.border)
+        .px(px(6.0))
+        .py(px(4.0))
+        .child(footer);
     let panel = div()
         .id("desktop.sidebar")
         .snapshot("desktop.sidebar", Some("desktop.shell.root"))
@@ -272,7 +283,7 @@ pub(crate) fn render_sidebar(
         .flex_col()
         .child(header)
         .child(body)
-        .child(footer.h(px(FOOTER_HEIGHT)).flex_shrink(0.0).mx(px(6.0)))
+        .child(footer)
         .children(tree_popup(sidebar, store.is_readonly_sqlite(), palette, cx));
     ViewElement::new(SidebarPanel { width, panel })
 }

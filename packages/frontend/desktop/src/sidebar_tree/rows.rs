@@ -50,6 +50,22 @@ pub(super) fn render_row(
             cx,
         )
         .into_any_element(),
+        SidebarRow::Import => nav_row(
+            "desktop.sidebar.import",
+            ui_tokens::icons::IMPORT.svg.as_bytes(),
+            "Import",
+            false,
+            palette,
+        )
+        .snapshot(
+            ui::snap_id!("desktop.sidebar.import"),
+            Some("desktop.sidebar"),
+        )
+        .when(presentation.readonly, |el| el.opacity(0.3))
+        .when(!presentation.readonly, |el| {
+            el.on_click(cx.listener(|this, _, window, cx| this.show_doc_import(window, cx)))
+        })
+        .into_any_element(),
         SidebarRow::Section(section) => presentation.section(*section).into_any_element(),
         SidebarRow::Empty(message, depth) => {
             let theme = presentation.theme();
