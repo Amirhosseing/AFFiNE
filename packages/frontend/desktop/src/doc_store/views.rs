@@ -7,16 +7,22 @@
 use std::{
     cell::{Cell, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use affine_client::{FolderForest, FolderForestState, SearchDocument, SearchHit};
+use affine_client::{
+    FolderForest, FolderForestState, SearchDocument, SearchHit,
+    domain::{CompiledCollection, FilterScope},
+};
 
 use affine_store::workspace_db::WorkspaceTag;
 use blocksuite_editor::match_exact_substring_utf16;
 use ui_tokens::ThemeTokens;
 
-use super::{DesktopDocMeta, DesktopDocStore, navigation::resolve_tag_color};
+use super::{
+    DesktopDocMeta, DesktopDocStore,
+    navigation::{created_dates, resolve_tag_color},
+};
 
 /// Most recent distinct Quick Search queries kept per revision.
 const SEARCH_RESULT_SLOTS: usize = 16;
@@ -144,6 +150,8 @@ pub(crate) struct DocViews {
     /// Matching visible document count of each collection, in `DesktopDocStore::collections` order.
     pub(crate) collection_counts: Vec<usize>,
     pub(crate) folders: SidebarFolderTree,
+    filter_scope: OnceLock<Arc<FilterScope>>,
+    dated_filter_scope: Mutex<Option<(u64, Arc<FilterScope>)>>,
 }
 
 #[derive(Debug)]
@@ -245,10 +253,17 @@ impl DocViews {
         journals.sort_by(|a, b| b.journal_date.cmp(&a.journal_date).then(a.id.cmp(&b.id)));
 
         let tags = visible_tags(store, &visible);
+        let mut scratch = String::new();
         let collection_counts = store
             .collections
             .iter()
-            .map(|c| visible.iter().filter(|d| c.matches(d)).count())
+            .map(|collection| {
+                let compiled = CompiledCollection::new(&collection.rules);
+                visible
+                    .iter()
+                    .filter(|doc| compiled.matches(&doc.collection_facts(), &mut scratch))
+                    .count()
+            })
             .collect();
         Self {
             folders: SidebarFolderTree::build(store.folder_forest().as_deref(), store),
@@ -258,7 +273,36 @@ impl DocViews {
             journals: ids(journals),
             tags,
             collection_counts,
+            filter_scope: OnceLock::new(),
+            dated_filter_scope: Mutex::new(None),
         }
+    }
+
+    pub(super) fn filter_scope(
+        &self,
+        store: &DesktopDocStore,
+        by_created: bool,
+    ) -> Arc<FilterScope> {
+        if !by_created {
+            return Arc::clone(
+                self.filter_scope
+                    .get_or_init(|| store.filter_scope(BTreeMap::new())),
+            );
+        }
+        let root = store.directory.db().root();
+        let revision = root.revision();
+        let mut cached = self
+            .dated_filter_scope
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cached_revision, scope)) = cached.as_ref()
+            && *cached_revision == revision
+        {
+            return Arc::clone(scope);
+        }
+        let scope = store.filter_scope(created_dates(root));
+        *cached = Some((revision, Arc::clone(&scope)));
+        scope
     }
 
     pub(crate) fn tag(&self, id: &str) -> Option<&VisibleTag> {

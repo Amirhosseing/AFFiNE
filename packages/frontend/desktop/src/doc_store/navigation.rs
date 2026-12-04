@@ -6,7 +6,8 @@ use std::{
 };
 
 use affine_client::domain::{
-    CivilDate, CollectionRule, FilterParams, FilterRule, FilterScope, LocalCalendar,
+    CivilDate, CollectionRule, CompiledFilter, DocFacts, FilterParams, FilterRule, FilterScope,
+    LocalCalendar, filters_match,
 };
 use affine_store::{
     StoreResult,
@@ -17,7 +18,7 @@ use affine_store::{
 use blocksuite_playground_doc::try_random_client_id;
 use ui_tokens::{LIGHT_THEME, ThemeTokens};
 
-use super::{DesktopCollection, DesktopDocStore, stored_ms};
+use super::{DesktopCollection, DesktopDocMeta, DesktopDocStore, PageWidth, stored_ms};
 
 #[derive(Default)]
 pub(super) struct NavigationProjection {
@@ -53,7 +54,7 @@ impl NavigationSnapshot {
     }
 }
 
-fn created_dates(root: &WorkspaceRootDoc) -> BTreeMap<String, i64> {
+pub(super) fn created_dates(root: &WorkspaceRootDoc) -> BTreeMap<String, i64> {
     root.list_pages()
         .unwrap_or_default()
         .into_iter()
@@ -122,7 +123,7 @@ impl DesktopDocStore {
         self.touch_meta();
     }
 
-    fn filter_scope(&self, created: BTreeMap<String, i64>) -> Arc<FilterScope> {
+    pub(super) fn filter_scope(&self, created: BTreeMap<String, i64>) -> Arc<FilterScope> {
         let tags = self
             .derived
             .navigation
@@ -139,26 +140,47 @@ impl DesktopDocStore {
     /// The documents that the filters of `record` match, without its allow list, in the
     /// order of the document list.
     pub(crate) fn filtered_doc_ids(&self, record: &WorkspaceCollection) -> Vec<String> {
-        let by_created = record
+        if record.filters.is_empty() {
+            return Vec::new();
+        }
+        let views = self.views();
+        let scope = views.filter_scope(
+            self,
+            record
+                .filters
+                .iter()
+                .any(|filter| filter.key == "createdAt"),
+        );
+        let filters: Vec<_> = record
             .filters
             .iter()
-            .any(|filter| filter.key == "createdAt");
-        let created = if by_created {
-            created_dates(self.directory.db().root())
-        } else {
-            BTreeMap::new()
-        };
-        let collection = project_collection(
-            WorkspaceCollection {
-                allow_list: Vec::new(),
-                ..record.clone()
-            },
-            &self.filter_scope(created),
-        );
-        self.visible_docs()
-            .into_iter()
-            .filter(|doc| collection.matches(doc))
-            .map(|doc| doc.id.clone())
+            .map(|filter| {
+                // Keep the seeded single-tag rule, which matches the raw tag ID.
+                single_tag(filter).map_or_else(
+                    || {
+                        CompiledFilter::new(
+                            &filter.kind,
+                            &filter.key,
+                            &filter.method,
+                            filter.value.as_deref(),
+                            &scope,
+                        )
+                    },
+                    CompiledFilter::has_tag,
+                )
+            })
+            .collect();
+        let mut scratch = String::new();
+        views
+            .visible
+            .iter()
+            .filter_map(|id| self.get_doc(id))
+            .filter(|entry| {
+                let doc = entry.meta.collection_facts();
+                !doc.trashed
+                    && filters_match(filters.iter().map(|rule| rule.matches(&doc, &mut scratch)))
+            })
+            .map(|entry| entry.meta.id.clone())
             .collect()
     }
 
@@ -363,6 +385,32 @@ pub(super) fn resolve_tag_color(color: &str, theme: &ThemeTokens) -> u32 {
         .map_or(FALLBACK_TAG_RGB, |rgba| rgba.to_u32() >> 8)
 }
 
+impl DesktopDocMeta {
+    pub(super) fn collection_facts(&self) -> DocFacts<'_> {
+        DocFacts {
+            id: &self.id,
+            title: &self.title,
+            tags: &self.tags,
+            mode: self.default_mode.as_str(),
+            page_width: self.page_width.map(PageWidth::as_wire),
+            favorite: self.is_favorite,
+            journal: self.journal_date.is_some(),
+            trashed: self.trashed,
+            created: None,
+            updated: stored_ms(self.updated_at_ms),
+        }
+    }
+}
+
+fn single_tag(filter: &CollectionFilter) -> Option<&str> {
+    let tag = filter.value.as_deref()?;
+    (filter.kind == "system"
+        && filter.key == "tags"
+        && filter.method == "include-all"
+        && !tag.contains(','))
+    .then_some(tag)
+}
+
 fn project_collection(
     collection: WorkspaceCollection,
     scope: &Arc<FilterScope>,
@@ -371,30 +419,26 @@ fn project_collection(
         .filters
         .into_iter()
         .map(|filter| {
-            // Keep the three filters that the desktop seeds as their own rules. Each one
-            // stores back to the same filter.
+            // Keep the raw tag rule and the mode rule that the desktop seeds.
             let simple = match (&*filter.kind, &*filter.key, &*filter.method, &filter.value) {
-                ("system", "tags", "include-all", Some(tag)) if !tag.contains(',') => {
-                    Some(CollectionRule::HasTag(tag.clone()))
+                ("system", "tags", "include-all", _) => {
+                    single_tag(&filter).map(|tag| CollectionRule::HasTag(tag.to_owned()))
                 }
                 ("system", "docPrimaryMode", "is", Some(mode)) => {
                     Some(CollectionRule::ModeIs(mode.clone()))
                 }
-                ("system", "title", "match", Some(title)) => {
-                    Some(CollectionRule::TitleContains(title.clone()))
-                }
                 _ => None,
             };
             simple.unwrap_or_else(|| {
-                CollectionRule::Filter(FilterRule {
-                    params: FilterParams {
+                CollectionRule::Filter(FilterRule::new(
+                    FilterParams {
                         kind: filter.kind,
                         key: filter.key,
                         method: filter.method,
                         value: filter.value,
                     },
-                    scope: Arc::clone(scope),
-                })
+                    Arc::clone(scope),
+                ))
             })
         })
         .collect();
@@ -421,7 +465,7 @@ fn store_collection(collection: &DesktopCollection) -> WorkspaceCollection {
                 continue;
             }
             CollectionRule::Filter(rule) => {
-                let params = rule.params.clone();
+                let params = rule.params().clone();
                 filters.push(CollectionFilter {
                     kind: params.kind,
                     key: params.key,
@@ -580,6 +624,40 @@ pub(super) mod tests {
                     .unwrap();
             });
         }
+    }
+
+    #[test]
+    fn creation_filter_cache_follows_root_changes_and_workspace_switches() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        store.set_calendar("2026-12-02", LocalCalendar::default());
+        let old_ms = 946_684_800_000;
+        let doc = store.create_doc("First", DocMode::Page, None, old_ms);
+        let record = WorkspaceCollection {
+            id: "test".into(),
+            name: "Test".into(),
+            allow_list: Vec::new(),
+            filters: vec![CollectionFilter {
+                kind: "system".into(),
+                key: "createdAt".into(),
+                method: "before".into(),
+                value: Some("2000-01-01".into()),
+            }],
+        };
+        assert!(store.filtered_doc_ids(&record).contains(&doc));
+        let views = store.views();
+        let scope = views.filter_scope(&store, true);
+        assert!(Arc::ptr_eq(&scope, &views.filter_scope(&store, true)));
+
+        store.directory.db_mut().delete_page(&doc).unwrap();
+        assert!(Arc::ptr_eq(&views, &store.views()));
+        assert!(!store.filtered_doc_ids(&record).contains(&doc));
+
+        let next = store.create_doc("Second", DocMode::Page, None, old_ms);
+        assert!(store.filtered_doc_ids(&record).contains(&next));
+        store.switch_workspace(1);
+        assert!(!store.filtered_doc_ids(&record).contains(&next));
+        store.switch_workspace(0);
+        assert!(store.filtered_doc_ids(&record).contains(&next));
     }
 
     #[test]
