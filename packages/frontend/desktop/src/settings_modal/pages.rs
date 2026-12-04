@@ -225,11 +225,20 @@ impl SettingsModal {
                 self.workspace_storage_sections(stacked, stops, window, app),
             ),
             Page::About => {
-                let versions = div().flex().flex_col().gap(px(25.0)).children([
-                    setting_row("AFFiNE", APP_VERSION, palette),
-                    setting_row(t.editor_version, APP_VERSION, palette),
-                    setting_row(t.desktop_build, env!("CARGO_PKG_VERSION"), palette),
-                ]);
+                let rows = [("app", "AFFiNE"), ("editor", t.editor_version)];
+                let versions =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(25.0))
+                        .children(rows.into_iter().map(|(id, name)| {
+                            setting_row(name, APP_VERSION, palette)
+                                .snapshot(
+                                    ui::snap_id!("desktop.settings.about.version.{id}"),
+                                    Some(MODAL_ID),
+                                )
+                                .snapshot_text(ui::snap_id!("{name}\n{APP_VERSION}"))
+                        }));
                 (
                     t.about_title,
                     t.about_desc,

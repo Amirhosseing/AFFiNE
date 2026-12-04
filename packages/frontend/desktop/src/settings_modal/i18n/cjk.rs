@@ -97,7 +97,6 @@ pub(super) const ZH_HANS: SettingsStrings = SettingsStrings {
     about_desc: "AFFiNE 应用版本与构建信息",
     version_section: "版本",
     editor_version: "编辑器版本",
-    desktop_build: "桌面端构建",
 };
 
 pub(super) const ZH_HANT: SettingsStrings = SettingsStrings {
@@ -190,7 +189,6 @@ pub(super) const ZH_HANT: SettingsStrings = SettingsStrings {
     about_desc: "關於 AFFiNE 的版本資訊",
     version_section: "版本",
     editor_version: "編輯器版本",
-    desktop_build: "桌面版建置",
 };
 
 pub(super) const JA: SettingsStrings = SettingsStrings {
@@ -283,7 +281,6 @@ pub(super) const JA: SettingsStrings = SettingsStrings {
     about_desc: "AFFiNE のバージョン情報",
     version_section: "バージョン",
     editor_version: "エディターバージョン",
-    desktop_build: "デスクトップビルド",
 };
 
 pub(super) const KO: SettingsStrings = SettingsStrings {
@@ -376,5 +373,4 @@ pub(super) const KO: SettingsStrings = SettingsStrings {
     about_desc: "AFFiNE 버전 및 빌드 정보",
     version_section: "버전",
     editor_version: "에디터 버전",
-    desktop_build: "데스크톱 빌드",
 };

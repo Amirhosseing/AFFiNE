@@ -103,7 +103,6 @@ pub(super) struct SettingsStrings {
     pub about_desc: &'static str,
     pub version_section: &'static str,
     pub editor_version: &'static str,
-    pub desktop_build: &'static str,
 }
 
 impl SettingsStrings {
@@ -212,7 +211,6 @@ pub(super) const EN: SettingsStrings = SettingsStrings {
     about_desc: "Information about AFFiNE",
     version_section: "Version",
     editor_version: "Editor version",
-    desktop_build: "Desktop build",
 };
 
 /// Return `true` when `language_code` maps to a complete translated table in `strings_for`.

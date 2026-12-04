@@ -90,7 +90,6 @@ pub(super) const FR: SettingsStrings = SettingsStrings {
     about_desc: "Informations sur l'application AFFiNE",
     version_section: "Version",
     editor_version: "Version de l'éditeur",
-    desktop_build: "Version bureau",
 };
 
 pub(super) const DE: SettingsStrings = SettingsStrings {
@@ -183,7 +182,6 @@ pub(super) const DE: SettingsStrings = SettingsStrings {
     about_desc: "Informationen zu AFFiNE",
     version_section: "Version",
     editor_version: "Editor-Version",
-    desktop_build: "Desktop-Build",
 };
 
 pub(super) const ES: SettingsStrings = SettingsStrings {
@@ -276,7 +274,6 @@ pub(super) const ES: SettingsStrings = SettingsStrings {
     about_desc: "Información sobre AFFiNE",
     version_section: "Versión",
     editor_version: "Versión del editor",
-    desktop_build: "Compilación de escritorio",
 };
 
 pub(super) const PT_BR: SettingsStrings = SettingsStrings {
@@ -369,5 +366,4 @@ pub(super) const PT_BR: SettingsStrings = SettingsStrings {
     about_desc: "Informações sobre o AFFiNE",
     version_section: "Versão",
     editor_version: "Versão do editor",
-    desktop_build: "Versão desktop",
 };

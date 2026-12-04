@@ -841,6 +841,29 @@ mod tests {
     }
 
     #[test]
+    fn about_shows_only_the_app_and_editor_versions() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let app = Session::new(1280, 800, theme);
+            app.click(Page::About.id());
+            app.shell(|_, window, _| {
+                let mut rows: Vec<_> = window
+                    .frame_snapshot()
+                    .elements
+                    .iter()
+                    .filter(|(id, _)| id.starts_with("desktop.settings.about.version."))
+                    .map(|(_, row)| (row.bounds.y, row.text.as_deref()))
+                    .collect();
+                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let texts: Vec<_> = rows.into_iter().map(|(_, text)| text).collect();
+                assert_eq!(
+                    texts,
+                    [Some("AFFiNE\n0.27.5"), Some("Editor version\n0.27.5")]
+                );
+            });
+        }
+    }
+
+    #[test]
     fn workspace_summary_reports_what_saves_the_workspace() {
         use WorkspaceStorage::{Backup, Device, Memory, Server};
         for (storage, sync, row, detail) in [
