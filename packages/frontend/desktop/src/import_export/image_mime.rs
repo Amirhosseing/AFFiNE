@@ -17,7 +17,7 @@ pub(super) fn sniff(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn is_avif(bytes: &[u8]) -> bool {
-    let Some((file_type, mut rest)) = BoxHeader::read(bytes) else {
+    let Some((file_type, mut rest)) = BoxHeader::read(bytes, true) else {
         return false;
     };
     let brand = |brand: &[u8]| matches!(brand, b"avif" | b"avis");
@@ -37,7 +37,7 @@ fn is_avif(bytes: &[u8]) -> bool {
     let mut has_meta = false;
     let mut has_media_data = false;
     while !rest.is_empty() {
-        let Some((header, tail)) = BoxHeader::read(rest) else {
+        let Some((header, tail)) = BoxHeader::read(rest, true) else {
             return false;
         };
         match header.kind {
@@ -49,7 +49,7 @@ fn is_avif(bytes: &[u8]) -> bool {
                     return false;
                 }
                 while !children.is_empty() {
-                    let Some((child, tail)) = BoxHeader::read(children) else {
+                    let Some((child, tail)) = BoxHeader::read(children, false) else {
                         return false;
                     };
                     has_media_data |= child.kind == b"idat" && !child.payload.is_empty();
@@ -71,11 +71,12 @@ struct BoxHeader<'a> {
 }
 
 impl<'a> BoxHeader<'a> {
-    fn read(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
+    fn read(bytes: &'a [u8], allow_size_zero: bool) -> Option<(Self, &'a [u8])> {
         let size = u32::from_be_bytes(*bytes.first_chunk()?);
         let kind = bytes.get(4..)?.first_chunk()?;
         let (header_len, end) = match size {
-            0 => (8, bytes.len()),
+            0 if allow_size_zero => (8, bytes.len()),
+            0 => return None,
             1 => (
                 16,
                 usize::try_from(u64::from_be_bytes(*bytes.get(8..)?.first_chunk()?)).ok()?,
@@ -124,14 +125,10 @@ mod tests {
         ] {
             assert_eq!(sniff(&boxes.concat()), None, "{boxes:?}");
         }
-        assert_eq!(
-            sniff(&[ftyp, META, b"\0\0\0\0mdat\x01"].concat()),
-            Some("image/avif")
-        );
     }
 
     #[test]
-    fn avif_requires_complete_meta_children_and_nonempty_item_data() {
+    fn avif_checks_box_sizes_and_requires_media_data() {
         let ftyp = b"\0\0\0\x10ftypavif\0\0\0\0".as_slice();
         let mdat = b"\0\0\0\x09mdat\x01".as_slice();
         for (name, meta, after_meta, expected) in [
@@ -156,16 +153,28 @@ mod tests {
             ("short FullBox header", b"\0\0\0\x0bmeta\0\0\0", mdat, None),
             ("no children", b"\0\0\0\x0cmeta\0\0\0\0", mdat, None),
             (
-                "item data extends to the end of meta",
+                "nested item data has size zero",
                 b"\0\0\0\x15meta\0\0\0\0\0\0\0\0idat\x01",
                 b"\0\0\0\x08free",
+                None,
+            ),
+            (
+                "nested free box has size zero",
+                b"\0\0\0\x14meta\0\0\0\0\0\0\0\0free",
+                mdat,
+                None,
+            ),
+            (
+                "final media data extends to the end of the file",
+                b"\0\0\0\x14meta\0\0\0\0\0\0\0\x08free",
+                b"\0\0\0\0mdat\x01",
                 Some("image/avif"),
             ),
             (
-                "empty item data ends before the next top-level box",
-                b"\0\0\0\x14meta\0\0\0\0\0\0\0\0idat",
-                b"\0\0\0\x08free",
-                None,
+                "meta and item data use extended sizes",
+                b"\0\0\0\x01meta\0\0\0\0\0\0\0\x25\0\0\0\0\0\0\0\x01idat\0\0\0\0\0\0\0\x11\x01",
+                b"",
+                Some("image/avif"),
             ),
         ] {
             assert_eq!(
