@@ -1,6 +1,7 @@
 //! Web `0.27.5` parity of the document `Page width` property radio group, the
 //! Settings segmented choices and close button, and the inspector link rows.
 
+use affine_client::WorkspaceSession;
 use affine_desktop::{
     DesktopAppState, DesktopRoute, DesktopShellView, DocInspectorTab, palette_for,
     register_desktop_fonts, sqlite_loader::SqliteLazyBacking,
@@ -167,6 +168,73 @@ fn settings_close_and_inspector_link_rows_hover_with_the_layer_overlay() -> Resu
     Ok(())
 }
 
+#[test]
+fn custom_property_menus_stay_within_narrow_viewports() -> Result<()> {
+    // (viewport_width, expected_menu_width, expect_flush_left)
+    let cases = [(1280, 220.0, false), (220, 220.0, true), (200, 200.0, true)];
+    for (viewport_width, expected_width, expect_flush_left) in cases {
+        let mut app_state = state(ThemeMode::Light, false, false);
+        let prop_id = app_state
+            .store
+            .create_custom_property(DOC, "Status", "text")
+            .context("create custom property")?;
+        assert!(
+            app_state
+                .store
+                .set_custom_property_value(DOC, &prop_id, "Ready")
+        );
+        let shell = Shell::new_with_size(app_state, viewport_width, 800)?;
+        let vp = viewport_width as f32;
+
+        shell.click("desktop.inspector.custom.add")?;
+        let add_menu = shell.bounds("desktop.inspector.custom.menu.create")?;
+        let add_item = shell.bounds("desktop.inspector.custom.create.text")?;
+        assert_eq!(add_menu.width, expected_width, "vp={viewport_width}");
+        assert!(
+            add_menu.x >= 0.0 && add_menu.x + add_menu.width <= vp,
+            "vp={viewport_width} add_menu={add_menu:?}"
+        );
+        assert!(
+            add_item.x >= 0.0 && add_item.x + add_item.width <= vp,
+            "vp={viewport_width} add_item={add_item:?}"
+        );
+        if expect_flush_left {
+            assert_eq!(add_menu.x, 0.0, "vp={viewport_width} add_menu.x");
+        }
+
+        shell.click(&format!("desktop.inspector.custom.{prop_id}.name"))?;
+        let edit_menu = shell.bounds("desktop.inspector.custom.menu.edit")?;
+        let hide_empty_id = "desktop.inspector.custom.visibility.hide-when-empty";
+        let hide_empty = shell.bounds(hide_empty_id)?;
+        assert_eq!(edit_menu.width, expected_width, "vp={viewport_width}");
+        assert!(
+            edit_menu.x >= 0.0 && edit_menu.x + edit_menu.width <= vp,
+            "vp={viewport_width} edit_menu={edit_menu:?}"
+        );
+        assert!(
+            hide_empty.x >= 0.0 && hide_empty.x + hide_empty.width <= vp,
+            "vp={viewport_width} hide_empty={hide_empty:?}"
+        );
+        if expect_flush_left {
+            assert_eq!(edit_menu.x, 0.0, "vp={viewport_width} edit_menu.x");
+        }
+
+        shell.click(hide_empty_id)?;
+        let show = shell.frame_state(|state| {
+            WorkspaceSession::custom_property_rows(state.store.directory.db(), DOC)
+                .into_iter()
+                .find(|(info, _)| info.id == prop_id)
+                .and_then(|(info, _)| info.show)
+        })?;
+        assert_eq!(
+            show.as_deref(),
+            Some("hide-when-empty"),
+            "vp={viewport_width}: clicking visibility option updates property"
+        );
+    }
+    Ok(())
+}
+
 fn state(theme: ThemeMode, settings: bool, readonly: bool) -> DesktopAppState {
     let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
     state.navigate_active_pane(DesktopRoute::Doc(DOC.into()));
@@ -212,7 +280,11 @@ struct Shell {
 
 impl Shell {
     fn new(state: DesktopAppState) -> Result<Self> {
-        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        Self::new_with_size(state, 1280, 800)
+    }
+
+    fn new_with_size(state: DesktopAppState, width: u32, height: u32) -> Result<Self> {
+        let platform = HeadlessPlatform::new(width, height, 1.0);
         let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
         let handle = app.update(|cx| {
             register_desktop_fonts(cx)?;
@@ -220,7 +292,7 @@ impl Shell {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.0), px(0.0)),
-                        size(px(1280.0), px(800.0)),
+                        size(px(width as f32), px(height as f32)),
                     ))),
                     ..WindowOptions::default()
                 },

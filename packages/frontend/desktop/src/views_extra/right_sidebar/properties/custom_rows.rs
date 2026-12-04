@@ -186,12 +186,13 @@ impl Panel<'_> {
                 Menu::Date { ref id, month } => custom(id).map(|row| self.date_menu(row, month)),
             };
             if let Some((content, bounds)) = content.zip(anchor.bounds.get()) {
+                let menu_width = self.menu_width();
                 let content = if open == Menu::Add {
                     super::menu_scroll::scroll_menu(
                         self.properties.custom_key("add-scroll"),
                         content,
                         self.stops[first_menu_stop..].to_vec(),
-                        (px(220.0), px(260.0)),
+                        (menu_width, px(260.0)),
                         self.window,
                         self.app,
                     )
@@ -497,10 +498,14 @@ impl Panel<'_> {
         field
     }
 
+    fn menu_width(&self) -> ui::Pixels {
+        px(220.0_f32.min(f32::from(self.window.viewport_size().width).max(0.0)))
+    }
+
     pub(super) fn menu(&self, id: &str) -> Div {
         let palette = self.properties.palette;
         div()
-            .w(px(220.0))
+            .w(self.menu_width())
             .occlude()
             .snapshot(
                 ui::snap_id!(
