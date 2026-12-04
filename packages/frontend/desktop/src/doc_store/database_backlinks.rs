@@ -1,7 +1,18 @@
 //! Rows of `affine:database` blocks in other documents that link to a document, and edits of
 //! their cells.
+//!
+//! [`DatabaseBacklinks`] keeps the sorted rows of one document between frames and builds
+//! them again only when the link graph, the document metadata, a document that links to the
+//! target, or the template flags change. It reads the cells of a row only when a caller asks
+//! for them, once per revision of the row's document.
 
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+    rc::Rc,
+    sync::{TryLockError, Weak},
+};
 
 use affine_store::workspace_db::{WorkspaceDb, WorkspaceDbTableName};
 use blocksuite_editor::database::TAG_COLOR_PALETTE;
@@ -10,7 +21,7 @@ use blocksuite_playground_doc::{
     schema::DatabaseCellSpec,
     try_random_client_id,
 };
-use serde_json::Value as JsonValue;
+use serde::Deserialize;
 
 use super::{DesktopDocStore, navigation::resolve_tag_color};
 
@@ -31,14 +42,32 @@ const DATABASE_BACKLINK_LIMIT: usize = 100;
 
 /// One row of an `affine:database` block in another document that links to a document.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DatabaseBacklink {
-    pub(crate) doc_id: String,
-    pub(crate) doc_title: String,
-    pub(crate) database_id: String,
-    pub(crate) database_name: String,
-    pub(crate) row_id: String,
-    /// Supported columns of the row, sorted by name.
-    pub(crate) cells: Vec<(DatabaseColumn, DatabaseCellValue)>,
+pub struct DatabaseBacklink {
+    pub doc_id: String,
+    pub doc_title: String,
+    pub database_id: String,
+    pub database_name: String,
+    pub row_id: String,
+    /// `<doc_id>/<database_id>/<row_id>`, unique among the rows of one document.
+    pub key: String,
+}
+
+/// A column that the panel shows and the value of one row in it.
+pub type DatabaseBacklinkCell = (DatabaseColumn, DatabaseCellValue);
+
+/// A linked row together with its cells, sorted by column name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatabaseBacklinkRow {
+    pub row: DatabaseBacklink,
+    pub cells: Rc<[DatabaseBacklinkCell]>,
+}
+
+impl Deref for DatabaseBacklinkRow {
+    type Target = DatabaseBacklink;
+
+    fn deref(&self) -> &DatabaseBacklink {
+        &self.row
+    }
 }
 
 /// A value written to one database backlink cell.
@@ -64,10 +93,127 @@ pub(crate) enum DatabaseCellEdit {
     DeleteOption(String),
 }
 
-fn locale_order(a: &str, b: &str) -> Ordering {
-    a.to_lowercase()
-        .cmp(&b.to_lowercase())
-        .then_with(|| a.cmp(b))
+/// Builds of the linked rows and reads of row cells on the current thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatabaseBacklinkWork {
+    pub row_builds: u64,
+    pub cell_reads: u64,
+}
+
+thread_local! {
+    static WORK: Cell<DatabaseBacklinkWork> = const {
+        Cell::new(DatabaseBacklinkWork { row_builds: 0, cell_reads: 0 })
+    };
+}
+
+fn count(update: impl FnOnce(&mut DatabaseBacklinkWork)) {
+    WORK.with(|work| {
+        let mut value = work.get();
+        update(&mut value);
+        work.set(value);
+    });
+}
+
+/// The linked rows of one document, kept between frames, and the cells read so far.
+#[derive(Default)]
+pub struct DatabaseBacklinks {
+    built: Option<Built>,
+    /// Cells by row key, with the revision of the row's document that they were read at.
+    cells: BTreeMap<String, (u64, Rc<[DatabaseBacklinkCell]>)>,
+}
+
+struct Built {
+    target: String,
+    workspace: String,
+    connected: bool,
+    meta_rev: u64,
+    link_updates: u64,
+    /// The revision of the document properties table that the template flags come from, or
+    /// `None` when another thread held the table and the flags came from the store's copy.
+    templates: Option<Option<u64>>,
+    /// The documents that link to the target, at the revisions that the rows came from.
+    sources: Vec<(String, u64)>,
+    rows: Rc<[DatabaseBacklink]>,
+}
+
+#[derive(Deserialize)]
+struct TemplateFlag {
+    #[serde(rename = "isTemplate")]
+    is_template: Option<bool>,
+}
+
+/// A sort key that orders names as `String.prototype.localeCompare` does for Latin text in
+/// the default locale: first by letters without accents or case, then by accents, then with
+/// lowercase before uppercase.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NameKey {
+    base: String,
+    accents: String,
+    upper: Vec<bool>,
+}
+
+impl NameKey {
+    fn new(name: &str) -> Self {
+        let accents = name.to_lowercase();
+        let mut base = String::with_capacity(accents.len());
+        for c in accents.chars() {
+            push_base_letters(&mut base, c);
+        }
+        Self {
+            base,
+            accents,
+            upper: name.chars().map(char::is_uppercase).collect(),
+        }
+    }
+}
+
+/// Append the letters of lowercase `c` without accents.
+fn push_base_letters(out: &mut String, c: char) {
+    let base = match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĳ' => "ij",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'þ' => "th",
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        // Combining accents, as after `İ` lowercases to `i̇`.
+        '\u{300}'..='\u{36f}' => "",
+        _ => {
+            out.push(c);
+            return;
+        }
+    };
+    out.push_str(base);
+}
+
+fn is_template(db: &WorkspaceDb, doc_id: &str) -> bool {
+    db.db_table(WorkspaceDbTableName::DocProperties)
+        .and_then(|table| table.get_row::<TemplateFlag>(doc_id).ok().flatten())
+        .and_then(|flag| flag.is_template)
+        == Some(true)
+}
+
+fn template_revision(db: &WorkspaceDb) -> Option<u64> {
+    db.db_table(WorkspaceDbTableName::DocProperties)
+        .map(|table| table.revision())
 }
 
 /// The RGB color of a `select` option color (`var(--affine-tag-*)` or `#rrggbb`).
@@ -76,96 +222,225 @@ pub(crate) fn select_option_rgb(color: &str, theme: ui_tokens::ThemeMode) -> u32
 }
 
 impl DesktopDocStore {
-    /// Rows of `affine:database` blocks in other documents that link to `doc_id`, as
-    /// `0.27.5` `DocDatabaseBacklinksService` finds them: a row block whose own text or embed
-    /// references the document, with or without a `?` or `#` part after the document ID.
-    /// Trashed and template documents and rows without a shown column are left out.
-    pub(crate) fn database_backlinks(&mut self, doc_id: &str) -> Vec<DatabaseBacklink> {
+    /// Builds and cell reads of database backlinks on the current thread so far.
+    pub fn database_backlink_work() -> DatabaseBacklinkWork {
+        WORK.with(Cell::get)
+    }
+
+    /// Rows of `affine:database` blocks in other documents that link to `doc_id`, with their
+    /// cells. See [`Self::database_backlink_rows`] for the rows that it finds.
+    pub fn database_backlinks(&self, doc_id: &str) -> Vec<DatabaseBacklinkRow> {
+        let mut cache = DatabaseBacklinks::default();
+        let (rows, _) = self.database_backlink_rows(doc_id, &mut cache);
+        rows.iter()
+            .map(|row| DatabaseBacklinkRow {
+                cells: self.database_backlink_cells(&mut cache, row),
+                row: row.clone(),
+            })
+            .collect()
+    }
+
+    /// Rows of `affine:database` blocks in other documents that link to `doc_id`, as `0.27.5` `DocDatabaseBacklinksService` finds them: a row block whose own
+    /// text or embed references the document, with or without a `?` or `#` part after the
+    /// document ID. Trashed and template documents and rows without a shown column are left
+    /// out, and at most the first 100 rows by database name are kept.
+    ///
+    /// The flag is `false` while another thread holds the document properties of the
+    /// connected session. The rows are then the previous rows of `doc_id` in `cache`, or,
+    /// without them, rows filtered by the store's copy of the template flags. A later call
+    /// builds them again when the properties are free.
+    pub fn database_backlink_rows(
+        &self,
+        doc_id: &str,
+        cache: &mut DatabaseBacklinks,
+    ) -> (Rc<[DatabaseBacklink]>, bool) {
+        let workspace = &self.active_workspace().id;
+        let connected = self.saves_active_workspace();
+        let meta_rev = self.derived.meta_rev;
+        let link_updates = self.derived_work().link_index_updates;
+        let templates = self.with_doc_properties(template_revision);
+        if let Some(built) = cache.built.as_ref().filter(|built| {
+            built.target == doc_id && &built.workspace == workspace && built.connected == connected
+        }) {
+            if templates.is_none() {
+                return (Rc::clone(&built.rows), false);
+            }
+            if built.meta_rev == meta_rev
+                && built.link_updates == link_updates
+                && built.templates == templates
+                && built.sources.iter().all(|(doc, revision)| {
+                    self.docs
+                        .get(doc)
+                        .is_some_and(|entry| entry.revision == *revision)
+                })
+            {
+                return (Rc::clone(&built.rows), true);
+            }
+        }
+        count(|work| work.row_builds += 1);
+        let (rows, sources) = self.collect_database_backlinks(doc_id);
+        let parents: BTreeSet<&str> = rows.iter().map(|row| row.doc_id.as_str()).collect();
+        let read = |db: &WorkspaceDb| {
+            let templates: BTreeSet<String> = parents
+                .iter()
+                .filter(|doc| is_template(db, doc))
+                .map(|doc| (*doc).to_owned())
+                .collect();
+            (template_revision(db), templates)
+        };
+        let (templates, flags) = match self.with_doc_properties(read) {
+            Some((revision, flags)) => (Some(revision), flags),
+            None => (None, read(self.directory.db()).1),
+        };
+        let mut rows: Vec<(NameKey, DatabaseBacklink)> = rows
+            .into_iter()
+            .filter(|row| !flags.contains(&row.doc_id))
+            .map(|row| (NameKey::new(&row.database_name), row))
+            .collect();
+        rows.sort_by(|(a_key, a), (b_key, b)| {
+            a_key
+                .cmp(b_key)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+                .then_with(|| a.row_id.cmp(&b.row_id))
+        });
+        rows.truncate(DATABASE_BACKLINK_LIMIT);
+        let rows: Rc<[DatabaseBacklink]> = rows.into_iter().map(|(_, row)| row).collect();
+        let keys: BTreeSet<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+        cache.cells.retain(|key, _| keys.contains(key.as_str()));
+        let settled = templates.is_some();
+        cache.built = Some(Built {
+            target: doc_id.to_owned(),
+            workspace: workspace.clone(),
+            connected,
+            meta_rev,
+            link_updates,
+            templates,
+            sources,
+            rows: Rc::clone(&rows),
+        });
+        (rows, settled)
+    }
+
+    /// The shown cells of `row`, sorted by column name, read once per revision of its
+    /// document.
+    pub fn database_backlink_cells(
+        &self,
+        cache: &mut DatabaseBacklinks,
+        row: &DatabaseBacklink,
+    ) -> Rc<[DatabaseBacklinkCell]> {
+        let Some(entry) = self.docs.get(&row.doc_id) else {
+            return Rc::from([]);
+        };
+        if let Some((revision, cells)) = cache.cells.get(&row.key)
+            && *revision == entry.revision
+        {
+            return Rc::clone(cells);
+        }
+        count(|work| work.cell_reads += 1);
+        let cells: Rc<[DatabaseBacklinkCell]> = match entry
+            .snapshot
+            .block(&row.database_id)
+            .map(|node| &node.content)
+        {
+            Some(BlockContent::Database(data)) => {
+                let mut cells: Vec<(NameKey, DatabaseBacklinkCell)> = data
+                    .columns
+                    .iter()
+                    .filter(|column| {
+                        DATABASE_BACKLINK_CELL_TYPES.contains(&column.column_type.as_str())
+                    })
+                    .map(|column| {
+                        let value = data
+                            .cells
+                            .get(&(row.row_id.clone(), column.id.clone()))
+                            .cloned()
+                            .unwrap_or(DatabaseCellValue::Null);
+                        (NameKey::new(&column.name), (column.clone(), value))
+                    })
+                    .collect();
+                cells.sort_by(|(a, _), (b, _)| a.cmp(b));
+                cells.into_iter().map(|(_, cell)| cell).collect()
+            }
+            _ => Rc::from([]),
+        };
+        cache
+            .cells
+            .insert(row.key.clone(), (entry.revision, Rc::clone(&cells)));
+        cells
+    }
+
+    /// The linked rows of `target` before the template filter, the sort, and the limit, and
+    /// the documents that link to `target` with their revisions.
+    fn collect_database_backlinks(
+        &self,
+        target: &str,
+    ) -> (Vec<DatabaseBacklink>, Vec<(String, u64)>) {
         let mut found = Vec::new();
+        let mut sources = Vec::new();
         for entry in self.docs.values() {
-            if entry.meta.trashed || entry.meta.id == doc_id {
+            if entry.meta.trashed || entry.meta.id == target {
                 continue;
             }
             let rows: BTreeSet<&str> = self
                 .link_graph
                 .outbound_edges(&entry.meta.id)
                 .iter()
-                .filter(|edge| edge.target_doc_id.split(['?', '#']).next() == Some(doc_id))
+                .filter(|edge| edge.target_doc_id.split(['?', '#']).next() == Some(target))
                 .map(|edge| edge.source_block_id.as_str())
                 .collect();
             if rows.is_empty() {
                 continue;
             }
+            sources.push((entry.meta.id.clone(), entry.revision));
             let nodes = entry.snapshot.root.iter().chain(&entry.snapshot.detached);
             for node in nodes.flat_map(|root| root.walk()) {
                 let BlockContent::Database(data) = &node.content else {
                     continue;
                 };
+                let shown = data.columns.iter().any(|column| {
+                    DATABASE_BACKLINK_CELL_TYPES.contains(&column.column_type.as_str())
+                });
+                if !shown {
+                    continue;
+                }
                 for row in node
                     .children
                     .iter()
                     .filter(|row| rows.contains(row.id.as_str()))
                 {
-                    let mut cells: Vec<_> = data
-                        .columns
-                        .iter()
-                        .filter(|column| {
-                            DATABASE_BACKLINK_CELL_TYPES.contains(&column.column_type.as_str())
-                        })
-                        .map(|column| {
-                            let value = data
-                                .cells
-                                .get(&(row.id.clone(), column.id.clone()))
-                                .cloned()
-                                .unwrap_or(DatabaseCellValue::Null);
-                            (column.clone(), value)
-                        })
-                        .collect();
-                    if cells.is_empty() {
-                        continue;
-                    }
-                    cells.sort_by(|(a, _), (b, _)| locale_order(&a.name, &b.name));
                     found.push(DatabaseBacklink {
                         doc_id: entry.meta.id.clone(),
                         doc_title: entry.meta.title.clone(),
                         database_id: node.id.clone(),
                         database_name: data.title.plain.clone(),
                         row_id: row.id.clone(),
-                        cells,
+                        key: format!("{}/{}/{}", entry.meta.id, node.id, row.id),
                     });
                 }
             }
         }
-        let parents: BTreeSet<String> = found.iter().map(|row| row.doc_id.clone()).collect();
-        let templates: BTreeSet<String> = parents
-            .into_iter()
-            .filter(|doc| self.is_template_doc(doc))
-            .collect();
-        found.retain(|row| !templates.contains(&row.doc_id));
-        found.sort_by(|a, b| {
-            locale_order(&a.database_name, &b.database_name)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-                .then_with(|| a.row_id.cmp(&b.row_id))
-        });
-        found.truncate(DATABASE_BACKLINK_LIMIT);
-        found
+        (found, sources)
     }
 
-    /// Whether the workspace properties mark `doc_id` as a template.
-    fn is_template_doc(&mut self, doc_id: &str) -> bool {
-        let read = |db: &WorkspaceDb| {
-            db.db_table(WorkspaceDbTableName::DocProperties)
-                .and_then(|table| table.get_raw_row(doc_id))
-                .and_then(|row| row.get("isTemplate").and_then(JsonValue::as_bool))
-                == Some(true)
+    /// Run `read` on the workspace tables that hold the document properties: the directory
+    /// of the connected session, or the store's own directory. `None` when another thread
+    /// holds the session directory, so a frame never waits for it.
+    fn with_doc_properties<T>(&self, read: impl FnOnce(&WorkspaceDb) -> T) -> Option<T> {
+        let session = self
+            .derived
+            .session_directory
+            .as_ref()
+            .filter(|_| self.saves_active_workspace())
+            .and_then(Weak::upgrade);
+        let Some(session) = session else {
+            return Some(read(self.directory.db()));
         };
-        let now = self.writer_now();
-        match self.with_session(now, |session| {
-            Ok(read(session.directory().lock_directory().db()))
-        }) {
-            Some(result) => result.unwrap_or(false),
-            None => read(self.directory.db()),
-        }
+        let guard = match session.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(read(guard.db()))
     }
 
     /// Write one cell of a database backlink row in its document as one undo step.

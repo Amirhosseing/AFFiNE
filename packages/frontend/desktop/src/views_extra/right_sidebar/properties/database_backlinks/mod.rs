@@ -4,7 +4,7 @@
 mod link;
 mod options;
 
-use std::{collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use blocksuite_editor::{
     block_flow::civil_from_days,
@@ -23,6 +23,7 @@ use ui_tokens::icons::{self, IconDef};
 use super::{
     Properties, PropertiesLocation, PropertyFocusStop, button,
     custom_rows::{activate, icon},
+    icon_secondary,
     menu_scroll::scroll_menu,
     property_input::{Commit, PropertyInput},
 };
@@ -33,6 +34,10 @@ use crate::{
 };
 
 const DAY_MS: i64 = 86_400_000;
+/// Width, height, and padding of the name column of `0.27.5` `PropertyName`.
+const NAME_WIDTH: f32 = 160.0;
+const NAME_HEIGHT: f32 = 30.0;
+const NAME_PADDING: f32 = 4.0;
 
 #[derive(Default)]
 struct Sections {
@@ -48,10 +53,6 @@ struct Sections {
     editing: Option<(String, bool)>,
 }
 
-fn row_key(row: &DatabaseBacklink) -> String {
-    format!("{}/{}/{}", row.doc_id, row.database_id, row.row_id)
-}
-
 struct Panel<'a> {
     properties: &'a Properties,
     sections: Entity<Sections>,
@@ -65,6 +66,8 @@ struct Panel<'a> {
 
 impl Properties {
     /// The database backlink sections, or `None` when no database row links to the document.
+    /// The rows and the cells of the expanded rows come from a cache that keeps them until
+    /// their sources change.
     pub(super) fn database_backlinks(
         &self,
         writable: bool,
@@ -72,27 +75,51 @@ impl Properties {
         window: &mut Window,
         app: &mut App,
     ) -> Option<Div> {
-        let rows = self.shell.update(app, |shell, _| {
-            shell.state.store.database_backlinks(&self.doc)
+        let cache = window.use_keyed_state(self.database_key("rows"), app, |_, _| {
+            RefCell::new(Default::default())
         });
-        if rows.is_empty() {
-            return None;
-        }
         let sections = window.use_keyed_state(self.database_key("sections"), app, |_, _| {
             Sections::default()
         });
+        let (rows, settled, mut cells) = {
+            let store = &self.shell.read(app).state.store;
+            let mut cache = cache.read(app).borrow_mut();
+            let (rows, settled) = store.database_backlink_rows(&self.doc, &mut cache);
+            let open = &sections.read(app).open;
+            let cells: Vec<_> = rows
+                .iter()
+                .filter(|row| open.contains(&row.key))
+                .map(|row| store.database_backlink_cells(&mut cache, row))
+                .collect();
+            (rows, settled, cells.into_iter())
+        };
+        if !settled {
+            // Another thread holds the template flags: read them again on the next frame.
+            window.request_animation_frame();
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let zone = window
+            .use_keyed_state(self.database_key("zone"), app, |_, _| {
+                Rc::new(LocalZone::system())
+            })
+            .read(app)
+            .clone();
         let mut panel = Panel {
             properties: self,
             sections,
             writable,
             stops,
-            zone: Rc::new(LocalZone::system()),
+            zone,
             window,
             app,
         };
         let mut root = div().flex().flex_col().w_full();
-        for row in rows {
-            root = root.child(panel.section(row)).child(
+        for row in rows.iter() {
+            let open = panel.sections.read(panel.app).open.contains(&row.key);
+            let row_cells = if open { cells.next() } else { None };
+            root = root.child(panel.section(row, row_cells.as_deref())).child(
                 div()
                     .my(px(8.0))
                     .h(px(1.0))
@@ -103,7 +130,7 @@ impl Properties {
         Some(root)
     }
 
-    fn database_key(&self, id: &str) -> ElementId {
+    fn database_key(&self, id: impl std::hash::Hash) -> ElementId {
         ElementId::NamedInteger(
             SharedString::new_static("database-backlink"),
             ui::hash(&(
@@ -117,13 +144,18 @@ impl Properties {
 }
 
 impl Panel<'_> {
-    fn section(&mut self, row: DatabaseBacklink) -> Div {
-        let key = row_key(&row);
-        let open = self.sections.read(self.app).open.contains(&key);
+    /// One collapsible row section, with `cells` when the row is expanded.
+    fn section(
+        &mut self,
+        row: &DatabaseBacklink,
+        cells: Option<&[(DatabaseColumn, DatabaseCellValue)]>,
+    ) -> Div {
+        let key = &row.key;
+        let open = cells.is_some();
         let palette = self.properties.palette;
         let prefix = self.properties.location.snapshot_prefix();
         let parent = Some(self.properties.location.parent_snapshot());
-        let stop = self.focus_stop(&format!("{key}.header"));
+        let stop = self.focus_stop((key, "header"));
         let focused = stop.handle.is_focused(self.window);
         let name = if row.database_name.is_empty() {
             "unnamed".to_owned()
@@ -161,6 +193,7 @@ impl Panel<'_> {
             .border_color(ui::transparent_black())
             .cursor_pointer()
             .focus_visible(move |style| style.border_color(palette.text_primary))
+            // `0.27.5` shows `DatabaseTableViewIcon` here, which `ui_tokens` does not carry.
             .child(icon(icons::SQUARE, palette.text_primary))
             .child(
                 div()
@@ -180,14 +213,21 @@ impl Panel<'_> {
                     .child(div().min_w(px(40.0)).truncate().child(name))
                     .child(div().flex_shrink(0.0).child("properties")),
             )
-            .child(icon(
-                if open {
-                    icons::TOGGLE_DOWN
-                } else {
-                    icons::TOGGLE_RIGHT
-                },
-                palette.text_muted,
-            ))
+            .child(
+                icon(
+                    if open {
+                        icons::TOGGLE_DOWN
+                    } else {
+                        icons::TOGGLE_RIGHT
+                    },
+                    if open {
+                        palette.text_primary
+                    } else {
+                        icon_secondary(palette)
+                    },
+                )
+                .size(px(20.0)),
+            )
             .child(stop.measure())
             .on_click(move |_, _, app| click(app))
             .on_key_down(move |event, window, app| {
@@ -205,23 +245,27 @@ impl Panel<'_> {
             .p(px(4.0))
             .min_h(px(30.0))
             .child(trigger)
-            .child(self.doc_reference(&row));
+            .child(self.doc_reference(row));
         let mut section = div().flex().flex_col().gap(px(8.0)).child(header);
-        if open {
-            let mut cells = div().flex().flex_col().gap(px(4.0)).px(px(2.0));
-            for (column, value) in &row.cells {
-                cells = cells.child(self.cell(&row, column, value));
+        if let Some(cells) = cells {
+            let mut list = div().flex().flex_col().gap(px(4.0)).px(px(2.0));
+            for (column, value) in cells {
+                list = list.child(self.cell(row, column, value));
             }
-            section = section.child(cells);
+            section = section.child(list);
         }
         section
     }
 
-    /// The parent document link at the end of the header, which opens the database block.
-    fn doc_reference(&self, row: &DatabaseBacklink) -> Stateful<Div> {
+    /// The parent document link at the end of the header, which opens the database block, as
+    /// `0.27.5` `AffinePageReference` does. It is a tab stop of its own, and `Enter` or `Space`
+    /// opens it like a click.
+    fn doc_reference(&mut self, row: &DatabaseBacklink) -> Stateful<Div> {
         let palette = self.properties.palette;
         let prefix = self.properties.location.snapshot_prefix();
-        let key = row_key(row);
+        let key = &row.key;
+        let stop = self.focus_stop((key, "ref"));
+        let focused = stop.handle.is_focused(self.window);
         let title = if row.doc_title.is_empty() {
             "Untitled".to_owned()
         } else {
@@ -234,25 +278,8 @@ impl Panel<'_> {
             PropertiesLocation::PageInformation(_)
         );
         let (doc, database) = (row.doc_id.clone(), row.database_id.clone());
-        let mut reference = div()
-            .id(self.properties.database_key(&format!("{key}.ref")))
-            .snapshot(
-                ui::snap_id!("{prefix}.database.{key}.ref"),
-                Some(self.properties.location.parent_snapshot()),
-            )
-            .snapshot_text(title.clone())
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .min_w_0()
-            .flex_shrink(4.0)
-            .text_size(px(14.0))
-            .text_color(palette.text_muted)
-            .cursor_pointer()
-            .child(icon(icons::PAGE, palette.text_muted))
-            .child(div().min_w_0().truncate().child(title))
-            .on_click(move |event, window, app| {
-                let modifiers = event.modifiers();
+        let open = Rc::new(
+            move |modifiers: ui::Modifiers, window: &mut Window, app: &mut App| {
                 shell.update(app, |shell, cx| {
                     if shell.state.store.active_workspace().id != workspace {
                         return;
@@ -262,6 +289,43 @@ impl Panel<'_> {
                     }
                     shell.open_doc_block(&doc, &database, modifiers, cx);
                 });
+            },
+        );
+        let click = open.clone();
+        let mut reference = div()
+            .id(&stop.handle)
+            .snapshot(
+                ui::snap_id!("{prefix}.database.{key}.ref"),
+                Some(self.properties.location.parent_snapshot()),
+            )
+            .snapshot_text(title.clone())
+            .snapshot_focused(focused)
+            .track_focus(&stop.handle)
+            .tab_stop(true)
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .min_w_0()
+            .flex_shrink(4.0)
+            .rounded(px(4.0))
+            .border(px(PropertyFocusStop::BORDER_WIDTH))
+            .border_color(ui::transparent_black())
+            .focus_visible(move |style| style.border_color(palette.text_primary))
+            .text_size(px(14.0))
+            .text_color(palette.text_muted)
+            .cursor_pointer()
+            .child(icon(icons::PAGE, palette.text_muted))
+            .child(div().min_w_0().truncate().child(title))
+            .child(stop.measure())
+            .on_click(move |event, window, app| click(event.modifiers(), window, app))
+            .on_key_down(move |event, window, app| {
+                let key = &event.keystroke;
+                if matches!(key.key.as_str(), "enter" | "space") {
+                    open(key.modifiers, window, app);
+                    window.prevent_default();
+                    app.stop_propagation();
+                }
             });
         // `0.27.5` `docRefLink` keeps the link within half of the header. It gives up its width
         // before the database name does.
@@ -277,22 +341,33 @@ impl Panel<'_> {
     ) -> Div {
         let palette = self.properties.palette;
         let prefix = self.properties.location.snapshot_prefix();
-        let key = format!("{}.cell.{}", row_key(row), column.id);
+        let key = format!("{}.cell.{}", row.key, column.id);
         let glyph = icons::icon_by_name(column_icon_name(&column.column_type))
             .copied()
             .unwrap_or(icons::SQUARE);
+        // `0.27.5` `PropertyName`: a fixed 160 px column with its icon and name.
         let name = div()
+            .snapshot(
+                ui::snap_id!("{prefix}.database.{key}.name"),
+                Some(self.properties.location.parent_snapshot()),
+            )
             .flex()
             .items_center()
             .gap(px(6.0))
-            .w(ui::relative(0.4))
-            .min_h(px(30.0))
-            .px(px(6.0))
-            .min_w_0()
+            .w(px(NAME_WIDTH))
+            .min_h(px(NAME_HEIGHT))
+            .p(px(NAME_PADDING))
             .flex_shrink(0.0)
+            .overflow_hidden()
             .text_color(palette.text_muted)
-            .child(icon(glyph, palette.text_muted))
-            .child(div().min_w_0().truncate().child(column.name.clone()));
+            .child(icon(glyph, icon_secondary(palette)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(column.name.clone()),
+            );
         div()
             .snapshot(
                 ui::snap_id!("{prefix}.database.{key}"),
@@ -300,8 +375,7 @@ impl Panel<'_> {
             )
             .flex()
             .items_start()
-            .gap(px(6.0))
-            .min_h(px(30.0))
+            .min_h(px(NAME_HEIGHT))
             .w_full()
             .text_size(px(13.0))
             .child(name)
@@ -544,7 +618,7 @@ impl Panel<'_> {
         field
     }
 
-    fn focus_stop(&mut self, id: &str) -> PropertyFocusStop {
+    fn focus_stop(&mut self, id: impl std::hash::Hash) -> PropertyFocusStop {
         let stop = self
             .window
             .use_keyed_state(self.properties.database_key(id), self.app, |_, cx| {

@@ -13,7 +13,7 @@ use ui::{
 };
 use ui_tokens::icons;
 
-use super::{Panel, PropertyFocusStop, activate, icon, row_key, scroll_menu};
+use super::{Panel, PropertyFocusStop, activate, icon, scroll_menu};
 use crate::{
     DesktopFlexExt, DesktopPalette,
     doc_store::{DatabaseBacklink, DatabaseCellEdit, select_option_rgb},
@@ -56,7 +56,7 @@ impl Panel<'_> {
         if !self.writable {
             return chips.into_any_element();
         }
-        let row_key = row_key(row);
+        let row_key = row.key.clone();
         let open = self.sections.read(self.app).picker.as_ref()
             == Some(&(row_key.clone(), column.id.clone()));
         let stop = self.focus_stop(&format!("{key}.value"));
