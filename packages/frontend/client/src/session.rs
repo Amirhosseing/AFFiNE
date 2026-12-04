@@ -29,7 +29,7 @@ use blocksuite_playground_doc::{
 use serde::{Deserialize, Serialize};
 
 #[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
-use crate::doc_sync::parse_db_table_doc_id;
+use crate::doc_sync::parse_table_doc_id;
 #[cfg(not(target_family = "wasm"))]
 use crate::doc_sync::receipts::ClockReceipts;
 #[cfg(feature = "cloud-sync")]
@@ -124,6 +124,8 @@ pub(crate) struct UnhydratedDelta {
 /// auth credential hydration, `SpaceSync` WebSocket transport, and blob ingestion.
 pub struct WorkspaceSession {
     pub(crate) space_id: String,
+    /// The user of the `userdata$` tables of this session.
+    pub(crate) user_id: String,
     client_id: u64,
     pub(crate) directory: StoreBackedDocDirectory,
     pub(crate) auth: AuthController,
@@ -230,10 +232,12 @@ impl WorkspaceSession {
         initial_now_ms: i64,
     ) -> ClientResult<Self> {
         let space_id = db.space_id().to_string();
+        let user_id = db.user_id().to_string();
         let directory = StoreBackedDocDirectory::new(WorkspaceDirectory::new(db), initial_now_ms);
         let media_replica_seed = generate_media_replica_seed_hex()?;
         Ok(Self {
             space_id,
+            user_id,
             client_id,
             directory,
             auth,
@@ -490,11 +494,11 @@ impl WorkspaceSession {
             .and_then(|p| p.encode_update_v1().ok())
     }
 
-    /// True when the workspace root, a `db$*` table, or an in-memory subdoc holds `doc_id`.
+    /// True when the workspace root, a `db$*` or `userdata$*` table, or an in-memory subdoc holds `doc_id`.
     #[cfg(feature = "cloud-sync")]
     pub(crate) fn has_local_state(&self, doc_id: &str) -> bool {
         doc_id == self.space_id
-            || parse_db_table_doc_id(doc_id).is_some()
+            || parse_table_doc_id(doc_id, &self.user_id).is_some()
             || self.open_docs.contains_key(doc_id)
             || self.unopened_unpushed_docs.contains_key(doc_id)
     }
@@ -511,12 +515,12 @@ impl WorkspaceSession {
                 .encode_update_v1()
                 .ok();
         }
-        if let Some(table) = parse_db_table_doc_id(doc_id) {
+        if let Some(table) = parse_table_doc_id(doc_id, &self.user_id) {
             return self
                 .directory
                 .lock_directory()
                 .db()
-                .db_table(table)
+                .table_doc(table)
                 .and_then(|t| t.encode_update_v1().ok());
         }
         self.local_doc_update_v1(doc_id)

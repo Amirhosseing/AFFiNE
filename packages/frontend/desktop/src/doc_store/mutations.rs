@@ -1,4 +1,4 @@
-//! Document creation, rename, favorite, trash, outline, and link index methods for
+//! Document creation, rename, trash, outline, and link index methods for
 //! [`DesktopDocStore`].
 //!
 //! When the active workspace has a connected session, each command writes to that session
@@ -361,21 +361,6 @@ impl DesktopDocStore {
         }
         self.touch_meta();
         true
-    }
-
-    pub fn toggle_favorite(&mut self, doc_id: &str) -> bool {
-        let Some(next) = self.docs.get(doc_id).map(|e| !e.meta.is_favorite) else {
-            return false;
-        };
-        let now = self.writer_now();
-        if let Some(Err(_)) = self.with_session(now, |s| s.set_doc_favorite(doc_id, next, now)) {
-            return !next;
-        }
-        if let Some(entry) = self.docs.get_mut(doc_id) {
-            entry.meta.is_favorite = next;
-        }
-        self.touch_meta();
-        next
     }
 
     /// Soft-delete a document into Trash.

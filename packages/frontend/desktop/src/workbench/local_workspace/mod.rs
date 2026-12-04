@@ -2,7 +2,7 @@
 //! store of Web Desktop.
 //!
 //! The store holds the AFFiNE documents of each workspace by document ID: the workspace root,
-//! the `db$*` tables, and one document per page. At startup the shell decodes every workspace
+//! the `db$*` tables, the settings and favorite `userdata$*` tables, and one document per page. At startup the shell decodes every workspace
 //! into the [`DesktopDocStore`] and into a [`WorkspaceSession`] of its own. An empty workspace
 //! gets its showcase content first. The session of the active workspace is the single writer
 //! of that workspace. The shell writes the updates and deletions of every session back to the
@@ -19,27 +19,32 @@ use std::{
 
 use affine_client::{HostKind, WorkspaceSession};
 use affine_store::workspace_db::{
-    PendingDocUpdate, UserdataTableName, WorkspaceDb, WorkspaceDbTableName,
+    LOCAL_USER_ID, PendingDocUpdate, UserdataTableName, WorkspaceDb, WorkspaceDbTableName,
 };
 use anyhow::{Context as _, Result, anyhow};
 use blocksuite_playground_doc::{session::PageDocSession, try_random_client_id};
 use ui::{Context, Entity};
 use ui_tokens::ThemeMode;
 
+mod deferred;
+
 use super::{DesktopAppState, DesktopShellView, registry, topbar::SavedTabs};
 use crate::{
     doc_store::{
-        DesktopDocStore, ExplorerPrefsStore, LoadedWorkspace, PendingUpdates, SessionWriter,
-        load_workspace, merge_pending_updates,
+        DesktopDocStore, ExplorerPrefsStore, LOCAL_DESKTOP_USER, LoadedWorkspace, PendingUpdates,
+        SessionWriter, load_workspace, merge_pending_updates,
     },
     split_view::DesktopRoute,
 };
+use deferred::{DeferredDoc, defer_writes};
 
 /// Stored update frames of each document of a workspace, in write order.
 pub type StoredDocs = BTreeMap<String, Vec<Vec<u8>>>;
 
 /// Stored documents of each local workspace, by workspace ID.
 pub type StoredWorkspaces = BTreeMap<String, StoredDocs>;
+
+const USERDATA: [UserdataTableName; 2] = [UserdataTableName::Settings, UserdataTableName::Favorite];
 
 const TABLES: [WorkspaceDbTableName; 4] = [
     WorkspaceDbTableName::Folders,
@@ -121,87 +126,6 @@ impl LocalSession {
             }),
             deferred: RefCell::default(),
         }
-    }
-}
-
-/// A queued deletion followed by the updates that came after it.
-struct DeferredDoc {
-    doc_id: String,
-    delete: bool,
-    // Each chunk holds a power of two updates. A zero count marks a merge failure.
-    updates: Vec<(u32, Vec<u8>)>,
-}
-
-impl DeferredDoc {
-    fn push_update(&mut self, update: Vec<u8>) {
-        self.updates.push((1, update));
-        while let [.., (left_count, left), (right_count, right)] = self.updates.as_mut_slice() {
-            if *left_count == 0 || left_count != right_count {
-                break;
-            }
-            let Some(count) = left_count.checked_add(*right_count) else {
-                break;
-            };
-            match merge_frames(&[&*left, &*right]) {
-                Ok(merged) => {
-                    *left_count = count;
-                    *left = merged;
-                    self.updates.pop();
-                }
-                Err(_) => {
-                    *left_count = 0;
-                    break;
-                }
-            }
-        }
-    }
-
-    fn drain_updates(updates: &mut [(u32, Vec<u8>)]) -> impl Iterator<Item = Vec<u8>> + '_ {
-        updates
-            .chunk_by_mut(|(left, _), (right, _)| *left != 0 && *right != 0)
-            .flat_map(|chunks| {
-                let mut frames: Vec<_> = chunks
-                    .iter_mut()
-                    .map(|(_, frame)| std::mem::take(frame))
-                    .collect();
-                if frames.len() > 1
-                    && let Ok(merged) = merge_frames(&frames)
-                {
-                    frames.clear();
-                    frames.push(merged);
-                }
-                frames
-            })
-    }
-}
-
-/// Add the updates and then the deletions of one save to `deferred`.
-fn defer_writes(
-    deferred: &mut Vec<DeferredDoc>,
-    updates: Vec<PendingDocUpdate>,
-    deleted: Vec<String>,
-) {
-    fn entry(deferred: &mut Vec<DeferredDoc>, doc_id: String) -> &mut DeferredDoc {
-        let index = match deferred.iter().position(|doc| doc.doc_id == doc_id) {
-            Some(index) => index,
-            None => {
-                deferred.push(DeferredDoc {
-                    doc_id,
-                    delete: false,
-                    updates: Vec::new(),
-                });
-                deferred.len() - 1
-            }
-        };
-        &mut deferred[index]
-    }
-    for PendingDocUpdate { doc_id, update } in updates {
-        entry(deferred, doc_id).push_update(update);
-    }
-    for doc_id in deleted {
-        let doc = entry(deferred, doc_id);
-        doc.delete = true;
-        doc.updates.clear();
     }
 }
 
@@ -359,7 +283,7 @@ fn merge_frames<T: AsRef<[u8]>>(frames: &[T]) -> Result<Vec<u8>> {
 struct MergedWorkspace {
     root: Vec<u8>,
     tables: Vec<(WorkspaceDbTableName, Vec<u8>)>,
-    userdata: Vec<(UserdataTableName, Vec<u8>)>,
+    userdata: Vec<(UserdataTableName, String, Vec<u8>)>,
     pages: BTreeMap<String, Vec<u8>>,
 }
 
@@ -378,18 +302,31 @@ impl MergedWorkspace {
             .into_iter()
             .filter_map(|table| merged.remove(&table.local_doc_id()).map(|b| (table, b)))
             .collect();
-        let settings_key = merged
-            .keys()
-            .find(|id| id.starts_with("userdata$") && id.ends_with("$settings"))
-            .cloned();
-        let settings = settings_key.and_then(|key| merged.remove(&key));
+        // User tables of this shell come first, then those of a `0.27.5` local workspace.
+        let mut users: BTreeMap<_, _> = merged
+            .extract_if(.., |id, _| id.starts_with("userdata$"))
+            .collect();
+        let userdata = USERDATA
+            .into_iter()
+            .filter_map(|table| {
+                let ids = [LOCAL_DESKTOP_USER, LOCAL_USER_ID].map(|u| table.local_doc_id(u));
+                let suffix = format!("${}", table.as_str());
+                let key = ids
+                    .into_iter()
+                    .find(|id| users.contains_key(id))
+                    .or_else(|| {
+                        if table == UserdataTableName::Favorite {
+                            return None;
+                        }
+                        users.keys().find(|id| id.ends_with(&suffix)).cloned()
+                    })?;
+                users.remove(&key).map(|bytes| (table, key, bytes))
+            })
+            .collect();
         Ok(Self {
             root,
             tables,
-            userdata: settings
-                .map(|b| (UserdataTableName::Settings, b))
-                .into_iter()
-                .collect(),
+            userdata,
             pages: merged,
         })
     }
@@ -405,8 +342,14 @@ impl MergedWorkspace {
             }
         }
         let mut userdata = Vec::new();
-        if let Some(doc) = db.userdata_table(UserdataTableName::Settings) {
-            userdata.push((UserdataTableName::Settings, doc.encode_update_v1()?));
+        for table in USERDATA {
+            if let Some(doc) = db.userdata_table(table) {
+                userdata.push((
+                    table,
+                    table.local_doc_id(LOCAL_DESKTOP_USER),
+                    doc.encode_update_v1()?,
+                ));
+            }
         }
         let mut pages = BTreeMap::new();
         for (id, entry) in &store.docs {
@@ -428,14 +371,18 @@ impl MergedWorkspace {
             .collect();
         let mut db = WorkspaceDb::from_root_update_v1(
             space_id,
-            "local-user",
+            LOCAL_DESKTOP_USER,
             client_id,
             &self.root,
             &tables,
         )
         .with_context(|| format!("failed to decode workspace root `{space_id}`"))?;
-        for (table, bytes) in &self.userdata {
-            db.load_userdata_table(*table, bytes)?;
+        for (table, doc_id, bytes) in &self.userdata {
+            if *table == UserdataTableName::Favorite {
+                db.load_favorite_table(doc_id, bytes)?;
+            } else {
+                db.load_userdata_table(*table, bytes)?;
+            }
         }
         Ok(db)
     }
@@ -466,7 +413,7 @@ impl MergedWorkspace {
         out.extend(
             self.userdata
                 .into_iter()
-                .map(|(t, b)| doc(t.local_doc_id("local-user"), b)),
+                .map(|(_, id, bytes)| doc(id, bytes)),
         );
         out.extend(self.pages.into_iter().map(|(id, b)| doc(id, b)));
         out
@@ -489,9 +436,6 @@ fn open_active_workspace(
             session.upsert_folder_row(row, now_ms)?;
         }
         for entry in store.docs.values() {
-            if entry.meta.is_favorite {
-                session.set_doc_favorite(&entry.meta.id, true, now_ms)?;
-            }
             if let Some(date) = &entry.meta.journal_date {
                 session.set_doc_journal_date(&entry.meta.id, date.as_str(), now_ms)?;
             }
@@ -1093,6 +1037,140 @@ mod tests {
                 0,
                 0
             )
+        );
+    }
+
+    #[test]
+    fn favorites_of_each_kind_keep_their_order_across_reloads_from_the_user_table() {
+        use affine_store::workspace_db::{FavoriteKind, FavoritePosition, FavoriteRef};
+
+        let local = Rc::new(MemoryStore::default());
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        let (state, sessions) = open(&local);
+        let shell = app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(state, cx);
+                shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                shell
+            })
+        });
+        let expected = app.update(|cx| {
+            shell.update(cx, |view, _| {
+                let store = &mut view.state.store;
+                let tag = store.views().tags[0].definition.id.clone();
+                let targets = [
+                    FavoriteRef::new(FavoriteKind::Folder, "f-specs"),
+                    FavoriteRef::new(FavoriteKind::Collection, store.collections[0].id.as_str()),
+                    FavoriteRef::new(FavoriteKind::Tag, tag.as_str()),
+                ];
+                for target in &targets {
+                    assert!(store.toggle_favorite_target(target));
+                }
+                let arch = FavoriteRef::new(FavoriteKind::Doc, "doc-arch");
+                assert!(store.place_favorite(&arch, FavoritePosition::Before(&targets[2])));
+                assert!(!store.toggle_favorite("doc-sync"));
+                view.save_local_workspaces_if_changed();
+                view.state.store.views().favorites.clone()
+            })
+        });
+        assert_eq!(expected.len(), 4);
+        assert!(local.holds(SHOWCASE_WORKSPACE_ID, "userdata$local-user$favorite"));
+
+        let (reopened, _) = open(&local);
+        assert_eq!(reopened.store.views().favorites, expected);
+        assert!(!reopened.store.get_doc("doc-sync").unwrap().meta.is_favorite);
+
+        // A workspace that `0.27.5` saved locally keeps its favorites under `__local__`.
+        let table = local
+            .workspaces
+            .borrow_mut()
+            .get_mut(SHOWCASE_WORKSPACE_ID)
+            .unwrap()
+            .remove("userdata$local-user$favorite")
+            .unwrap();
+        local
+            .workspaces
+            .borrow_mut()
+            .get_mut(SHOWCASE_WORKSPACE_ID)
+            .unwrap()
+            .insert("userdata$__local__$favorite".into(), table);
+        let (legacy, sessions) = open(&local);
+        assert_eq!(legacy.store.views().favorites, expected);
+        assert!(
+            legacy
+                .store
+                .get_doc("userdata$__local__$favorite")
+                .is_none()
+        );
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(legacy, cx);
+                shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                assert!(!shell.state.store.toggle_favorite("doc-arch"));
+                shell.save_local_workspaces_if_changed();
+                shell
+            })
+        });
+        assert!(local.holds(SHOWCASE_WORKSPACE_ID, "userdata$local-user$favorite"));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter(|target| target.id != "doc-arch")
+            .collect();
+        let (cold, _) = open(&local);
+        assert_eq!(cold.store.views().favorites, expected);
+    }
+
+    #[test]
+    fn local_store_keeps_other_users_favorites_isolated_across_reopen() {
+        use affine_store::workspace_db::{FavoriteKind, FavoritePosition, FavoriteRef};
+
+        let local = Rc::new(MemoryStore::default());
+        let seed = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let merged = MergedWorkspace::encode(&seed.store).unwrap();
+        let table = UserdataTableName::Favorite;
+        let own_id = table.local_doc_id(LOCAL_DESKTOP_USER);
+        for update in merged.updates(SHOWCASE_WORKSPACE_ID) {
+            if update.doc_id != own_id {
+                local.push_update(SHOWCASE_WORKSPACE_ID, &update.doc_id, update.update);
+            }
+        }
+        let mut alice = WorkspaceDb::new(SHOWCASE_WORKSPACE_ID, "alice", 11);
+        let alice_update = alice
+            .place_favorite(
+                &FavoriteRef::new(FavoriteKind::Doc, "doc-arch"),
+                FavoritePosition::First,
+            )
+            .unwrap()
+            .unwrap();
+        let alice_id = table.local_doc_id("alice");
+        local.push_update(SHOWCASE_WORKSPACE_ID, &alice_id, alice_update.clone());
+
+        let (state, sessions) = open(&local);
+        assert!(state.store.views().favorites.is_empty());
+        assert!(!state.store.get_doc("doc-arch").unwrap().meta.is_favorite);
+        assert!(state.store.get_doc(&alice_id).is_none());
+        let app =
+            Application::with_platform(HeadlessPlatform::new(900, 600, 1.0)).run_embedded(|_| {});
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut shell = DesktopShellView::new(state, cx);
+                shell.bind_local_workspaces(sessions, local.clone(), NOW_MS, cx);
+                assert!(shell.state.store.toggle_favorite("doc-sync"));
+                shell.save_local_workspaces_if_changed();
+                shell
+            })
+        });
+
+        assert!(local.holds(SHOWCASE_WORKSPACE_ID, &own_id));
+        let (cold, _) = open(&local);
+        assert_eq!(
+            cold.store.views().favorites,
+            [FavoriteRef::new(FavoriteKind::Doc, "doc-sync")]
+        );
+        assert_eq!(
+            local.workspaces.borrow()[SHOWCASE_WORKSPACE_ID][&alice_id],
+            [alice_update]
         );
     }
 

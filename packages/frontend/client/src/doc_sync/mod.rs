@@ -13,20 +13,11 @@ use std::collections::{BTreeMap, VecDeque};
 pub(crate) use driver::is_non_empty_update;
 
 #[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
-pub(crate) fn parse_db_table_doc_id(
+pub(crate) fn parse_table_doc_id(
     doc_id: &str,
-) -> Option<affine_store::workspace_db::WorkspaceDbTableName> {
-    use affine_store::workspace_db::WorkspaceDbTableName;
-
-    let suffix = doc_id.strip_prefix("db$")?;
-    match suffix {
-        "folders" => Some(WorkspaceDbTableName::Folders),
-        "docProperties" => Some(WorkspaceDbTableName::DocProperties),
-        "docCustomPropertyInfo" => Some(WorkspaceDbTableName::DocCustomPropertyInfo),
-        "pinnedCollections" => Some(WorkspaceDbTableName::PinnedCollections),
-        "explorerIcon" => Some(WorkspaceDbTableName::ExplorerIcon),
-        _ => None,
-    }
+    user_id: &str,
+) -> Option<affine_store::workspace_db::TableDocId> {
+    affine_store::workspace_db::TableDocId::parse(doc_id, user_id)
 }
 
 /// Coalescing window for `space:broadcast-doc-invalidation` matching Web `CloudDocStorage` (50 ms).

@@ -122,7 +122,7 @@ impl MobileWorkspaceBridge {
         Ok(doc_id)
     }
 
-    /// Persist a favorite toggle in `db$docProperties` and mirror into `MobileAppState`.
+    /// Persist a favorite toggle in the user’s favorites table and mirror into `MobileAppState`.
     pub fn toggle_favorite(
         &mut self,
         state: &mut MobileAppState,

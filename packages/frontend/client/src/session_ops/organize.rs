@@ -1,5 +1,5 @@
-//! Page tags in `meta.pages`, and journal binding, favorites, and folder placement in the
-//! `db$docProperties` and `db$folders` workspace tables.
+//! Page tags in `meta.pages`, journal binding and folder placement in the `db$docProperties`
+//! and `db$folders` workspace tables, and favorites in the `userdata$<uid>$favorite` table.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 
 use affine_store::{
     sync::PushDocIntent,
-    workspace_db::{DocPropertiesRow, FolderRow, WorkspaceDbTableName},
+    workspace_db::{
+        FavoriteKind, FavoritePosition, FavoriteRecord, FavoriteRef, FolderRow, UserdataTableName,
+        WorkspaceDbTableName,
+    },
 };
 
 use crate::{
@@ -221,30 +224,81 @@ impl WorkspaceSession {
         Ok(Some(changed))
     }
 
-    /// Persist a document's favorite flag in `db$docProperties` (`custom_fields["favorite"]`)
-    /// while preserving all existing properties on that row, and queue for sync/WAL.
+    /// The live favorites of this user in display order.
+    pub fn favorites(&self) -> Vec<FavoriteRecord> {
+        self.directory.lock_directory().db().favorites()
+    }
+
+    /// Add `target` to the favorites at `position`, or move it there, and queue the
+    /// `userdata$<uid>$favorite` update for sync and storage. Returns `false` when nothing
+    /// changed.
+    pub fn place_favorite(
+        &mut self,
+        target: &FavoriteRef,
+        position: FavoritePosition<'_>,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        let diff = self
+            .directory
+            .lock_directory()
+            .db_mut()
+            .place_favorite(target, position)?;
+        self.push_favorite_update(diff, now_ms)
+    }
+
+    /// Remove `target` from the favorites and queue the update for sync and storage. Returns
+    /// `false` when it was no favorite.
+    pub fn remove_favorite(&mut self, target: &FavoriteRef, now_ms: i64) -> ClientResult<bool> {
+        let diff = self
+            .directory
+            .lock_directory()
+            .db_mut()
+            .remove_favorite(target)?;
+        self.push_favorite_update(diff, now_ms)
+    }
+
+    /// Add the document to the top of the favorites or remove it, like `0.27.5`
+    /// `FavoriteList.toggle`.
     pub fn set_doc_favorite(
         &mut self,
         doc_id: &str,
         favorite: bool,
         now_ms: i64,
     ) -> ClientResult<bool> {
-        self.set_doc_property(
-            doc_id,
-            "favorite",
-            favorite.then_some(Value::Bool(true)),
-            now_ms,
-        )
+        let target = FavoriteRef::new(FavoriteKind::Doc, doc_id);
+        if favorite == self.is_favorite(&target) {
+            return Ok(false);
+        }
+        if favorite {
+            self.place_favorite(&target, FavoritePosition::First, now_ms)
+        } else {
+            self.remove_favorite(&target, now_ms)
+        }
     }
 
-    /// Read whether `doc_id` is marked favorite in `db$docProperties`.
+    /// Read whether `doc_id` is a favorite document.
     pub fn is_doc_favorite(&self, doc_id: &str) -> bool {
-        let dir = self.directory.lock_directory();
-        dir.db()
-            .db_table(WorkspaceDbTableName::DocProperties)
-            .and_then(|table| table.get_row::<DocPropertiesRow>(doc_id).ok().flatten())
-            .and_then(|row| row.custom_fields.get("favorite").and_then(|v| v.as_bool()))
-            .unwrap_or(false)
+        self.is_favorite(&FavoriteRef::new(FavoriteKind::Doc, doc_id))
+    }
+
+    fn is_favorite(&self, target: &FavoriteRef) -> bool {
+        self.favorites()
+            .iter()
+            .any(|record| &record.target == target)
+    }
+
+    fn push_favorite_update(&mut self, diff: Option<Vec<u8>>, now_ms: i64) -> ClientResult<bool> {
+        let Some(diff) = diff else {
+            return Ok(false);
+        };
+        let wm = self.push_local_doc_update(
+            UserdataTableName::Favorite.local_doc_id(&self.user_id),
+            diff,
+            PushDocIntent::Update,
+            now_ms,
+        )?;
+        self.drain_directory_updates_stamped(wm);
+        Ok(true)
     }
 
     /// Soft-delete a single row from `db$folders` and queue the table update for sync/WAL.

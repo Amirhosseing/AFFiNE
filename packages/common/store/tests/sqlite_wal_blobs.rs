@@ -210,10 +210,14 @@ async fn sqlite_readonly_open_is_byte_identical_zero_wal_writeback() {
         "immutable backup open must not create -shm file"
     );
 
-    // Reject immutable open when a -wal sidecar is present on disk.
-    std::fs::write(&wal_path, b"").unwrap();
+    // Reject immutable open when a -wal sidecar is present on disk. The check uses a copy that
+    // no connection ever opened, so no closing connection can remove the sidecar.
+    let active_db_path = base_dir.join("active-wal.db");
+    std::fs::copy(&db_path, &active_db_path).unwrap();
+    let active_db_path_str = active_db_path.to_string_lossy().to_string();
+    std::fs::write(format!("{active_db_path_str}-wal"), b"").unwrap();
     assert!(
-        SqliteDocStorage::open_backup_immutable(&db_path_str).is_err(),
+        SqliteDocStorage::open_backup_immutable(&active_db_path_str).is_err(),
         "open_backup_immutable must refuse active database with -wal sidecar"
     );
     let _ = std::fs::remove_dir_all(&base_dir);

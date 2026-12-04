@@ -1,9 +1,10 @@
-//! Pointer capture and drop indicators for drags of sidebar rows onto the Organize tree and
-//! onto tags.
+//! Pointer capture and drop indicators for drags of sidebar rows onto the Organize tree, onto
+//! tags, and between the top-level rows of the Favorites section.
 
 use std::{cell::RefCell, rc::Rc};
 
 use affine_client::organize::{DropSource, FolderDrop};
+use affine_store::workspace_db::{FavoriteKind, FavoritePosition, FavoriteRef};
 use ui::{
     AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Pixels, Point, Styled, canvas, div, px,
@@ -23,6 +24,8 @@ pub(crate) enum DropRow {
     Doc(String),
     Root,
     Tag(String),
+    /// A top-level row of the Favorites section.
+    Favorite(FavoriteRef),
 }
 
 /// The row that a sidebar drag holds.
@@ -32,13 +35,35 @@ pub(crate) enum SidebarDragSource {
     Row(String),
     /// A document row outside the Organize tree.
     Doc(String),
+    /// A top-level row of the Favorites section.
+    Favorite(FavoriteRef),
 }
 
-impl<'a> From<&'a SidebarDragSource> for DropSource<'a> {
-    fn from(source: &'a SidebarDragSource) -> Self {
-        match source {
-            SidebarDragSource::Row(id) => Self::Row(id),
-            SidebarDragSource::Doc(id) => Self::Doc(id),
+impl SidebarDragSource {
+    /// The source of a drop onto the Organize tree or onto a tag.
+    fn organize(&self) -> Option<DropSource<'_>> {
+        match self {
+            Self::Row(id) => Some(DropSource::Row(id)),
+            Self::Doc(id) => Some(DropSource::Doc(id)),
+            Self::Favorite(target) if target.kind == FavoriteKind::Doc => {
+                Some(DropSource::Doc(&target.id))
+            }
+            Self::Favorite(_) => None,
+        }
+    }
+
+    /// The entity that a drop between favorites adds or moves.
+    fn favorite(&self, store: &DesktopDocStore) -> Option<FavoriteRef> {
+        match self {
+            Self::Favorite(target) => Some(target.clone()),
+            Self::Doc(id) => Some(FavoriteRef::new(FavoriteKind::Doc, id.as_str())),
+            Self::Row(id) => {
+                let row = store.folder_rows.iter().find(|row| &row.id == id)?;
+                Some(match row.folder_type.as_str() {
+                    "folder" => FavoriteRef::new(FavoriteKind::Folder, row.id.as_str()),
+                    _ => FavoriteRef::new(FavoriteKind::Doc, row.data.as_str()),
+                })
+            }
         }
     }
 }
@@ -57,13 +82,49 @@ pub(crate) struct DropTarget {
 }
 
 impl DropTarget {
-    pub(crate) fn placement(&self) -> FolderDrop<'_> {
-        match (&self.row, self.edge) {
+    /// The placement of a drop onto the Organize tree or onto a tag.
+    pub(crate) fn placement(&self) -> Option<FolderDrop<'_>> {
+        Some(match (&self.row, self.edge) {
             (DropRow::Root, _) => FolderDrop::Root,
             (DropRow::Tag(id), _) => FolderDrop::Tag(id),
             (DropRow::Folder(id) | DropRow::Doc(id), Edge::Before) => FolderDrop::Before(id),
             (DropRow::Folder(id) | DropRow::Doc(id), Edge::After) => FolderDrop::After(id),
             (DropRow::Folder(id) | DropRow::Doc(id), Edge::Inside) => FolderDrop::Inside(id),
+            (DropRow::Favorite(_), _) => return None,
+        })
+    }
+
+    fn favorite_position(&self) -> Option<FavoritePosition<'_>> {
+        match (&self.row, self.edge) {
+            (DropRow::Favorite(target), Edge::After) => Some(FavoritePosition::After(target)),
+            (DropRow::Favorite(target), _) => Some(FavoritePosition::Before(target)),
+            _ => None,
+        }
+    }
+
+    /// Whether dropping `source` here changes the workspace.
+    pub(crate) fn accepts(&self, source: &SidebarDragSource, store: &DesktopDocStore) -> bool {
+        match self.favorite_position() {
+            Some(position) => source
+                .favorite(store)
+                .is_some_and(|source| store.can_place_favorite(&source, position)),
+            None => source
+                .organize()
+                .zip(self.placement())
+                .is_some_and(|(source, drop)| store.can_drop_folder_row(source, drop)),
+        }
+    }
+
+    /// Drop `source` here. Returns whether the drop changed the workspace.
+    pub(crate) fn drop(&self, source: &SidebarDragSource, store: &mut DesktopDocStore) -> bool {
+        match self.favorite_position() {
+            Some(position) => source
+                .favorite(store)
+                .is_some_and(|source| store.place_favorite(&source, position)),
+            None => source
+                .organize()
+                .zip(self.placement())
+                .is_some_and(|(source, drop)| store.drop_folder_row(source, drop)),
         }
     }
 }
@@ -110,8 +171,8 @@ impl DragRows {
             DropRow::Folder(_) if fraction < 0.25 => Edge::Before,
             DropRow::Folder(_) if fraction > 0.75 => Edge::After,
             DropRow::Folder(_) | DropRow::Root | DropRow::Tag(_) => Edge::Inside,
-            DropRow::Doc(_) if fraction < 0.5 => Edge::Before,
-            DropRow::Doc(_) => Edge::After,
+            DropRow::Doc(_) | DropRow::Favorite(_) if fraction < 0.5 => Edge::Before,
+            DropRow::Doc(_) | DropRow::Favorite(_) => Edge::After,
         };
         Some(DropTarget {
             row: hit.row.clone(),
@@ -132,6 +193,12 @@ pub(super) fn drop_row(
     if store.is_readonly_sqlite() {
         return element;
     }
+    let favorite = |target: FavoriteRef| {
+        (
+            Some(DropRow::Favorite(target.clone())),
+            Some(SidebarDragSource::Favorite(target)),
+        )
+    };
     let (row, source) = match row {
         SidebarRow::Folder { id, .. } => (
             Some(DropRow::Folder(id.clone())),
@@ -149,8 +216,16 @@ pub(super) fn drop_row(
                 .map(|tag| DropRow::Tag(tag.definition.id.clone())),
             None,
         ),
-        SidebarRow::Favorite(doc_id) | SidebarRow::GroupDoc { doc_id, .. } => {
-            (None, Some(SidebarDragSource::Doc(doc_id.clone())))
+        SidebarRow::Favorite(doc_id) => {
+            favorite(FavoriteRef::new(FavoriteKind::Doc, doc_id.as_str()))
+        }
+        SidebarRow::FavoriteFolder { id, depth: 0, .. } => {
+            favorite(FavoriteRef::new(FavoriteKind::Folder, id.as_str()))
+        }
+        SidebarRow::FavoriteGroup(target) => favorite(target.clone()),
+        SidebarRow::GroupDoc { doc_id, .. } => (None, Some(SidebarDragSource::Doc(doc_id.clone()))),
+        SidebarRow::FavoriteDoc { path, .. } => {
+            (None, Some(SidebarDragSource::Doc(path.doc_id().to_owned())))
         }
         SidebarRow::LinkedDoc { path, .. } => {
             (None, Some(SidebarDragSource::Doc(path.doc_id().to_owned())))

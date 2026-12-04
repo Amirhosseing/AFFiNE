@@ -213,7 +213,7 @@ mod tests {
     use affine_client::{HostKind, MemoryHostBridge, SqliteWorkspaceStore};
     use affine_store::{
         directory::DocMode,
-        workspace_db::{FolderRow, WorkspaceDbTableName},
+        workspace_db::{FolderRow, UserdataTableName, WorkspaceDbTableName},
     };
     use blocksuite_playground_doc::read::BlockContent;
     use ui::{Application, HeadlessPlatform, prelude::*};
@@ -449,6 +449,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_folder_and_favorite_write_clocks_at_or_after_connect_time() {
+        const USER_ID: &str = "desktop";
         const NOW_MS: i64 = 1_764_400_000_000;
         let dir = std::env::temp_dir().join(format!("desktop-shell-clocks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -462,7 +463,7 @@ mod tests {
         let session = Arc::new(Mutex::new(
             store
                 .load_workspace_session(
-                    "desktop",
+                    USER_ID,
                     41,
                     HostKind::Native,
                     "local",
@@ -498,11 +499,10 @@ mod tests {
         let reopened = SqliteWorkspaceStore::open(&dir, "workspace", "local", &space)
             .await
             .unwrap();
-        for table in [
-            WorkspaceDbTableName::Folders,
-            WorkspaceDbTableName::DocProperties,
+        for id in [
+            WorkspaceDbTableName::Folders.local_doc_id(),
+            UserdataTableName::Favorite.local_doc_id(USER_ID),
         ] {
-            let id = table.local_doc_id();
             let clock = reopened
                 .storage()
                 .get_doc_clock(&id)

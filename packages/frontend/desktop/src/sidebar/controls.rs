@@ -171,6 +171,7 @@ fn workspace_list(
                         this.state.switch_workspace(index);
                         this.save_local_workspaces();
                         this.state.sidebar.expanded_groups.clear();
+                        this.state.sidebar.expanded_favorites.clear();
                     }
                     close_drawer(&mut this.state.sidebar, window);
                     cx.notify();

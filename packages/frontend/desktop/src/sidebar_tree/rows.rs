@@ -1,19 +1,24 @@
 //! Visible sidebar rows and their interactions.
 
-use affine_store::directory::DocMode;
+use affine_store::{
+    directory::DocMode,
+    workspace_db::{FavoriteKind, FavoriteRef},
+};
 use ui::{
-    ClickEvent, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px, svg,
+    ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use super::{
-    DocPath, DocRoot, RowOpenMode, SPLIT_BREAKPOINT, SidebarRow, SidebarRowKey, TreeGroup,
-    click_open_mode, linked::can_expand, open_sidebar_route,
+    DocPath, DocRoot, Expand, FavoriteExpansion, RowOpenMode, SPLIT_BREAKPOINT, SidebarRow,
+    SidebarRowKey, TreeGroup, click_open_mode,
+    linked::can_expand,
+    open_sidebar_route,
+    row_shell::{disclosure, icon_view, indent, nav_row, row_shell, title_label},
 };
 use crate::{
-    CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopFlexExt,
-    DesktopPalette, EDGELESS_ICON_SVG, FOLDER_ICON_SVG, JOURNAL_ICON_SVG, PLUS_ICON_SVG,
-    TAG_ICON_SVG, TRASH_ICON_SVG,
+    COLLECTION_ICON_SVG, DOC_ICON_SVG, DesktopPalette, EDGELESS_ICON_SVG, FOLDER_ICON_SVG,
+    JOURNAL_ICON_SVG, PLUS_ICON_SVG, TAG_ICON_SVG, TRASH_ICON_SVG,
     doc_store::{DesktopDocMeta, DesktopDocStore, DocViews},
     sidebar::{
         Popup, SidebarSection, SidebarState, TreeMenu, TreeTarget, add_doc_or_folder, route_row,
@@ -152,30 +157,87 @@ pub(super) fn render_row(
             path.clone(),
             *depth,
         ),
-        SidebarRow::Folder { id, depth } => {
-            let key = SidebarRowKey::Folder(id.clone());
-            let name = views.folders.name(id).unwrap_or_default().to_owned();
-            let expanded = sidebar.expanded_folders.contains(id);
-            let folder = id.clone();
-            let target = TreeTarget::Folder(id.clone());
-            let row = presentation
-                .node(
-                    &key,
-                    ui::snap_id!("desktop.sidebar.folder.{id}"),
-                    NodeIcon::Svg(FOLDER_ICON_SVG),
-                    name,
-                    *depth,
-                    Some(expanded),
-                    false,
+        SidebarRow::Folder { id, depth } => presentation.folder(
+            SidebarRowKey::Folder(id.clone()),
+            ui::snap_id!("desktop.sidebar.folder.{id}"),
+            id,
+            *depth,
+            Expand::Folder(id.clone()),
+            views,
+        ),
+        SidebarRow::FavoriteFolder {
+            id,
+            ancestors,
+            depth,
+        } => {
+            let mut path = ancestors.clone();
+            path.push(id.clone());
+            let (key, snap_id) = if ancestors.is_empty() {
+                (
+                    SidebarRowKey::FavoriteNode(FavoriteRef::new(
+                        FavoriteKind::Folder,
+                        id.as_str(),
+                    )),
+                    ui::snap_id!("desktop.sidebar.fav_folder.{id}"),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.sidebar.toggle_folder(&folder);
-                    this.state.sidebar.dismiss_popups();
-                    cx.notify();
-                }));
-            presentation
-                .actions(row, &key, target, true)
-                .into_any_element()
+            } else {
+                (
+                    SidebarRowKey::FavoriteFolderDescendant(path.clone()),
+                    ui::snap_id!("desktop.sidebar.fav_folder.{}", path.join(".")),
+                )
+            };
+            presentation.folder(
+                key,
+                snap_id,
+                id,
+                *depth,
+                Expand::Favorite(FavoriteExpansion::Folder(path)),
+                views,
+            )
+        }
+        SidebarRow::FavoriteDoc {
+            path,
+            folder_id,
+            depth,
+        } => presentation.document(
+            SidebarRowKey::LinkedDoc(path.clone()),
+            ui::snap_id!("desktop.sidebar.fav_doc.{path}"),
+            store.get_doc(path.doc_id()).map(|doc| &doc.meta),
+            folder_id.clone(),
+            path.clone(),
+            *depth,
+        ),
+        SidebarRow::FavoriteGroup(target) => {
+            let theme = presentation.theme();
+            let id = target.id.clone();
+            let (icon, label, route) = if target.kind == FavoriteKind::Collection {
+                let name = store
+                    .collections
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.name.clone());
+                (
+                    NodeIcon::Svg(COLLECTION_ICON_SVG),
+                    name,
+                    DesktopRoute::Collection(id.clone()),
+                )
+            } else {
+                let tag = views.tag(&id);
+                let icon = NodeIcon::Dot(tag.map_or(0, |tag| tag.color(theme)));
+                (
+                    icon,
+                    tag.map(|t| t.definition.name.clone()),
+                    DesktopRoute::Tag(id.clone()),
+                )
+            };
+            presentation.group(
+                SidebarRowKey::FavoriteNode(target.clone()),
+                ui::snap_id!("desktop.sidebar.fav_group.{id}"),
+                icon,
+                label.unwrap_or_default(),
+                Expand::Favorite(FavoriteExpansion::Group(target.clone())),
+                route,
+            )
         }
         SidebarRow::Collection(index) => {
             let Some(collection) = store.collections.get(*index) else {
@@ -187,7 +249,7 @@ pub(super) fn render_row(
                 ui::snap_id!("desktop.sidebar.col.{id}"),
                 NodeIcon::Svg(COLLECTION_ICON_SVG),
                 collection.name.clone(),
-                TreeGroup::Collection(id.clone()),
+                Expand::Group(TreeGroup::Collection(id.clone())),
                 DesktopRoute::Collection(id),
             )
         }
@@ -202,7 +264,7 @@ pub(super) fn render_row(
                 ui::snap_id!("desktop.sidebar.tag.{id}"),
                 NodeIcon::Dot(tag.color(theme)),
                 tag.definition.name.clone(),
-                TreeGroup::Tag(id.clone()),
+                Expand::Group(TreeGroup::Tag(id.clone())),
                 DesktopRoute::Tag(id.clone()),
             )
         }
@@ -468,10 +530,10 @@ impl RowPresentation<'_, '_> {
         snap_id: ui::SnapshotId,
         icon: NodeIcon,
         label: String,
-        group: TreeGroup,
+        expand: Expand,
         route: DesktopRoute,
     ) -> ui::AnyElement {
-        let expanded = self.sidebar.expanded_groups.contains(&group);
+        let expanded = expand.is_open(self.sidebar);
         let palette = self.palette;
         let disclosure = div()
             .id("disclosure")
@@ -479,9 +541,7 @@ impl RowPresentation<'_, '_> {
             .flex_shrink(0.0)
             .child(self.node_icon(&key, icon, Some(expanded)))
             .on_click(self.cx.listener(move |this, _, _, cx| {
-                if !this.state.sidebar.expanded_groups.remove(&group) {
-                    this.state.sidebar.expanded_groups.insert(group.clone());
-                }
+                expand.toggle(&mut this.state.sidebar);
                 this.state.sidebar.dismiss_popups();
                 cx.stop_propagation();
                 cx.notify();
@@ -499,6 +559,37 @@ impl RowPresentation<'_, '_> {
         let row = self.bind_route_open(row, route, false);
         let row = self.hover_row(row, key.clone());
         self.actions(row, &key, target, add_child)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn folder(
+        &self,
+        key: SidebarRowKey,
+        snap_id: ui::SnapshotId,
+        id: &str,
+        depth: usize,
+        expand: Expand,
+        views: &DocViews,
+    ) -> ui::AnyElement {
+        let name = views.folders.name(id).unwrap_or_default().to_owned();
+        let expanded = expand.is_open(self.sidebar);
+        let row = self
+            .node(
+                &key,
+                snap_id,
+                NodeIcon::Svg(FOLDER_ICON_SVG),
+                name,
+                depth,
+                Some(expanded),
+                false,
+            )
+            .on_click(self.cx.listener(move |this, _, _, cx| {
+                expand.toggle(&mut this.state.sidebar);
+                this.state.sidebar.dismiss_popups();
+                cx.notify();
+            }));
+        self.actions(row, &key, TreeTarget::Folder(id.to_owned()), true)
             .into_any_element()
     }
 
@@ -681,69 +772,4 @@ impl RowPresentation<'_, '_> {
                     )
             })
     }
-}
-
-fn indent(depth: usize) -> f32 {
-    6.0 + depth as f32 * 20.0
-}
-
-fn disclosure(open: bool) -> &'static [u8] {
-    if open {
-        CHEVRON_DOWN_SVG
-    } else {
-        CHEVRON_RIGHT_SVG
-    }
-}
-
-fn icon_view(icon: &'static [u8], palette: DesktopPalette) -> ui::Svg {
-    svg()
-        .data(icon)
-        .size(px(20.0))
-        .flex_shrink(0.0)
-        .text_color(palette.text_secondary)
-}
-
-fn title_label(label: String, palette: DesktopPalette) -> ui::Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_size(px(14.0))
-        .text_color(palette.text_primary)
-        .child(if label.is_empty() {
-            "Untitled".to_owned()
-        } else {
-            label
-        })
-}
-
-/// Web paints hover and the active route with one color: `hoverOverlay` on navigation rows
-/// and `--affine-hover-color` on tree nodes.
-fn row_shell(id: ui::ElementId, active: bool, highlight: Hsla) -> ui::Stateful<ui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .w_full()
-        .h(px(30.0))
-        .flex_shrink(0.0)
-        .px(px(6.0))
-        .rounded(px(4.0))
-        .overflow_hidden()
-        .cursor_pointer()
-        .hover(move |s| s.bg(highlight))
-        .when(active, |el| el.bg(highlight))
-}
-
-pub(crate) fn nav_row(
-    id: impl Into<ui::SharedString>,
-    icon: &'static [u8],
-    label: impl Into<String>,
-    active: bool,
-    palette: DesktopPalette,
-) -> ui::Stateful<ui::Div> {
-    row_shell(id.into().into(), active, palette.hover_overlay)
-        .child(icon_view(icon, palette))
-        .child(title_label(label.into(), palette))
 }

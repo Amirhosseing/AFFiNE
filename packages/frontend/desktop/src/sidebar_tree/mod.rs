@@ -2,143 +2,38 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use affine_store::workspace_db::{FavoriteKind, FavoriteRef};
+
 use ui::{Context, ParentElement, Styled, div, px};
 use ui_kit::{VirtualList, VirtualWindow};
 
 use crate::{
     DesktopPalette,
     doc_store::{DesktopDocStore, DocViews, FolderChild, SidebarFolderTree},
-    sidebar::{SidebarSection, SidebarState, close_drawer},
-    split_view::{DesktopRoute, DocViewMode},
+    sidebar::{SidebarSection, SidebarState},
+    split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
 
 mod drag;
+mod favorites;
 mod linked;
+mod open;
+mod row_shell;
 mod rows;
 pub(crate) use drag::SidebarDrag;
 use drag::{DragRows, drop_row};
+use favorites::{FavoriteRows, push_favorite_rows};
 use linked::LinkedRows;
 pub(crate) use linked::{DocPath, DocRoot};
-pub(crate) use rows::nav_row;
+use open::{RowOpenMode, click_open_mode, open_sidebar_route};
+pub(crate) use row_shell::nav_row;
 use rows::render_row;
 
 const ROW_GAP: f32 = 2.0;
 const OVERSCAN_PX: f32 = 240.0;
 const TREE_BOTTOM: f32 = 8.0;
 pub(super) const SPLIT_BREAKPOINT: ui::Pixels = px(640.0);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowOpenMode {
-    ActiveView,
-    NewTab,
-    SplitView,
-    CenterPeek,
-}
-
-pub(super) fn click_open_mode(
-    modifiers: ui::Modifiers,
-    split_allowed: bool,
-    allow_peek: bool,
-) -> Option<RowOpenMode> {
-    if modifiers.alt && !modifiers.shift {
-        Some(if split_allowed {
-            RowOpenMode::SplitView
-        } else {
-            RowOpenMode::ActiveView
-        })
-    } else if (modifiers.platform || modifiers.control) && !modifiers.shift {
-        Some(RowOpenMode::NewTab)
-    } else if allow_peek
-        && modifiers.shift
-        && !modifiers.alt
-        && !modifiers.platform
-        && !modifiers.control
-    {
-        Some(RowOpenMode::CenterPeek)
-    } else if !modifiers.shift && !modifiers.alt && !modifiers.platform && !modifiers.control {
-        Some(RowOpenMode::ActiveView)
-    } else {
-        None
-    }
-}
-
-pub(super) fn open_sidebar_route(
-    shell: &mut DesktopShellView,
-    route: &DesktopRoute,
-    mode: RowOpenMode,
-    window: &mut ui::Window,
-    cx: &mut Context<DesktopShellView>,
-) {
-    shell.sync_editors(cx);
-    match mode {
-        RowOpenMode::CenterPeek => {
-            if let DesktopRoute::Doc(id) = route {
-                shell.state.open_peek_view_with_mode(id, None);
-            }
-        }
-        RowOpenMode::NewTab => {
-            #[cfg(target_arch = "wasm32")]
-            if shell.state.web_chrome
-                && let Some((key, id)) = match route {
-                    DesktopRoute::Doc(id) => Some(("doc", id)),
-                    DesktopRoute::Tag(id) => Some(("tag", id)),
-                    DesktopRoute::Collection(id) => Some(("collection", id)),
-                    _ => None,
-                }
-            {
-                let workspace = String::from(js_sys::encode_uri_component(
-                    &shell.state.store.active_workspace().id,
-                ));
-                let id = String::from(js_sys::encode_uri_component(id));
-                shell.save_local_workspaces();
-                crate::wasm_entry::open_document_tab(
-                    &format!("/desktop/?workspace={workspace}&{key}={id}"),
-                    "_blank",
-                    "noopener",
-                );
-                close_drawer(&mut shell.state.sidebar, window);
-                return;
-            }
-            match route {
-                DesktopRoute::Doc(id) => shell.state.open_header_doc_in_background_tab(id),
-                DesktopRoute::Tag(_) | DesktopRoute::Collection(_) => {
-                    let scope = shell.state.current_scope();
-                    shell.state.split.panes[0].push_background_tab(
-                        scope,
-                        route.clone(),
-                        DocViewMode::Page,
-                    );
-                    shell.state.split.sync_app_tab();
-                }
-                _ => return,
-            }
-            shell.save_local_workspaces();
-        }
-        RowOpenMode::SplitView => match route {
-            DesktopRoute::Doc(id) => shell.state.open_doc_in_split(id),
-            DesktopRoute::Tag(_) | DesktopRoute::Collection(_) => {
-                let scope = shell.state.current_scope();
-                shell
-                    .state
-                    .split
-                    .open_in_split(scope, route.clone(), DocViewMode::Page);
-            }
-            _ => return,
-        },
-        RowOpenMode::ActiveView => match route {
-            DesktopRoute::Doc(id) => shell.state.open_doc_in_active_pane(id),
-            _ => {
-                shell.state.navigate_active_pane(route.clone());
-                if !shell.state.web_chrome {
-                    shell.state.split.sync_app_tab();
-                }
-            }
-        },
-    }
-    close_drawer(&mut shell.state.sidebar, window);
-    cx.notify();
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SidebarRow {
@@ -148,6 +43,20 @@ pub(crate) enum SidebarRow {
     EmptySection(SidebarSection),
     Section(SidebarSection),
     Favorite(String),
+    /// A folder of the Favorites section: a favorite folder or a folder below one.
+    FavoriteFolder {
+        id: String,
+        ancestors: Vec<String>,
+        depth: usize,
+    },
+    /// A favorite collection or tag.
+    FavoriteGroup(FavoriteRef),
+    /// A document below a folder, collection, or tag of the Favorites section.
+    FavoriteDoc {
+        path: DocPath,
+        folder_id: Option<String>,
+        depth: usize,
+    },
     Folder {
         id: String,
         depth: usize,
@@ -174,6 +83,8 @@ pub(crate) enum SidebarRow {
 pub(crate) enum SidebarRowKey {
     Section(SidebarSection),
     Favorite(String),
+    FavoriteNode(FavoriteRef),
+    FavoriteFolderDescendant(Vec<String>),
     Folder(String),
     FolderDoc {
         folder_id: Option<String>,
@@ -198,6 +109,10 @@ impl SidebarRowKey {
         let (kind, hash) = match self {
             Self::Section(section) => ("sidebar-sec", *section as u64),
             Self::Favorite(doc_id) => ("sidebar-fav", ui::hash(doc_id)),
+            Self::FavoriteNode(target) => ("sidebar-fav-node", ui::hash(target)),
+            Self::FavoriteFolderDescendant(path) => {
+                ("sidebar-fav-folder-descendant", ui::hash(path))
+            }
             Self::Folder(id) => ("sidebar-folder", ui::hash(id)),
             Self::FolderDoc {
                 folder_id,
@@ -235,6 +150,8 @@ enum RowRef {
     EmptySection(SidebarSection),
     Section(SidebarSection),
     Favorite(u32),
+    /// A row of [`FavoriteRows`].
+    Fav(u32),
     Folder {
         parent_row: Option<u32>,
         child_idx: u32,
@@ -279,6 +196,7 @@ struct RowKey {
     sections: BTreeSet<SidebarSection>,
     folders: BTreeSet<String>,
     groups: BTreeSet<TreeGroup>,
+    favorites: BTreeSet<FavoriteExpansion>,
     docs: BTreeSet<DocPath>,
     show_linked: bool,
     workspace_id: String,
@@ -290,6 +208,7 @@ pub struct SidebarRowIndex {
     key: Option<RowKey>,
     rows: Vec<RowRef>,
     linked: LinkedRows,
+    favorites: FavoriteRows,
     list: Option<VirtualList>,
     viewport_height: f32,
     builds: u64,
@@ -341,6 +260,7 @@ impl SidebarRowIndex {
                 && k.sections == sidebar.expanded_sections
                 && k.folders == sidebar.expanded_folders
                 && k.groups == sidebar.expanded_groups
+                && k.favorites == sidebar.expanded_favorites
                 && k.docs == sidebar.expanded_docs
                 && k.show_linked == sidebar.show_linked_doc_in_sidebar()
                 && k.workspace_id == store.active_workspace().id
@@ -349,7 +269,15 @@ impl SidebarRowIndex {
         }
         self.rows.clear();
         self.linked.0.clear();
-        build_row_refs(&mut self.rows, &mut self.linked, sidebar, store, views);
+        self.favorites.0.clear();
+        build_row_refs(
+            &mut self.rows,
+            &mut self.linked,
+            &mut self.favorites,
+            sidebar,
+            store,
+            views,
+        );
         self.list = Some(VirtualList::variable(
             self.rows.iter().map(RowRef::extent).collect(),
         ));
@@ -360,6 +288,7 @@ impl SidebarRowIndex {
                 key.sections.clone_from(&sidebar.expanded_sections);
                 key.folders.clone_from(&sidebar.expanded_folders);
                 key.groups.clone_from(&sidebar.expanded_groups);
+                key.favorites.clone_from(&sidebar.expanded_favorites);
                 key.docs.clone_from(&sidebar.expanded_docs);
                 key.show_linked = sidebar.show_linked_doc_in_sidebar();
                 key.workspace_id.clone_from(&store.active_workspace().id);
@@ -371,6 +300,7 @@ impl SidebarRowIndex {
                     sections: sidebar.expanded_sections.clone(),
                     folders: sidebar.expanded_folders.clone(),
                     groups: sidebar.expanded_groups.clone(),
+                    favorites: sidebar.expanded_favorites.clone(),
                     docs: sidebar.expanded_docs.clone(),
                     show_linked: sidebar.show_linked_doc_in_sidebar(),
                     workspace_id: store.active_workspace().id.clone(),
@@ -385,6 +315,46 @@ impl SidebarRowIndex {
 pub(crate) enum TreeGroup {
     Collection(String),
     Tag(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FavoriteExpansion {
+    Folder(Vec<String>),
+    Group(FavoriteRef),
+}
+
+/// The expansion state of an expandable sidebar row.
+#[derive(Clone)]
+pub(super) enum Expand {
+    Folder(String),
+    Group(TreeGroup),
+    Favorite(FavoriteExpansion),
+}
+
+impl Expand {
+    fn is_open(&self, sidebar: &SidebarState) -> bool {
+        match self {
+            Self::Folder(id) => sidebar.expanded_folders.contains(id),
+            Self::Group(group) => sidebar.expanded_groups.contains(group),
+            Self::Favorite(target) => sidebar.expanded_favorites.contains(target),
+        }
+    }
+
+    fn toggle(&self, sidebar: &mut SidebarState) {
+        match self {
+            Self::Folder(id) => sidebar.toggle_folder(id),
+            Self::Group(group) => {
+                if !sidebar.expanded_groups.remove(group) {
+                    sidebar.expanded_groups.insert(group.clone());
+                }
+            }
+            Self::Favorite(target) => {
+                if !sidebar.expanded_favorites.remove(target) {
+                    sidebar.expanded_favorites.insert(target.clone());
+                }
+            }
+        }
+    }
 }
 
 struct ExpandedGroupsLookup<'a> {
@@ -435,6 +405,7 @@ impl<'a> ExpandedGroupsLookup<'a> {
 fn build_row_refs(
     rows: &mut Vec<RowRef>,
     linked: &mut LinkedRows,
+    favorites: &mut FavoriteRows,
     sidebar: &SidebarState,
     store: &DesktopDocStore,
     views: &DocViews,
@@ -443,6 +414,7 @@ fn build_row_refs(
     build_row_refs_with_lookup(
         rows,
         linked,
+        favorites,
         sidebar,
         store,
         views,
@@ -453,6 +425,7 @@ fn build_row_refs(
 fn build_row_refs_with_lookup(
     rows: &mut Vec<RowRef>,
     linked: &mut LinkedRows,
+    favorites: &mut FavoriteRows,
     sidebar: &SidebarState,
     store: &DesktopDocStore,
     views: &DocViews,
@@ -472,11 +445,7 @@ fn build_row_refs_with_lookup(
         let start = rows.len();
         match section {
             SidebarSection::Favorites => {
-                rows.reserve(views.favorites.len());
-                for (index, doc_id) in views.favorites.iter().enumerate() {
-                    rows.push(RowRef::Favorite(index as u32));
-                    linked.push_children(rows, sidebar, store, || DocRoot::Favorites, doc_id, 0);
-                }
+                push_favorite_rows(rows, favorites, linked, sidebar, store, views)
             }
             SidebarSection::Folders => {
                 push_folder_row_refs(rows, linked, &views.folders, sidebar, store)
@@ -637,11 +606,11 @@ fn resolve_folder_child<'a>(
 
 fn materialize_row(
     row_ref: &RowRef,
-    rows: &[RowRef],
-    linked: &LinkedRows,
+    index: &SidebarRowIndex,
     views: &DocViews,
     store: &DesktopDocStore,
 ) -> Option<SidebarRow> {
+    let (rows, linked) = (&index.rows, &index.linked);
     match row_ref {
         RowRef::Trash => Some(SidebarRow::Trash),
         RowRef::Import => Some(SidebarRow::Import),
@@ -651,8 +620,9 @@ fn materialize_row(
         RowRef::Favorite(idx) => views
             .favorites
             .get(*idx as usize)
-            .cloned()
-            .map(SidebarRow::Favorite),
+            .filter(|target| target.kind == FavoriteKind::Doc)
+            .map(|target| SidebarRow::Favorite(target.id.clone())),
+        RowRef::Fav(idx) => index.favorites.0.get(*idx as usize).cloned(),
         RowRef::Folder {
             parent_row,
             child_idx,
@@ -719,10 +689,19 @@ fn materialize_row(
 #[cfg(test)]
 fn build_rows(sidebar: &SidebarState, store: &DesktopDocStore) -> Vec<SidebarRow> {
     let views = store.views();
-    let (mut refs, mut linked) = (Vec::new(), LinkedRows::default());
-    build_row_refs(&mut refs, &mut linked, sidebar, store, &views);
-    refs.iter()
-        .filter_map(|row_ref| materialize_row(row_ref, &refs, &linked, &views, store))
+    let mut index = SidebarRowIndex::default();
+    build_row_refs(
+        &mut index.rows,
+        &mut index.linked,
+        &mut index.favorites,
+        sidebar,
+        store,
+        &views,
+    );
+    index
+        .rows
+        .iter()
+        .filter_map(|row_ref| materialize_row(row_ref, &index, &views, store))
         .collect()
 }
 
@@ -758,7 +737,7 @@ pub(crate) fn render_tree_rows(
         col = col.child(div().w_full().h(px(window.leading_spacer - ROW_GAP)));
     }
     for row_ref in &index.rows[window.visible_range.clone()] {
-        let Some(row) = materialize_row(row_ref, &index.rows, &index.linked, &views, store) else {
+        let Some(row) = materialize_row(row_ref, index, &views, store) else {
             continue;
         };
         let element = render_row(&row, sidebar, store, &views, active_route, palette, cx);
@@ -1385,6 +1364,7 @@ mod tests {
         build_row_refs(
             &mut refs,
             &mut LinkedRows::default(),
+            &mut FavoriteRows::default(),
             &sidebar,
             &store,
             &views,
@@ -1411,6 +1391,7 @@ mod tests {
         build_row_refs_with_lookup(
             &mut probed_refs,
             &mut LinkedRows::default(),
+            &mut FavoriteRows::default(),
             &sidebar,
             &store,
             &views,
@@ -1421,6 +1402,7 @@ mod tests {
         build_row_refs(
             &mut refs,
             &mut LinkedRows::default(),
+            &mut FavoriteRows::default(),
             &sidebar,
             &store,
             &views,
@@ -1459,6 +1441,7 @@ mod tests {
         build_row_refs_with_lookup(
             &mut probed_refs,
             &mut LinkedRows::default(),
+            &mut FavoriteRows::default(),
             &sidebar,
             &store,
             &views,
@@ -1469,6 +1452,7 @@ mod tests {
         build_row_refs(
             &mut refs,
             &mut LinkedRows::default(),
+            &mut FavoriteRows::default(),
             &sidebar,
             &store,
             &views,

@@ -14,23 +14,57 @@ use std::{
 use affine_client::{LinkGraph, WeightedSearchEngine};
 use affine_store::{
     sqlite::SqliteDocStorage,
-    workspace_db::{UserdataTableName, WorkspaceDb, WorkspaceDbTableName},
+    workspace_db::{LOCAL_USER_ID, UserdataTableName, WorkspaceDb, WorkspaceDbTableName},
 };
 use anyhow::{Context as _, Result};
 use blocksuite_playground_doc::try_random_client_id;
 
 use crate::doc_store::{
-    DesktopCollection, DesktopDocStore, DesktopWorkspace, LoadedWorkspace, WorkspaceKind,
-    load_workspace,
+    DesktopCollection, DesktopDocStore, DesktopWorkspace, LOCAL_DESKTOP_USER, LoadedWorkspace,
+    WorkspaceKind, load_workspace,
 };
 
+/// The stored state that opening a workspace reads: its ID, root, `db$` tables, `userdata$`
+/// settings and favorite tables, and blob count.
 type WorkspaceOpenPayload = (
     String,
     Vec<u8>,
     Vec<(WorkspaceDbTableName, Vec<u8>)>,
-    Option<Vec<u8>>,
+    [Option<Vec<u8>>; 2],
     usize,
 );
+
+/// Read a known local user's table. Other user IDs are accepted only for workspace settings.
+async fn read_userdata_table(
+    storage: &SqliteDocStorage,
+    doc_ids: &[String],
+    table: UserdataTableName,
+) -> Result<Option<Vec<u8>>> {
+    let suffix = format!("${}", table.as_str());
+    let other_user = (table != UserdataTableName::Favorite)
+        .then(|| {
+            doc_ids
+                .iter()
+                .find(|id| id.starts_with("userdata$") && id.ends_with(&suffix))
+                .cloned()
+        })
+        .flatten();
+    let candidates = [LOCAL_DESKTOP_USER, LOCAL_USER_ID, "u-demo"]
+        .map(|user| table.local_doc_id(user))
+        .into_iter()
+        .chain(other_user);
+    for doc_id in candidates {
+        if let Some(rec) = storage
+            .get_doc_readonly(&doc_id)
+            .await
+            .with_context(|| format!("failed to read SQLite user table `{doc_id}`"))?
+            && !rec.bin.is_empty()
+        {
+            return Ok(Some(rec.bin));
+        }
+    }
+    Ok(None)
+}
 
 enum SqliteWorkerReq {
     OpenWorkspace {
@@ -100,34 +134,14 @@ async fn read_workspace_snapshot(storage: &SqliteDocStorage) -> Result<Workspace
         }
     }
     let doc_ids = storage.list_doc_ids().await.unwrap_or_default();
-    let mut settings_id = doc_ids
-        .into_iter()
-        .find(|id| id.starts_with("userdata$") && id.ends_with("$settings"));
-    if settings_id.is_none() {
-        for candidate in ["userdata$local-user$settings", "userdata$u-demo$settings"] {
-            if let Ok(Some(rec)) = storage.get_doc_readonly(candidate).await
-                && !rec.bin.is_empty()
-            {
-                return Ok((space_id, root_bytes, db_tables, Some(rec.bin), blobs.len()));
-            }
-        }
+    let mut userdata = [None, None];
+    for (slot, table) in userdata
+        .iter_mut()
+        .zip([UserdataTableName::Settings, UserdataTableName::Favorite])
+    {
+        *slot = read_userdata_table(storage, &doc_ids, table).await?;
     }
-    let userdata_settings = if let Some(id) = settings_id.take() {
-        storage
-            .get_doc_readonly(&id)
-            .await?
-            .map(|rec| rec.bin)
-            .filter(|b| !b.is_empty())
-    } else {
-        None
-    };
-    Ok((
-        space_id,
-        root_bytes,
-        db_tables,
-        userdata_settings,
-        blobs.len(),
-    ))
+    Ok((space_id, root_bytes, db_tables, userdata, blobs.len()))
 }
 
 fn is_readonly_shm_error(err: &anyhow::Error) -> bool {
@@ -513,9 +527,10 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
             reply: reply_tx,
         })
         .map_err(|_| anyhow::anyhow!("sqlite read-only worker channel closed"))?;
-    let (space_id, root_bytes, db_tables, userdata_settings, blob_count) = reply_rx
-        .recv()
-        .context("receiving sqlite workspace open reply")??;
+    let (space_id, root_bytes, db_tables, [userdata_settings, userdata_favorite], blob_count) =
+        reply_rx
+            .recv()
+            .context("receiving sqlite workspace open reply")??;
 
     let client_id =
         try_random_client_id().context("failed to generate CSPRNG client_id for SQLite open")?;
@@ -523,7 +538,7 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
     let mut db = if !root_bytes.is_empty() {
         WorkspaceDb::from_root_update_v1(
             space_id.clone(),
-            "local-user",
+            LOCAL_DESKTOP_USER,
             client_id,
             &root_bytes,
             &[],
@@ -532,7 +547,7 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
             format!("failed to decode SQLite snapshots/updates for workspace root `{space_id}`")
         })?
     } else {
-        WorkspaceDb::new(space_id.clone(), "local-user", client_id)
+        WorkspaceDb::new(space_id.clone(), LOCAL_DESKTOP_USER, client_id)
     };
     for (table, bytes) in &db_tables {
         db.load_db_table(*table, bytes).with_context(|| {
@@ -545,6 +560,10 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
     if let Some(bytes) = &userdata_settings {
         db.load_userdata_table(UserdataTableName::Settings, bytes)
             .context("failed to decode SQLite workspace settings table")?;
+    }
+    if let Some(bytes) = &userdata_favorite {
+        db.load_userdata_table(UserdataTableName::Favorite, bytes)
+            .context("failed to decode SQLite workspace favorite table")?;
     }
     let pending_writebacks = db.pending_updates().len();
     let LoadedWorkspace {
@@ -1036,8 +1055,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    #[tokio::test]
+    async fn sqlite_favorite_lookup_skips_other_users() {
+        use affine_store::workspace_db::{FavoriteKind, FavoritePosition, FavoriteRef};
+
+        let storage = SqliteDocStorage::new(":memory:");
+        storage.connect().await.unwrap();
+        storage.set_space_id("workspace").await.unwrap();
+        let table = UserdataTableName::Favorite;
+        let alice_id = table.local_doc_id("alice");
+        let mut alice = WorkspaceDb::new("workspace", "alice", 11);
+        let bytes = alice
+            .place_favorite(
+                &FavoriteRef::new(FavoriteKind::Doc, "doc-arch"),
+                FavoritePosition::First,
+            )
+            .unwrap()
+            .unwrap();
+        storage.push_update(&alice_id, bytes, 1_000).await.unwrap();
+        assert!(
+            read_userdata_table(&storage, &[alice_id], table)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage.close().await;
+    }
+
     #[test]
-    fn open_sqlite_reads_db_prefixed_folders_and_doc_properties() {
+    fn open_sqlite_reads_db_prefixed_folders_doc_properties_and_local_user_favorites() {
+        use affine_store::workspace_db::{FavoriteKind, FavoritePosition, FavoriteRef};
+
         let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-db-tables-test");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
@@ -1082,7 +1130,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let pending = ws_db.drain_pending_updates();
+        let mut pending = ws_db.drain_pending_updates();
+        // `0.27.5` keeps the favorites of a local workspace under the `__local__` user.
+        let favorites = [
+            FavoriteRef::new(FavoriteKind::Folder, "folder-1"),
+            FavoriteRef::new(FavoriteKind::Doc, "doc-edgeless-journal"),
+        ];
+        let mut user_db = WorkspaceDb::new("ws-db-tables", "__local__", random_client_id());
+        for target in &favorites {
+            user_db
+                .place_favorite(target, FavoritePosition::Last)
+                .unwrap();
+        }
+        pending.extend(user_db.drain_pending_updates());
         assert!(
             pending
                 .iter()
@@ -1128,6 +1188,9 @@ mod tests {
         assert_eq!(doc.meta.default_mode, DocMode::Edgeless);
         assert_eq!(doc.meta.page_width, Some(crate::doc_store::PageWidth::Full));
         assert_eq!(doc.meta.journal_date.as_deref(), Some("2026-11-28"));
+        assert!(doc.meta.is_favorite);
+        assert_eq!(stats.favorite_docs, 1);
+        assert_eq!(store.views().favorites, favorites);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

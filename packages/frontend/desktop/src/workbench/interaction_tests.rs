@@ -398,44 +398,6 @@ fn narrow_workbench_drawer_and_centered_modals_fit_the_viewport() {
 }
 
 #[test]
-fn settings_and_mode_shortcuts_respect_modal_focus_and_document_history() {
-    use crate::{DesktopRoute, DocViewMode};
-
-    let app = Workbench::new(1280, 800);
-    let doc = app.shell(|view, _, _| view.state.split.active().active_route().clone());
-    let current_mode = || app.shell(|view, _, _| view.state.split.active().active_mode());
-    app.focus_paragraph(false);
-    app.key("alt-s");
-    assert_eq!(current_mode(), DocViewMode::Edgeless);
-    for shortcut in ["cmd-,", "ctrl-,"] {
-        app.key(shortcut);
-        app.shell(|view, _, _| assert_eq!(view.state.modal, Some(DesktopModal::Settings)));
-        app.key("alt-s");
-        assert_eq!(current_mode(), DocViewMode::Edgeless);
-        app.key("escape");
-    }
-    app.shell(|view, window, cx| {
-        view.state.navigate_active_pane(DesktopRoute::AllDocs);
-        window.focus(&view.focus_handle, cx);
-        cx.notify();
-    });
-    app.window.request_frame();
-    app.key("alt-s");
-    app.shell(|view, _, _| {
-        assert_eq!(
-            view.state.split.active().active_route(),
-            &DesktopRoute::AllDocs
-        );
-    });
-    app.click("desktop.topbar.nav_back");
-    app.shell(|view, _, _| assert_eq!(view.state.split.active().active_route(), &doc));
-    assert_eq!(current_mode(), DocViewMode::Edgeless);
-    app.click("edgeless.viewport");
-    app.key("alt-s");
-    assert_eq!(current_mode(), DocViewMode::Page);
-}
-
-#[test]
 fn workbench_shortcuts_and_sidebar_use_the_selected_default_mode() {
     let app = Workbench::new(1280, 800);
     let original = app.shell(|view, _, _| {
@@ -760,7 +722,7 @@ async fn tied_organize_drop_shows_insertion_and_reopens_in_local_workspace_and_s
                     .drag
                     .as_ref()
                     .and_then(|drag| drag.target.as_ref())
-                    .map(|target| target.placement()),
+                    .and_then(|target| target.placement()),
                 Some(placement)
             );
         });
@@ -796,5 +758,100 @@ async fn tied_organize_drop_shows_insertion_and_reopens_in_local_workspace_and_s
         assert_order(&reopened, ["A", "C", "B"], true);
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod favorite_folder {
+    use super::*;
+
+    #[test]
+    fn settings_and_mode_shortcuts_respect_modal_focus_and_document_history() {
+        use crate::{DesktopRoute, DocViewMode};
+
+        let app = Workbench::new(1280, 800);
+        let doc = app.shell(|view, _, _| view.state.split.active().active_route().clone());
+        let current_mode = || app.shell(|view, _, _| view.state.split.active().active_mode());
+        app.focus_paragraph(false);
+        app.key("alt-s");
+        assert_eq!(current_mode(), DocViewMode::Edgeless);
+        for shortcut in ["cmd-,", "ctrl-,"] {
+            app.key(shortcut);
+            app.shell(|view, _, _| assert_eq!(view.state.modal, Some(DesktopModal::Settings)));
+            app.key("alt-s");
+            assert_eq!(current_mode(), DocViewMode::Edgeless);
+            app.key("escape");
+        }
+        app.shell(|view, window, cx| {
+            view.state.navigate_active_pane(DesktopRoute::AllDocs);
+            window.focus(&view.focus_handle, cx);
+            cx.notify();
+        });
+        app.window.request_frame();
+        app.key("alt-s");
+        app.shell(|view, _, _| {
+            assert_eq!(
+                view.state.split.active().active_route(),
+                &DesktopRoute::AllDocs
+            );
+        });
+        app.click("desktop.topbar.nav_back");
+        app.shell(|view, _, _| assert_eq!(view.state.split.active().active_route(), &doc));
+        assert_eq!(current_mode(), DocViewMode::Edgeless);
+        app.click("edgeless.viewport");
+        app.key("alt-s");
+        assert_eq!(current_mode(), DocViewMode::Page);
+    }
+
+    #[test]
+    fn favorite_folder_clicks_expand_only_the_selected_path() {
+        use affine_store::workspace_db::{FavoriteKind, FavoriteRef};
+
+        let workbench = Workbench::new(1280, 800);
+        workbench.shell(|shell, _, cx| {
+            for id in ["f-eng", "f-desktop"] {
+                assert!(
+                    shell
+                        .state
+                        .store
+                        .toggle_favorite_target(&FavoriteRef::new(FavoriteKind::Folder, id))
+                );
+            }
+            cx.notify();
+        });
+        workbench.window.request_frame();
+
+        let parent = "desktop.sidebar.fav_folder.f-eng";
+        let child = "desktop.sidebar.fav_folder.f-desktop";
+        let nested = "desktop.sidebar.fav_folder.f-eng.f-desktop";
+        let expanded = |path: &[&str]| {
+            use crate::sidebar_tree::FavoriteExpansion;
+            workbench.shell(|shell, _, _| {
+                shell
+                    .state
+                    .sidebar
+                    .expanded_favorites
+                    .contains(&FavoriteExpansion::Folder(
+                        path.iter().map(|id| (*id).to_owned()).collect(),
+                    ))
+            })
+        };
+        let top_gap = || workbench.bounds(parent).top() - workbench.bounds(child).top();
+
+        workbench.click(parent);
+        assert_eq!(top_gap(), px(32.0));
+        workbench.click(nested);
+        assert!(expanded(&["f-eng", "f-desktop"]));
+        assert!(!expanded(&["f-desktop"]));
+        assert_eq!(top_gap(), px(32.0));
+
+        workbench.click(child);
+        assert!(expanded(&["f-desktop"]));
+        assert!(expanded(&["f-eng", "f-desktop"]));
+        assert!(top_gap() > px(32.0));
+        workbench.click(child);
+        assert!(!expanded(&["f-desktop"]));
+        assert!(expanded(&["f-eng", "f-desktop"]));
+        assert_eq!(top_gap(), px(32.0));
     }
 }

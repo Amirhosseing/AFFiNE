@@ -16,7 +16,8 @@ use affine_client::{LinkGraph, WeightedSearchEngine, domain::CollectionRule};
 use affine_store::{
     directory::WorkspaceDirectory,
     workspace_db::{
-        CollectionFilter, FolderRow, NavigationEdit, WorkspaceCollection, WorkspaceDb, WorkspaceTag,
+        CollectionFilter, FavoriteKind, FavoritePosition, FavoriteRef, FolderRow, NavigationEdit,
+        WorkspaceCollection, WorkspaceDb, WorkspaceTag,
     },
 };
 use std::collections::BTreeMap;
@@ -170,6 +171,20 @@ impl DesktopDocStore {
             }
         }
         store.seed_doc_trashed();
+        let favorites: Vec<String> = store
+            .docs
+            .values()
+            .filter(|entry| entry.meta.is_favorite)
+            .map(|entry| entry.meta.id.clone())
+            .collect();
+        let db = store.directory.db_mut();
+        for id in favorites {
+            let target = FavoriteRef::new(FavoriteKind::Doc, id);
+            if let Err(err) = db.place_favorite(&target, FavoritePosition::Last) {
+                eprintln!("desktop showcase favorite seed failed: {err}");
+            }
+        }
+        let _ = db.drain_pending_updates();
 
         store.folder_rows = vec![
             FolderRow {

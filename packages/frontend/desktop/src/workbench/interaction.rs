@@ -242,10 +242,7 @@ impl DesktopShellView {
         if candidate != drag.target || !was_active {
             drag.target = candidate.filter(|target| {
                 drag.belongs_to(&self.state.store)
-                    && self
-                        .state
-                        .store
-                        .can_drop_folder_row(&drag.source, target.placement())
+                    && target.accepts(&drag.source, &self.state.store)
             });
             cx.notify();
         }
@@ -263,10 +260,9 @@ impl DesktopShellView {
             && drag.belongs_to(&self.state.store)
             && let Some(target) = self.sidebar_rows.drag_rows.target_at(event.position)
         {
-            let placement = target.placement();
             self.sync_editors(cx);
-            if self.state.store.drop_folder_row(&drag.source, placement) {
-                if let Some(folder) = placement.expanded_folder() {
+            if target.drop(&drag.source, &mut self.state.store) {
+                if let Some(folder) = target.placement().and_then(|p| p.expanded_folder()) {
                     self.state
                         .sidebar
                         .expanded_folders

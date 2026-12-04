@@ -90,6 +90,7 @@ impl DesktopDocStore {
     pub fn bind_writer(&mut self, writer: SessionWriter) {
         self.writer = Some(writer);
         self.load_connected_navigation();
+        self.load_connected_favorites();
     }
 
     /// Detach the connected session. Later edits stay in memory only.

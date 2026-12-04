@@ -4,6 +4,8 @@
 #[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
 use affine_store::workspace_db::PendingDocUpdate;
 #[cfg(any(feature = "cloud-sync", test))]
+use affine_store::workspace_db::{TableDocId, UserdataTableName};
+#[cfg(any(feature = "cloud-sync", test))]
 use blocksuite_editor::EditorDocId;
 
 use crate::session::WorkspaceSession;
@@ -17,7 +19,7 @@ use crate::{
 };
 #[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
 use crate::{
-    doc_sync::{is_non_empty_update, parse_db_table_doc_id},
+    doc_sync::{is_non_empty_update, parse_table_doc_id},
     session::{UnhydratedDeltaOrigin, rotate_page_client_if_required},
     session_ops::RowStamp,
 };
@@ -35,7 +37,7 @@ impl WorkspaceSession {
         for doc_id in doc_ids {
             if !self.doc_sync.is_permanently_deleted(&doc_id)
                 && doc_id != self.space_id
-                && parse_db_table_doc_id(&doc_id).is_none()
+                && parse_table_doc_id(&doc_id, &self.user_id).is_none()
             {
                 self.disk_baseline_doc_ids.insert(doc_id);
             }
@@ -171,7 +173,7 @@ impl WorkspaceSession {
             self.push_remote_persist_update(doc_id, update_v1, now_ms);
             return Ok(true);
         }
-        if doc_id.starts_with("db$") {
+        if parse_table_doc_id(doc_id, &self.user_id).is_some() {
             return self.apply_remote_db_table_update(doc_id, update_v1, now_ms);
         }
         if self.doc_sync.is_permanently_deleted(doc_id) {
@@ -310,13 +312,22 @@ impl WorkspaceSession {
         update_v1: &[u8],
         now_ms: i64,
     ) -> ClientResult<bool> {
-        if let Some(table) = parse_db_table_doc_id(doc_id) {
-            self.directory
+        let snapshot = match parse_table_doc_id(doc_id, &self.user_id) {
+            Some(TableDocId::Userdata(UserdataTableName::Favorite)) => self
+                .directory
                 .lock_directory()
                 .db_mut()
-                .load_db_table(table, update_v1)?;
-        }
-        self.push_remote_persist_update(doc_id, update_v1, now_ms);
+                .merge_remote_favorites(update_v1)?,
+            Some(table) => {
+                self.directory
+                    .lock_directory()
+                    .db_mut()
+                    .load_table_doc(table, update_v1)?;
+                None
+            }
+            None => None,
+        };
+        self.push_remote_persist_update(doc_id, snapshot.as_deref().unwrap_or(update_v1), now_ms);
         Ok(true)
     }
 }

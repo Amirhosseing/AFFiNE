@@ -14,7 +14,9 @@ use affine_client::{
 
 use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
-    workspace_db::{FolderRow, USERDATA_TABLE_NAMES, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb},
+    workspace_db::{
+        FavoriteKind, FolderRow, USERDATA_TABLE_NAMES, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +37,9 @@ pub(crate) use views::{
     DerivedCache, DocViews, FolderChild, QUICK_SEARCH_DOC_LIMIT, SidebarFolderTree,
 };
 pub use writer::{PendingUpdates, SessionWriter, merge_pending_updates};
+
+/// The user of the `userdata$` tables of workspaces that this shell opens without an account.
+pub(crate) const LOCAL_DESKTOP_USER: &str = "local-user";
 
 /// Local vs Cloud workspace sync flavour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +199,7 @@ pub struct WorkspaceBucket {
 impl WorkspaceBucket {
     pub(crate) fn empty_for_workspace(workspace_id: &str) -> Option<Self> {
         let client_id = try_random_client_id().ok()?;
-        let mut db = WorkspaceDb::new(workspace_id, "local-user", client_id);
+        let mut db = WorkspaceDb::new(workspace_id, LOCAL_DESKTOP_USER, client_id);
         let _ = db.initialize_meta();
         let _ = db.drain_pending_updates();
         Some(Self {
@@ -360,8 +365,15 @@ impl DesktopDocStore {
         self.metas(&self.views().visible)
     }
 
+    /// Favorite documents that the sidebar shows, in favorite order.
     pub fn favorite_docs(&self) -> Vec<&DesktopDocMeta> {
-        self.metas(&self.views().favorites)
+        self.views()
+            .favorites
+            .iter()
+            .filter(|target| target.kind == FavoriteKind::Doc)
+            .filter_map(|target| self.docs.get(&target.id))
+            .map(|entry| &entry.meta)
+            .collect()
     }
 
     pub fn trashed_docs(&self) -> Vec<&DesktopDocMeta> {
@@ -583,6 +595,7 @@ impl DesktopDocStore {
 mod backup;
 mod database_backlinks;
 mod explorer_prefs;
+mod favorites;
 mod hydration;
 mod load;
 mod mutations;

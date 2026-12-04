@@ -1,8 +1,10 @@
+mod favorites;
 pub mod root_doc;
 mod root_doc_page_tags;
 pub mod share_destinations;
 pub mod tables;
 
+pub use favorites::{FavoriteKind, FavoritePosition, FavoriteRecord, FavoriteRef};
 pub use root_doc::{
     CreatePageOutcome, PageIdSource, PageMetaEntry, RemoteRootApply, WorkspaceRootDoc,
     derive_page_id_for_op, rotate_doc_session_client_if_required,
@@ -10,9 +12,9 @@ pub use root_doc::{
 pub use share_destinations::{CollectionFilter, NavigationEdit, WorkspaceCollection, WorkspaceTag};
 pub use tables::{
     DELETED_FLAG_KEY, DocCustomPropertyInfoRow, DocIntegrationRefRow, DocPropertiesRow,
-    ExplorerIconRow, FavoriteRow, FolderRow, PinnedCollectionRow, SettingsRow,
-    USERDATA_TABLE_NAMES, UserdataTableName, WORKSPACE_DB_TABLE_NAMES, WorkspaceDbTableName,
-    YjsTableDoc,
+    ExplorerIconRow, FavoriteRow, FolderRow, LOCAL_USER_ID, PinnedCollectionRow, SettingsRow,
+    TableDocId, USERDATA_TABLE_NAMES, UserdataTableName, WORKSPACE_DB_TABLE_NAMES,
+    WorkspaceDbTableName, YjsTableDoc,
 };
 
 use std::collections::BTreeMap;
@@ -42,6 +44,7 @@ pub struct WorkspaceDb {
     root: WorkspaceRootDoc,
     db_tables: BTreeMap<WorkspaceDbTableName, YjsTableDoc>,
     userdata_tables: BTreeMap<UserdataTableName, YjsTableDoc>,
+    favorite_needs_snapshot: bool,
     pending_updates: Vec<PendingDocUpdate>,
 }
 
@@ -58,6 +61,7 @@ impl WorkspaceDb {
             root,
             db_tables: BTreeMap::new(),
             userdata_tables: BTreeMap::new(),
+            favorite_needs_snapshot: false,
             pending_updates: Vec::new(),
         }
     }
@@ -83,6 +87,7 @@ impl WorkspaceDb {
             root,
             db_tables: BTreeMap::new(),
             userdata_tables: BTreeMap::new(),
+            favorite_needs_snapshot: false,
             pending_updates: Vec::new(),
         };
         for &(table, update) in initial_db_tables {
@@ -366,6 +371,39 @@ impl WorkspaceDb {
             self.record_update(doc_id, bytes.clone());
         }
         Ok(diff)
+    }
+
+    /// The table document `doc_id` names when it is a `db$` table or a `userdata$` table of
+    /// this user.
+    pub fn table_doc_id(&self, doc_id: &str) -> Option<TableDocId> {
+        TableDocId::parse(doc_id, &self.user_id)
+    }
+
+    /// Access a loaded `db$` or `userdata$` table without creating or mutating it.
+    pub fn table_doc(&self, table: TableDocId) -> Option<&YjsTableDoc> {
+        match table {
+            TableDocId::Db(table) => self.db_table(table),
+            TableDocId::Userdata(table) => self.userdata_table(table),
+        }
+    }
+
+    /// Load or CRDT-merge a `db$` or `userdata$` table document from encoded v1 bytes.
+    pub fn load_table_doc(&mut self, table: TableDocId, update: &[u8]) -> StoreResult<()> {
+        match table {
+            TableDocId::Db(table) => self.load_db_table(table, update),
+            TableDocId::Userdata(table) => self.load_userdata_table(table, update),
+        }
+    }
+
+    /// The stored IDs from which to load the `userdata$` `table` of this user, in order of
+    /// preference: the table of this user, then the table of a local workspace. A workspace that
+    /// `0.27.5` created locally keeps its user tables under [`LOCAL_USER_ID`].
+    pub fn userdata_load_ids(&self, table: UserdataTableName) -> Vec<String> {
+        let mut ids = vec![table.local_doc_id(&self.user_id)];
+        if self.user_id != LOCAL_USER_ID {
+            ids.push(table.local_doc_id(LOCAL_USER_ID));
+        }
+        ids
     }
 
     /// Access a loaded `db$` table without creating or mutating it.

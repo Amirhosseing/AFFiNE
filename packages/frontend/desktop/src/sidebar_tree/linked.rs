@@ -13,6 +13,20 @@ pub(crate) enum DocRoot {
     Folder(String),
     Collection(String),
     Tag(String),
+    /// A placement below a folder, collection, or tag of the Favorites section.
+    InFavorites(Box<DocRoot>),
+}
+
+impl fmt::Display for DocRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Favorites => f.write_str("fav"),
+            Self::Folder(link) => write!(f, "fdoc:{link}"),
+            Self::Collection(id) => write!(f, "col:{id}"),
+            Self::Tag(id) => write!(f, "tag:{id}"),
+            Self::InFavorites(root) => write!(f, "fav-{root}"),
+        }
+    }
 }
 
 /// A document row of the sidebar tree: its placement and the documents from the top of the
@@ -56,12 +70,7 @@ impl DocPath {
 
 impl fmt::Display for DocPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.root {
-            DocRoot::Favorites => f.write_str("fav")?,
-            DocRoot::Folder(link) => write!(f, "fdoc:{link}")?,
-            DocRoot::Collection(id) => write!(f, "col:{id}")?,
-            DocRoot::Tag(id) => write!(f, "tag:{id}")?,
-        }
+        write!(f, "{}", self.root)?;
         for doc in &self.docs {
             write!(f, "/{doc}")?;
         }

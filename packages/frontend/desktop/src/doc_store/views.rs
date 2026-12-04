@@ -15,7 +15,7 @@ use affine_client::{
     domain::{CompiledCollection, FilterScope},
 };
 
-use affine_store::workspace_db::{WorkspaceDb, WorkspaceTag};
+use affine_store::workspace_db::{FavoriteRef, WorkspaceDb, WorkspaceTag};
 use blocksuite_editor::match_exact_substring_utf16;
 use ui_tokens::ThemeTokens;
 
@@ -143,7 +143,8 @@ impl SidebarFolderTree {
 #[derive(Debug, Default)]
 pub(crate) struct DocViews {
     pub(crate) visible: Vec<String>,
-    pub(crate) favorites: Vec<String>,
+    /// Favorites that the sidebar shows, in favorite order.
+    pub(crate) favorites: Vec<FavoriteRef>,
     pub(crate) trashed: Vec<String>,
     pub(crate) journals: Vec<String>,
     pub(crate) tags: Vec<VisibleTag>,
@@ -239,7 +240,6 @@ impl DocViews {
                 .cmp(&a.updated_at_ms)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let favorites = visible.iter().copied().filter(|d| d.is_favorite).collect();
         let mut trashed: Vec<&DesktopDocMeta> = store
             .docs
             .values()
@@ -255,6 +255,8 @@ impl DocViews {
         journals.sort_by(|a, b| b.journal_date.cmp(&a.journal_date).then(a.id.cmp(&b.id)));
 
         let tags = visible_tags(store, &visible);
+        let folders = SidebarFolderTree::build(store.folder_forest().as_deref(), store);
+        let favorites = Self::visible_favorites(store, &folders, &tags);
         let mut scratch = String::new();
         let collection_counts = store
             .collections
@@ -268,9 +270,9 @@ impl DocViews {
             })
             .collect();
         Self {
-            folders: SidebarFolderTree::build(store.folder_forest().as_deref(), store),
+            folders,
             visible: ids(visible),
-            favorites: ids(favorites),
+            favorites,
             trashed: ids(trashed),
             journals: ids(journals),
             tags,

@@ -518,7 +518,7 @@ async fn mobile_shell_favorite_and_folder_subtree_persist_across_sqlite_reopen()
 
     assert!(
         state2.doc_by_id(&doc_id).expect("reloaded doc").is_favorite,
-        "favorite flag must persist in db$docProperties across SQLite reopen"
+        "favorite flag must persist in the user favorites table across SQLite reopen"
     );
     let folder_ids: Vec<&str> = state2
         .active_workspace()
@@ -606,5 +606,50 @@ fn remote_doc_properties_project_without_a_root_change() {
         let row = state.doc_by_id(id).unwrap();
         assert_eq!(row.is_favorite, favorite);
         assert_eq!(row.journal_date.as_deref(), journal);
+    }
+}
+
+#[test]
+fn remote_favorite_table_updates_refresh_mobile_projection() {
+    use affine_store::workspace_db::{
+        FavoriteKind, FavoritePosition, FavoriteRef, UserdataTableName, WorkspaceDb,
+    };
+
+    let session = WorkspaceSession::new(
+        "ws-favorites",
+        "user",
+        410,
+        HostKind::Native,
+        "local",
+        "https://app.affine.pro",
+        100,
+    )
+    .unwrap();
+    let mut bridge = MobileWorkspaceBridge::new(session);
+    let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-28");
+    let (doc, _) = bridge
+        .create_and_open_document(&mut state, "Page", None, 200)
+        .unwrap();
+    let id = doc.id.as_str();
+    bridge.sync_into_state(&mut state, 300);
+    assert!(!state.doc_by_id(id).unwrap().is_favorite);
+
+    let mut remote = WorkspaceDb::new("ws-favorites", "user", 411);
+    let favorite = FavoriteRef::new(FavoriteKind::Doc, id);
+    let added = remote
+        .place_favorite(&favorite, FavoritePosition::First)
+        .unwrap()
+        .unwrap();
+    let removed = remote.remove_favorite(&favorite).unwrap().unwrap();
+    for (update, expected) in [(added, true), (removed, false)] {
+        bridge
+            .session()
+            .directory()
+            .lock_directory()
+            .db_mut()
+            .load_userdata_table(UserdataTableName::Favorite, &update)
+            .unwrap();
+        bridge.sync_into_state(&mut state, 300);
+        assert_eq!(state.doc_by_id(id).unwrap().is_favorite, expected);
     }
 }

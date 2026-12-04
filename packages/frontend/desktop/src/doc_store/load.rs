@@ -1,10 +1,12 @@
 //! Workspace loading from stored CRDT state for [`DesktopDocStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
-    workspace_db::{DocPropertiesRow, FolderRow, WorkspaceDb, WorkspaceDbTableName},
+    workspace_db::{
+        DocPropertiesRow, FavoriteKind, FavoriteRef, FolderRow, WorkspaceDb, WorkspaceDbTableName,
+    },
 };
 use anyhow::{Context as _, Result};
 use blocksuite_playground_doc::session::PageDocSession;
@@ -42,6 +44,7 @@ pub(crate) fn load_workspace(db: WorkspaceDb, client_id: u64) -> Result<LoadedWo
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
+    let favorites: HashSet<FavoriteRef> = db.favorites().into_iter().map(|r| r.target).collect();
     let root_pages = db.root().list_pages().with_context(|| {
         format!(
             "failed to list pages from workspace root `{}`",
@@ -63,10 +66,7 @@ pub(crate) fn load_workspace(db: WorkspaceDb, client_id: u64) -> Result<LoadedWo
             default_mode: DocMode::from_wire(props.and_then(|p| p.primary_mode.as_deref())),
             page_width: PageWidth::from_wire(props.and_then(|p| p.page_width.as_deref())),
             tags: page.tags.clone(),
-            is_favorite: props
-                .and_then(|p| p.custom_fields.get("favorite"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            is_favorite: favorites.contains(&FavoriteRef::new(FavoriteKind::Doc, &page.id)),
             trashed: page.trashed,
             journal_date: props
                 .and_then(|p| p.journal.clone())

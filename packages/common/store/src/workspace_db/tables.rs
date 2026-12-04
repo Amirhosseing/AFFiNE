@@ -129,6 +129,45 @@ impl UserdataTableName {
     }
 }
 
+/// The user ID of `userdata$` tables in a local workspace or without an account
+/// (`0.27.5` `WorkspaceDBService.userdataDB$`).
+pub const LOCAL_USER_ID: &str = "__local__";
+
+/// A `db$` or `userdata$` table document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum TableDocId {
+    Db(WorkspaceDbTableName),
+    Userdata(UserdataTableName),
+}
+
+impl TableDocId {
+    /// Parse a local table document ID. `userdata$` tables of other users are no table of this
+    /// session.
+    pub fn parse(doc_id: &str, user_id: &str) -> Option<Self> {
+        if let Some(name) = doc_id.strip_prefix("db$") {
+            return WORKSPACE_DB_TABLE_NAMES
+                .iter()
+                .find(|t| t.as_str() == name)
+                .map(|t| Self::Db(*t));
+        }
+        let name = doc_id
+            .strip_prefix("userdata$")?
+            .strip_prefix(user_id)?
+            .strip_prefix('$')?;
+        USERDATA_TABLE_NAMES
+            .iter()
+            .find(|t| t.as_str() == name)
+            .map(|t| Self::Userdata(*t))
+    }
+
+    pub fn local_doc_id(self, user_id: &str) -> String {
+        match self {
+            Self::Db(table) => table.local_doc_id(),
+            Self::Userdata(table) => table.local_doc_id(user_id),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderRow {

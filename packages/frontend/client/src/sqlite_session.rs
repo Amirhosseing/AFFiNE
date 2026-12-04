@@ -14,7 +14,10 @@ use affine_store::{
         BlobRecord, CheckedAdvance, PeerProof, PendingBlobUpload, SetBlob, SqliteDocStorage,
         UpdateStamp, millis_to_naive_utc, naive_utc_to_millis, resolve_workspace_db_path,
     },
-    workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb, WorkspaceDbTableName},
+    workspace_db::{
+        PendingDocUpdate, UserdataTableName, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb,
+        WorkspaceDbTableName,
+    },
 };
 use blocksuite_playground_doc::session::PageDocSession;
 
@@ -100,8 +103,8 @@ impl SqliteWorkspaceStore {
         &self.storage
     }
 
-    /// Load or initialize a [`WorkspaceSession`] from the persisted root document and `db$*`
-    /// metadata tables. Subdocs hydrate lazily on demand via [`Self::open_or_hydrate_document`].
+    /// Load or initialize a [`WorkspaceSession`] from the persisted root document, the `db$*`
+    /// metadata tables, and the favorite table of the user. Subdocs hydrate lazily on demand via [`Self::open_or_hydrate_document`].
     /// When `server_id` is not empty, the session records the IDs and clocks of the documents
     /// whose local changes are not yet pushed to that server, and loads no subdoc for them:
     /// [`Self::flush_session_mutations`] loads them in small batches once connected.
@@ -126,13 +129,21 @@ impl SqliteWorkspaceStore {
                 .iter()
                 .map(|(t, bin)| (*t, bin.as_slice()))
                 .collect();
-            WorkspaceDb::from_root_update_v1(
+            let mut db = WorkspaceDb::from_root_update_v1(
                 &self.space_id,
                 user_id,
                 client_id,
                 &root_rec.bin,
                 &table_refs,
-            )?
+            )?;
+            let favorite = UserdataTableName::Favorite;
+            for doc_id in db.userdata_load_ids(favorite) {
+                if let Some(rec) = self.storage.get_doc(&doc_id).await? {
+                    db.load_favorite_table(&doc_id, &rec.bin)?;
+                    break;
+                }
+            }
+            db
         } else if self.storage.is_read_only() {
             return Err(ClientError::Store(
                 "read-only workspace SQLite file has no root document".into(),
@@ -878,6 +889,111 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn favorites_survive_cold_reopen_after_local_or_remote_first_write() {
+        use affine_store::workspace_db::{
+            FavoriteKind, FavoritePosition, FavoriteRef, UserdataTableName, WorkspaceDbTableName,
+        };
+
+        let dir = temp_dir("favorites");
+        let store = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws-fav")
+            .await
+            .unwrap();
+        let mut session = open_session(&store, 21).await;
+        let folder = FavoriteRef::new(FavoriteKind::Folder, "f-1");
+        assert!(session.set_doc_favorite("doc-a", true, 1_100).unwrap());
+        assert!(!session.set_doc_favorite("doc-a", true, 1_100).unwrap());
+        assert!(
+            session
+                .place_favorite(
+                    &folder,
+                    FavoritePosition::After(&FavoriteRef::new(FavoriteKind::Doc, "doc-a")),
+                    1_200
+                )
+                .unwrap()
+        );
+        assert!(session.is_doc_favorite("doc-a"));
+        store
+            .flush_session_mutations(&mut session, None, 1_300)
+            .await
+            .unwrap();
+        let own = UserdataTableName::Favorite.local_doc_id("u-1");
+        let stored = store.storage().get_doc(&own).await.unwrap().unwrap();
+        assert!(
+            store
+                .storage()
+                .get_doc(&WorkspaceDbTableName::DocProperties.local_doc_id())
+                .await
+                .unwrap()
+                .is_none(),
+            "favorites write no document property"
+        );
+
+        let keys = |session: &WorkspaceSession| -> Vec<String> {
+            session
+                .favorites()
+                .into_iter()
+                .map(|f| f.target.key())
+                .collect()
+        };
+        let reopened = open_session(&store, 22).await;
+        assert_eq!(keys(&reopened), ["doc:doc-a", "folder:f-1"]);
+
+        // Without a table of its own, the session reads the table of a local workspace.
+        let local = UserdataTableName::Favorite.local_doc_id("__local__");
+        store.storage().delete_doc(&own).await.unwrap();
+        store
+            .storage()
+            .push_update(&local, stored.bin, 1_400)
+            .await
+            .unwrap();
+        let mut adopted = open_session(&store, 23).await;
+        assert_eq!(keys(&adopted), ["doc:doc-a", "folder:f-1"]);
+        assert!(adopted.set_doc_favorite("doc-a", false, 1_500).unwrap());
+        assert_eq!(keys(&adopted), ["folder:f-1"]);
+        store
+            .flush_session_mutations(&mut adopted, None, 1_600)
+            .await
+            .unwrap();
+        store.close().await;
+
+        let cold = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws-fav")
+            .await
+            .unwrap();
+        assert!(cold.storage().get_doc(&own).await.unwrap().is_some());
+        assert_eq!(keys(&open_session(&cold, 24).await), ["folder:f-1"]);
+
+        cold.storage().delete_doc(&own).await.unwrap();
+        let mut adopted = open_session(&cold, 25).await;
+        assert_eq!(keys(&adopted), ["doc:doc-a", "folder:f-1"]);
+        let mut remote = WorkspaceDb::new("ws-fav", "u-1", 26);
+        let remote_tag = FavoriteRef::new(FavoriteKind::Tag, "remote");
+        let update = remote
+            .place_favorite(&remote_tag, FavoritePosition::First)
+            .unwrap()
+            .unwrap();
+        assert!(
+            adopted
+                .apply_remote_update_bytes(&own, &update, 1_700)
+                .unwrap()
+        );
+        cold.flush_session_mutations(&mut adopted, None, 1_800)
+            .await
+            .unwrap();
+        cold.close().await;
+
+        let cold = SqliteWorkspaceStore::open(&dir, "workspace", "local", "ws-fav")
+            .await
+            .unwrap();
+        assert!(cold.storage().get_doc(&own).await.unwrap().is_some());
+        assert_eq!(
+            keys(&open_session(&cold, 27).await),
+            ["doc:doc-a", "tag:remote", "folder:f-1"]
+        );
+        cold.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

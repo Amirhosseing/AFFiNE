@@ -11,7 +11,10 @@ use ui_tokens::FONT_SANS;
 use crate::{
     DesktopFlexExt, DesktopPalette, JOURNAL_ICON_SVG, SETTINGS_ICON_SVG,
     doc_store::DesktopDocStore,
-    sidebar_tree::{DocPath, SidebarRowIndex, SidebarRowKey, TreeGroup, nav_row, render_tree_rows},
+    sidebar_tree::{
+        DocPath, FavoriteExpansion, SidebarRowIndex, SidebarRowKey, TreeGroup, nav_row,
+        render_tree_rows,
+    },
     split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
@@ -50,6 +53,9 @@ pub struct SidebarState {
     pub expanded_folders: BTreeSet<String>,
     pub workspace_menu_open: bool,
     pub(crate) expanded_groups: BTreeSet<TreeGroup>,
+    /// Expanded folders, collections, and tags of the Favorites section. They expand apart
+    /// from the same items in the other sections.
+    pub(crate) expanded_favorites: BTreeSet<FavoriteExpansion>,
     /// Expanded document rows. A document row shows the documents that it links to.
     pub(crate) expanded_docs: BTreeSet<DocPath>,
     show_linked_doc_in_sidebar: bool,
@@ -78,6 +84,7 @@ impl Default for SidebarState {
             ]),
             workspace_menu_open: false,
             expanded_groups: BTreeSet::new(),
+            expanded_favorites: BTreeSet::new(),
             expanded_docs: BTreeSet::new(),
             show_linked_doc_in_sidebar: stored_show_linked_doc(),
             hovered_row: None,

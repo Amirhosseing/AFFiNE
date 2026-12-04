@@ -9,13 +9,13 @@ use affine_store::{
         DocLifecycleAction, PushDocIntent, SPACE_DELETE_DOC, SPACE_DOC_LIFECYCLE, SPACE_JOIN_BATCH,
         SPACE_LOAD_DOC, SPACE_LOAD_DOC_TIMESTAMPS, SpaceSyncEvent, SpaceSyncState,
     },
-    workspace_db::{PendingDocUpdate, WORKSPACE_DB_TABLE_NAMES, WorkspaceDbTableName},
+    workspace_db::{PendingDocUpdate, TableDocId, UserdataTableName, WORKSPACE_DB_TABLE_NAMES},
 };
 #[cfg(feature = "cloud-sync")]
 use blocksuite_playground_doc::session::PageDocSession;
 
 #[cfg(feature = "cloud-sync")]
-use super::parse_db_table_doc_id;
+use super::parse_table_doc_id;
 #[cfg(feature = "cloud-sync")]
 use crate::{ClientError, ClientResult, session::WorkspaceSession, session_ops::RowStamp};
 
@@ -31,7 +31,7 @@ fn is_usable_state_vector(sv: &[u8]) -> bool {
 #[cfg(feature = "cloud-sync")]
 enum ManagedDocKind {
     Root,
-    DbTable(WorkspaceDbTableName),
+    Table(TableDocId),
     Page,
 }
 
@@ -196,8 +196,12 @@ impl WorkspaceSession {
         if !self.doc_sync.is_load_in_flight(&root_id) {
             self.dispatch_incremental_load(&root_id, now_ms);
         }
-        for &table in WORKSPACE_DB_TABLE_NAMES {
-            let table_doc_id = table.local_doc_id();
+        let tables = WORKSPACE_DB_TABLE_NAMES
+            .iter()
+            .map(|&table| TableDocId::Db(table))
+            .chain([TableDocId::Userdata(UserdataTableName::Favorite)]);
+        for table in tables {
+            let table_doc_id = table.local_doc_id(&self.user_id);
             if !self.doc_sync.is_load_in_flight(&table_doc_id)
                 && !self.doc_sync.is_synced(&table_doc_id)
             {
@@ -238,8 +242,8 @@ impl WorkspaceSession {
     fn classify_doc(&self, doc_id: &str) -> ManagedDocKind {
         if doc_id == self.space_id {
             ManagedDocKind::Root
-        } else if let Some(table) = parse_db_table_doc_id(doc_id) {
-            ManagedDocKind::DbTable(table)
+        } else if let Some(table) = parse_table_doc_id(doc_id, &self.user_id) {
+            ManagedDocKind::Table(table)
         } else {
             ManagedDocKind::Page
         }
@@ -248,11 +252,11 @@ impl WorkspaceSession {
     fn doc_exists_locally(&self, doc_id: &str) -> bool {
         match self.classify_doc(doc_id) {
             ManagedDocKind::Root => true,
-            ManagedDocKind::DbTable(table) => self
+            ManagedDocKind::Table(table) => self
                 .directory
                 .lock_directory()
                 .db()
-                .db_table(table)
+                .table_doc(table)
                 .is_some(),
             ManagedDocKind::Page => {
                 self.open_docs.contains_key(doc_id)
@@ -270,11 +274,11 @@ impl WorkspaceSession {
                 .root()
                 .encode_state_vector_v1()
                 .ok(),
-            ManagedDocKind::DbTable(table) => self
+            ManagedDocKind::Table(table) => self
                 .directory
                 .lock_directory()
                 .db()
-                .db_table(table)
+                .table_doc(table)
                 .and_then(|t| t.encode_state_vector_v1().ok()),
             ManagedDocKind::Page => self
                 .open_docs
@@ -294,11 +298,11 @@ impl WorkspaceSession {
                 .encode_diff_v1(remote_sv)
                 .map(Some)
                 .map_err(|e| ClientError::Store(e.to_string())),
-            ManagedDocKind::DbTable(table) => self
+            ManagedDocKind::Table(table) => self
                 .directory
                 .lock_directory()
                 .db()
-                .db_table(table)
+                .table_doc(table)
                 .map(|t| {
                     t.encode_diff_v1(remote_sv)
                         .map_err(|e| ClientError::Store(e.to_string()))
@@ -326,11 +330,11 @@ impl WorkspaceSession {
                 .encode_update_v1()
                 .map(Some)
                 .map_err(|e| ClientError::Store(e.to_string())),
-            ManagedDocKind::DbTable(table) => self
+            ManagedDocKind::Table(table) => self
                 .directory
                 .lock_directory()
                 .db()
-                .db_table(table)
+                .table_doc(table)
                 .map(|t| {
                     t.encode_update_v1()
                         .map_err(|e| ClientError::Store(e.to_string()))
@@ -415,7 +419,7 @@ impl WorkspaceSession {
                     && self.apply_remote_update_bytes(doc_id, missing, now_ms)?;
                 return self.reconcile_loaded_doc(doc_id, state, should_reconcile, applied, now_ms);
             }
-            ManagedDocKind::DbTable(_) => {
+            ManagedDocKind::Table(_) => {
                 let applied = is_non_empty_update(missing)
                     && self.apply_remote_db_table_update(doc_id, missing, now_ms)?;
                 return self.reconcile_loaded_doc(doc_id, state, should_reconcile, applied, now_ms);
@@ -575,13 +579,14 @@ impl WorkspaceSession {
 
     fn handle_doc_timestamps_loaded(&mut self, timestamps: &BTreeMap<String, i64>, now_ms: i64) {
         let space_id = &self.space_id;
+        let user_id = &self.user_id;
         let open_docs = &self.open_docs;
         let unopened_unpushed_docs = &self.unopened_unpushed_docs;
         let advanced = self
             .doc_sync
             .on_doc_timestamps_loaded(timestamps, now_ms, |id| {
                 id == space_id
-                    || parse_db_table_doc_id(id).is_some()
+                    || parse_table_doc_id(id, user_id).is_some()
                     || open_docs.contains_key(id)
                     || unopened_unpushed_docs.contains_key(id)
             });
@@ -590,7 +595,7 @@ impl WorkspaceSession {
         }
         for doc_id in advanced {
             let is_managed = doc_id == self.space_id
-                || parse_db_table_doc_id(&doc_id).is_some()
+                || parse_table_doc_id(&doc_id, &self.user_id).is_some()
                 || self.open_docs.contains_key(&doc_id);
             if !is_managed || self.doc_sync.is_permanently_deleted(&doc_id) {
                 continue;

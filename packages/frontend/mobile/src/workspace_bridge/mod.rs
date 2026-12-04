@@ -13,7 +13,8 @@ use affine_client::{HostBridge, SqliteWorkspaceStore};
 #[cfg(not(target_family = "wasm"))]
 use affine_store::sync::SpaceSyncEvent;
 use affine_store::workspace_db::{
-    DocPropertiesRow, FolderRow, PendingDocUpdate, WorkspaceDbTableName,
+    DocPropertiesRow, FavoriteKind, FolderRow, PendingDocUpdate, UserdataTableName,
+    WorkspaceDbTableName,
 };
 use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
 
@@ -117,6 +118,7 @@ pub struct MobileWorkspaceBridge {
     projected_root_rev: Option<u64>,
     projected_folders_rev: Option<u64>,
     projected_doc_props_rev: Option<u64>,
+    projected_favorites_rev: Option<u64>,
     pruned_non_session_docs: bool,
     /// Root-document page IDs of the last projection and the workspace it went into, so a page
     /// that leaves the root document leaves the shell too while shell-only drafts stay.
@@ -137,6 +139,7 @@ impl MobileWorkspaceBridge {
             projected_root_rev: None,
             projected_folders_rev: None,
             projected_doc_props_rev: None,
+            projected_favorites_rev: None,
             pruned_non_session_docs: false,
             session_doc_ids: HashSet::new(),
             projected_workspace: None,
@@ -348,12 +351,12 @@ impl MobileWorkspaceBridge {
         self.projected_folders_rev = Some(folders_rev);
     }
 
-    /// Project root-doc metadata and `db$folders` into `state` only when their revisions changed.
+    /// Project root metadata, folders, document properties, and favorites when their revisions change.
     /// Pages that left the root document (for example after a permanent delete in another
     /// session) leave the shell with their cached bytes; shell-only drafts that never reached
     /// the root document stay. The first projection evicts non-session showcase docs.
     fn sync_root_and_folders_into_state(&mut self, state: &mut MobileAppState, now_ms: i64) {
-        let (root_rev, folders_rev, props_rev) = {
+        let (root_rev, folders_rev, props_rev, favorites_rev) = {
             let dir = self.session.directory().lock_directory();
             let db = dir.db();
             let root_rev = db.root().revision();
@@ -365,11 +368,15 @@ impl MobileWorkspaceBridge {
                 .db_table(WorkspaceDbTableName::DocProperties)
                 .map(|table| table.revision())
                 .unwrap_or(0);
-            (root_rev, folders_rev, props_rev)
+            let favorites_rev = db
+                .userdata_table(UserdataTableName::Favorite)
+                .map(|table| table.revision());
+            (root_rev, folders_rev, props_rev, favorites_rev)
         };
         self.sync_folders_into_state(state, folders_rev);
         if self.projected_root_rev == Some(root_rev)
             && self.projected_doc_props_rev == Some(props_rev)
+            && self.projected_favorites_rev == favorites_rev
         {
             return;
         }
@@ -392,7 +399,12 @@ impl MobileWorkspaceBridge {
                 .and_then(|table| table.list_rows::<DocPropertiesRow>().ok())
                 .unwrap_or_default();
             let mut journals = BTreeMap::new();
-            let mut favorites = HashSet::new();
+            let favorites: HashSet<_> = db
+                .favorites()
+                .into_iter()
+                .filter(|record| record.target.kind == FavoriteKind::Doc)
+                .map(|record| record.target.id)
+                .collect();
             let mut edgeless = HashSet::new();
             for row in prop_rows {
                 if DocMode::from_wire(row.primary_mode.as_deref()) == DocMode::Edgeless {
@@ -400,14 +412,6 @@ impl MobileWorkspaceBridge {
                 }
                 if let Some(date) = row.journal {
                     journals.insert(row.id.clone(), date);
-                }
-                if row
-                    .custom_fields
-                    .get("favorite")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    favorites.insert(row.id);
                 }
             }
             (pages, journals, favorites, edgeless, tags)
@@ -512,6 +516,7 @@ impl MobileWorkspaceBridge {
         self.projected_workspace = Some(ws_id);
         self.projected_root_rev = Some(root_rev);
         self.projected_doc_props_rev = Some(props_rev);
+        self.projected_favorites_rev = favorites_rev;
     }
 
     /// Store the session's CRDT bytes of `doc_id` in the shell cache and remember that the

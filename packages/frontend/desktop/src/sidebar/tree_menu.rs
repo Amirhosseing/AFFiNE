@@ -1,6 +1,9 @@
 //! Sidebar tree commands and rename menu.
 
-use affine_store::{directory::DocMode, workspace_db::derive_page_id_for_op};
+use affine_store::{
+    directory::DocMode,
+    workspace_db::{FavoriteKind, FavoriteRef, derive_page_id_for_op},
+};
 use blocksuite_playground_doc::{
     schema::{BlockSpec, ParagraphType},
     session::PageDocSession,
@@ -45,6 +48,18 @@ pub(crate) enum TreeTarget {
 }
 
 impl TreeTarget {
+    /// The entity that `Add to favourites` adds.
+    fn favorite(&self) -> Option<FavoriteRef> {
+        let (kind, id) = match self {
+            Self::Doc { id, .. } => (FavoriteKind::Doc, id),
+            Self::Folder(id) => (FavoriteKind::Folder, id),
+            Self::Group(DesktopRoute::Tag(id)) => (FavoriteKind::Tag, id),
+            Self::Group(DesktopRoute::Collection(id)) => (FavoriteKind::Collection, id),
+            _ => return None,
+        };
+        Some(FavoriteRef::new(kind, id.as_str()))
+    }
+
     pub(crate) fn has_placement(&self) -> bool {
         matches!(
             self,
@@ -253,13 +268,9 @@ impl TreeMenu {
         position: Point<Pixels>,
         state: &crate::DesktopAppState,
     ) -> Self {
-        let favorite = match &target {
-            TreeTarget::Doc { id, .. } => state
-                .store
-                .get_doc(id)
-                .is_some_and(|doc| doc.meta.is_favorite),
-            _ => false,
-        };
+        let favorite = target
+            .favorite()
+            .is_some_and(|target| state.store.is_favorite(&target));
         Self {
             target,
             position,
@@ -283,14 +294,20 @@ impl TreeMenu {
                 RemovePlacement,
                 Trash,
             ],
-            TreeTarget::Folder(_) => &[ChildDoc, ChildFolder, Rename, DeleteFolder],
-            TreeTarget::Group(DesktopRoute::Tag(_)) => {
-                &[ChildDoc, OpenTab, OpenSplit, Rename, DeleteGroup]
-            }
+            TreeTarget::Folder(_) => &[ChildDoc, ChildFolder, Rename, FavoriteFolder, DeleteFolder],
+            TreeTarget::Group(DesktopRoute::Tag(_)) => &[
+                ChildDoc,
+                OpenTab,
+                OpenSplit,
+                ToggleFavorite,
+                Rename,
+                DeleteGroup,
+            ],
             TreeTarget::Group(DesktopRoute::Collection(_)) => &[
                 OpenGroup,
                 EditCollection,
                 AddDocs,
+                ToggleFavorite,
                 OpenTab,
                 OpenSplit,
                 Rename,
@@ -463,6 +480,8 @@ enum Command {
     OpenTab,
     OpenSplit,
     ToggleFavorite,
+    /// The folder variant of [`Self::ToggleFavorite`], which `0.27.5` labels apart.
+    FavoriteFolder,
     AddLinkedPage,
     Duplicate,
     Rename,
@@ -487,6 +506,10 @@ impl Command {
                 ("Remove from favourites", icons::FAVORITED.svg.as_bytes())
             }
             Self::ToggleFavorite => ("Add to favourites", icons::FAVORITE.svg.as_bytes()),
+            Self::FavoriteFolder if favorite => {
+                ("Remove from favorites", icons::FAVORITED.svg.as_bytes())
+            }
+            Self::FavoriteFolder => ("Add to favorites", icons::FAVORITE.svg.as_bytes()),
             Self::AddLinkedPage => ("Add linked doc", icons::LINKED_PAGE.svg.as_bytes()),
             Self::Duplicate => ("Duplicate", icons::DUPLICATE.svg.as_bytes()),
             Self::Rename => ("Rename", icons::EDIT.svg.as_bytes()),
@@ -600,8 +623,10 @@ impl Command {
                 }
                 close_drawer(&mut shell.state.sidebar, window);
             }
-            (Self::ToggleFavorite, TreeTarget::Doc { id, .. }) => {
-                shell.state.store.toggle_favorite(id);
+            (Self::ToggleFavorite | Self::FavoriteFolder, target) => {
+                if let Some(target) = target.favorite() {
+                    shell.state.store.toggle_favorite_target(&target);
+                }
             }
             (Self::Duplicate, TreeTarget::Doc { id, .. }) => {
                 shell.sync_editors(cx);
