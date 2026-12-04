@@ -1,6 +1,8 @@
 mod panel;
 mod tz;
 
+pub(crate) use tz::LocalZone;
+
 use std::collections::BTreeSet;
 
 use affine_client::nav::{LocationChoice, LocationRef};

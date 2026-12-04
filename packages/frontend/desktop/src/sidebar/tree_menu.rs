@@ -282,9 +282,15 @@ impl TreeMenu {
             TreeTarget::Group(DesktopRoute::Tag(_)) => {
                 &[ChildDoc, OpenTab, OpenSplit, Rename, DeleteGroup]
             }
-            TreeTarget::Group(DesktopRoute::Collection(_)) => {
-                &[OpenGroup, OpenTab, OpenSplit, Rename, DeleteGroup]
-            }
+            TreeTarget::Group(DesktopRoute::Collection(_)) => &[
+                OpenGroup,
+                EditCollection,
+                AddDocs,
+                OpenTab,
+                OpenSplit,
+                Rename,
+                DeleteGroup,
+            ],
             _ => &[],
         }
     }
@@ -446,6 +452,8 @@ fn tree_menu_row(
 #[derive(Clone, Copy)]
 enum Command {
     OpenGroup,
+    EditCollection,
+    AddDocs,
     ViewInfo,
     OpenTab,
     OpenSplit,
@@ -465,6 +473,8 @@ impl Command {
     fn presentation(self, favorite: bool) -> (&'static str, &'static [u8]) {
         match self {
             Self::OpenGroup => ("Open", DOC_ICON_SVG),
+            Self::EditCollection => ("Edit collection", icons::EDIT.svg.as_bytes()),
+            Self::AddDocs => ("Add docs", icons::ALL_DOCS.svg.as_bytes()),
             Self::ViewInfo => ("View Info", INFO_ICON_SVG),
             Self::OpenTab => ("Open in new tab", icons::OPEN_IN_NEW.svg.as_bytes()),
             Self::OpenSplit => ("Open in split view", icons::SPLIT_VIEW.svg.as_bytes()),
@@ -541,6 +551,14 @@ impl Command {
             return;
         }
         match (self, target) {
+            (
+                Self::EditCollection | Self::AddDocs,
+                TreeTarget::Group(DesktopRoute::Collection(id)),
+            ) => {
+                let rules = matches!(self, Self::AddDocs).then_some(false);
+                shell.state.open_collection_editor(id, rules);
+                close_drawer(&mut shell.state.sidebar, window);
+            }
             (Self::OpenGroup, TreeTarget::Group(route)) => {
                 shell.state.navigate_active_pane(route.clone());
                 close_drawer(&mut shell.state.sidebar, window);

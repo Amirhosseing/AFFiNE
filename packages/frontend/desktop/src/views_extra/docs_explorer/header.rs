@@ -6,10 +6,12 @@ use ui::{
 };
 use ui_tokens::{ThemeMode, icons::ARROW_DOWN_SMALL};
 
-use super::{Controls, Destination, Menu, Popup, tag_search::TagSearch};
+use super::{Controls, Destination, Menu, Popup, text_field::TextField};
 use crate::{
-    DesktopFlexExt, DesktopPalette, doc_store::DesktopDocStore, split_view::DesktopRoute,
-    views_extra::resolve_tag_color,
+    DesktopFlexExt, DesktopPalette,
+    doc_store::DesktopDocStore,
+    split_view::DesktopRoute,
+    views_extra::{button, resolve_tag_color},
 };
 
 /// `PageListNewPageButton`: the label creates a document of the default mode, and the arrow
@@ -150,8 +152,15 @@ pub(super) fn tag_breadcrumb(
                             let state = controls.state.clone();
                             move |event, window, app| {
                                 app.stop_propagation();
+                                let explorer = state.clone();
                                 let search = app.new(|cx| {
-                                    TagSearch::new(cx.focus_handle(), palette, state.clone())
+                                    TextField::tag_search(
+                                        cx.focus_handle(),
+                                        palette,
+                                        move |_, app| {
+                                            explorer.update(app, |_, cx| cx.notify());
+                                        },
+                                    )
                                 });
                                 let focus = search.read(app).focus.clone();
                                 state.update(app, |state, cx| {
@@ -174,4 +183,51 @@ pub(super) fn tag_breadcrumb(
                     ))
                 })),
         )
+}
+
+/// `Edit` on the header of a collection (`CollectionListHeader`), or `Add docs` and
+/// `Add rules` under an empty collection (`EmptyCollectionDetail`). Each one opens the
+/// collection editor.
+pub(super) fn collection_actions(
+    route: &DesktopRoute,
+    controls: &Controls,
+    palette: DesktopPalette,
+    writable: bool,
+    empty: bool,
+) -> Option<Div> {
+    let DesktopRoute::Collection(id) = route else {
+        return None;
+    };
+    let open = |rules: Option<bool>| {
+        let (shell, id) = (controls.shell.clone(), id.clone());
+        move |_: &ui::ClickEvent, _: &mut ui::Window, app: &mut ui::App| {
+            app.stop_propagation();
+            shell.update(app, |shell, cx| {
+                shell.state.open_collection_editor(&id, rules);
+                cx.notify();
+            });
+        }
+    };
+    let action = |id: &'static str, label: &'static str, rules: Option<bool>| {
+        button(id, label, palette, writable)
+            .snapshot(id, Some("desktop.workbench"))
+            .border_1()
+            .border_color(palette.border)
+            .when(writable, |button| button.on_click(open(rules)))
+    };
+    let row = div().flex().flex_shrink(0.0).justify_center().gap(px(8.0));
+    Some(if empty {
+        row.child(action(
+            "desktop.explorer.collection.add_docs",
+            "Add docs",
+            Some(false),
+        ))
+        .child(action(
+            "desktop.explorer.collection.add_rules",
+            "Add rules",
+            Some(true),
+        ))
+    } else {
+        row.child(action("desktop.explorer.collection.edit", "Edit", None))
+    })
 }

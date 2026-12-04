@@ -68,6 +68,7 @@ pub struct DesktopShellView {
     focus_handle: FocusHandle,
     quick_search_focus: FocusHandle,
     settings_focus: FocusHandle,
+    collection_editor_focus: FocusHandle,
     header_focus: FocusHandle,
     header_overlay: Option<HeaderOverlay>,
     title_edit: Option<TitleEdit>,
@@ -108,6 +109,7 @@ impl DesktopShellView {
             focus_handle: cx.focus_handle(),
             quick_search_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
+            collection_editor_focus: cx.focus_handle(),
             header_focus: cx.focus_handle(),
             header_overlay: None,
             title_edit: None,
@@ -356,7 +358,8 @@ impl Render for DesktopShellView {
             !quick_search_open && matches!(self.state.modal, Some(DesktopModal::Settings));
         let peek_open = !quick_search_open && !settings_open && self.state.peek_view.is_open();
 
-        if quick_search_open || peek_open || settings_open {
+        let editor_open = self.state.collection_editor.is_some();
+        if quick_search_open || peek_open || settings_open || editor_open {
             self.header_overlay = None;
         }
         self.drop_stale_header_controls(cx);
@@ -364,6 +367,8 @@ impl Render for DesktopShellView {
             Some(self.quick_search_focus.clone())
         } else if settings_open {
             Some(self.settings_focus.clone())
+        } else if editor_open {
+            Some(self.collection_editor_focus.clone())
         } else if self.header_overlay.is_some() {
             Some(self.header_focus.clone())
         } else {
@@ -418,6 +423,7 @@ impl Render for DesktopShellView {
         let panes_shielded = quick_search_open
             || peek_open
             || settings_open
+            || editor_open
             || drawer_open
             || inspector_floating
             || self.header_overlay.is_some()
@@ -723,7 +729,9 @@ impl Render for DesktopShellView {
         if let Some(header_overlay) = render_header_overlay(self, (vp_w, vp_h), palette, cx) {
             root = root.child(header_overlay);
         }
-        if quick_search_open || settings_open || self.header_overlay.is_some() {
+        let editor_focus = self.collection_editor_focus.clone();
+        root = root.children(self.render_collection_editor(&editor_focus, window, cx));
+        if quick_search_open || settings_open || editor_open || self.header_overlay.is_some() {
             self.peek_focus.cover(&self.editor_host, window, cx);
         } else if !peek_open {
             self.peek_focus.leave(

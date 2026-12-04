@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use y_octo::{Any, DocSession, SessionReadValue, SessionValue, TypePath, TypeTarget, YTypeKind};
 
-use super::{WorkspaceCollection, WorkspaceTag, array_values, as_string, field, y_error};
+use super::{
+    CollectionFilter, WorkspaceCollection, WorkspaceTag, array_values, as_string, field, y_error,
+};
 use crate::error::StoreResult;
 
 pub(super) fn object<const N: usize>(entries: [(&str, Any); N]) -> Any {
@@ -29,38 +31,47 @@ pub(super) fn tag_record(tag: &WorkspaceTag, now_ms: i64) -> SessionValue {
     )
 }
 
+/// The `rules.filters` array of a collection, with the `FilterParams` fields of `0.27.5`.
+fn filters_value(filters: &[CollectionFilter]) -> Any {
+    Any::Array(
+        filters
+            .iter()
+            .map(|filter| {
+                let mut fields = y_octo::AHashMap::from_iter([
+                    ("type".into(), Any::String(filter.kind.clone())),
+                    ("key".into(), Any::String(filter.key.clone())),
+                    ("method".into(), Any::String(filter.method.clone())),
+                ]);
+                if let Some(value) = &filter.value {
+                    fields.insert("value".into(), Any::String(value.clone()));
+                }
+                Any::Object(Box::new(fields))
+            })
+            .collect(),
+    )
+}
+
+fn allow_list_value(ids: &[String]) -> Any {
+    Any::Array(ids.iter().cloned().map(Any::String).collect())
+}
+
 pub(super) fn collection_record(collection: &WorkspaceCollection) -> SessionValue {
-    let filters = collection
-        .filters
-        .iter()
-        .map(|filter| {
-            let mut fields = y_octo::AHashMap::from_iter([
-                ("type".into(), Any::String(filter.kind.clone())),
-                ("key".into(), Any::String(filter.key.clone())),
-                ("method".into(), Any::String(filter.method.clone())),
-            ]);
-            if let Some(value) = &filter.value {
-                fields.insert("value".into(), Any::String(value.clone()));
-            }
-            Any::Object(Box::new(fields))
-        })
-        .collect();
     SessionValue::Any(object([
         ("id", Any::String(collection.id.clone())),
         ("name", Any::String(collection.name.clone())),
-        ("rules", object([("filters", Any::Array(filters))])),
         (
-            "allowList",
-            Any::Array(
-                collection
-                    .allow_list
-                    .iter()
-                    .cloned()
-                    .map(Any::String)
-                    .collect(),
-            ),
+            "rules",
+            object([("filters", filters_value(&collection.filters))]),
         ),
+        ("allowList", allow_list_value(&collection.allow_list)),
     ]))
+}
+
+/// A change that replaces the merged record of a collection.
+pub(super) enum CollectionChange<'a> {
+    Rename(&'a str),
+    /// Replace `name`, `allowList` and `rules.filters`, and keep all other fields.
+    Update(&'a WorkspaceCollection),
 }
 
 pub(super) struct MergedCollection<'a> {
@@ -112,18 +123,28 @@ impl MergedCollection<'_> {
     pub(super) fn into_value(
         self,
         root: &DocSession<()>,
-        rename: Option<(&str, i64)>,
+        change: Option<(CollectionChange<'_>, i64)>,
     ) -> StoreResult<SessionValue> {
         let Any::Object(mut fields) =
             plain_value(root, self.winner.clone(), Any::DEFAULT_MAX_DEPTH)?
         else {
             return Err(y_error("collection is not an object"));
         };
-        fields.insert(
-            "allowList".into(),
-            Any::Array(self.allow_list.into_iter().map(Any::String).collect()),
-        );
-        if let Some((name, date)) = rename {
+        fields.insert("allowList".into(), allow_list_value(&self.allow_list));
+        if let Some((change, date)) = change {
+            let name = match change {
+                CollectionChange::Rename(name) => name,
+                CollectionChange::Update(collection) => {
+                    fields.insert("allowList".into(), allow_list_value(&collection.allow_list));
+                    let mut rules = match fields.remove("rules") {
+                        Some(Any::Object(rules)) => *rules,
+                        _ => Default::default(),
+                    };
+                    rules.insert("filters".into(), filters_value(&collection.filters));
+                    fields.insert("rules".into(), Any::Object(Box::new(rules)));
+                    &collection.name
+                }
+            };
             fields.insert("name".into(), Any::String(name.into()));
             fields.insert("updateDate".into(), Any::Float64((date as f64).into()));
         }

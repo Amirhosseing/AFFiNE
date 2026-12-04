@@ -9,8 +9,8 @@ use y_octo::{Any, DocSession, SessionReadValue, SessionValue, TypePath, TypeTarg
 mod records;
 
 use self::records::{
-    ListEdit, ListInit, collection_record, edit_list, merge_collection, prepare_list_init,
-    tag_record,
+    CollectionChange, ListEdit, ListInit, collection_record, edit_list, merge_collection,
+    prepare_list_init, tag_record,
 };
 #[cfg(test)]
 use super::PageIdSource;
@@ -46,10 +46,18 @@ pub struct WorkspaceCollection {
 /// A local edit to workspace tag or collection metadata.
 pub enum NavigationEdit {
     CreateTag(WorkspaceTag),
-    RenameTag { id: String, name: String },
+    RenameTag {
+        id: String,
+        name: String,
+    },
     DeleteTag(String),
     CreateCollection(WorkspaceCollection),
-    RenameCollection { id: String, name: String },
+    RenameCollection {
+        id: String,
+        name: String,
+    },
+    /// Replace the name, `allowList` and `rules.filters` of the collection with the same ID.
+    UpdateCollection(WorkspaceCollection),
     DeleteCollection(String),
 }
 
@@ -138,30 +146,10 @@ impl WorkspaceRootDoc {
                 groups[*position].push(item);
             }
         }
-        let collections = groups.into_iter().filter_map(|group| {
-            let merged = merge_collection(root, group)?;
-            let item = merged.winner;
-            let filters = field(root, item, "rules")
-                .and_then(|rules| field(root, &rules, "filters"))
-                .and_then(|filters| array_values(root, filters).ok().flatten())
-                .unwrap_or_default()
-                .iter()
-                .map(|filter| CollectionFilter {
-                    kind: field_string(root, filter, "type").unwrap_or_default(),
-                    key: field_string(root, filter, "key").unwrap_or_default(),
-                    method: field_string(root, filter, "method").unwrap_or_default(),
-                    value: field_string(root, filter, "value"),
-                })
-                .collect();
-            Some(WorkspaceCollection {
-                id: field_string(root, item, "id")?,
-                name: field_string(root, item, "name")
-                    .or_else(|| field_string(root, item, "title"))
-                    .unwrap_or_default(),
-                allow_list: merged.allow_list,
-                filters,
-            })
-        });
+        let collections = groups
+            .into_iter()
+            .filter_map(|group| merge_collection(root, group))
+            .filter_map(|merged| read_collection(root, merged.winner, merged.allow_list));
         Ok(Some(collections.collect()))
     }
 
@@ -228,7 +216,8 @@ impl WorkspaceRootDoc {
             NavigationEdit::RenameTag { id, .. } | NavigationEdit::DeleteTag(id) => {
                 ("meta", TAGS, id)
             }
-            NavigationEdit::CreateCollection(collection) => {
+            NavigationEdit::CreateCollection(collection)
+            | NavigationEdit::UpdateCollection(collection) => {
                 ("setting", COLLECTIONS, &collection.id)
             }
             NavigationEdit::RenameCollection { id, .. } | NavigationEdit::DeleteCollection(id) => {
@@ -255,14 +244,26 @@ impl WorkspaceRootDoc {
                 {
                     return Ok(None);
                 }
-                let Some(record) =
-                    merge_collection(&self.root, matches.iter().map(|(_, item)| *item))
+                let Some(value) =
+                    self.replace_collection(&matches, CollectionChange::Rename(name), now_ms)?
                 else {
                     return Ok(None);
                 };
-                let next_date =
-                    now_ms.max(record.update_date.map_or(1, |date| date.saturating_add(1)));
-                ListEdit::Replace(record.into_value(&self.root, Some((name, next_date)))?)
+                ListEdit::Replace(value)
+            }
+            NavigationEdit::UpdateCollection(collection) => {
+                if let [(_, item)] = matches.as_slice()
+                    && let Some(merged) = merge_collection(&self.root, [*item])
+                    && read_collection(&self.root, item, merged.allow_list).as_ref()
+                        == Some(collection)
+                {
+                    return Ok(None);
+                }
+                let change = CollectionChange::Update(collection);
+                let Some(value) = self.replace_collection(&matches, change, now_ms)? else {
+                    return Ok(None);
+                };
+                ListEdit::Replace(value)
             }
             NavigationEdit::DeleteTag(_) | NavigationEdit::DeleteCollection(_) => ListEdit::Remove,
         };
@@ -289,6 +290,24 @@ impl WorkspaceRootDoc {
             }
             Ok(())
         })
+    }
+
+    /// Merge the records of one collection into one record with `change` and a newer
+    /// `updateDate`, so that a concurrent replica keeps the newest change.
+    fn replace_collection(
+        &self,
+        matches: &[(usize, &SessionReadValue)],
+        change: CollectionChange<'_>,
+        now_ms: i64,
+    ) -> StoreResult<Option<SessionValue>> {
+        let Some(record) = merge_collection(&self.root, matches.iter().map(|(_, item)| *item))
+        else {
+            return Ok(None);
+        };
+        let next_date = now_ms.max(record.update_date.map_or(1, |date| date.saturating_add(1)));
+        record
+            .into_value(&self.root, Some((change, next_date)))
+            .map(Some)
     }
 
     /// Validate and apply `tag_ids` (`meta.pages[doc].tags`) and `collection_id`
@@ -424,6 +443,34 @@ fn matching_items<'a>(
         .enumerate()
         .filter(|(_, item)| field_string(root, item, "id").as_deref() == Some(id))
         .collect()
+}
+
+/// Project one collection record with its merged `allowList`.
+fn read_collection(
+    root: &DocSession<()>,
+    item: &SessionReadValue,
+    allow_list: Vec<String>,
+) -> Option<WorkspaceCollection> {
+    let filters = field(root, item, "rules")
+        .and_then(|rules| field(root, &rules, "filters"))
+        .and_then(|filters| array_values(root, filters).ok().flatten())
+        .unwrap_or_default()
+        .iter()
+        .map(|filter| CollectionFilter {
+            kind: field_string(root, filter, "type").unwrap_or_default(),
+            key: field_string(root, filter, "key").unwrap_or_default(),
+            method: field_string(root, filter, "method").unwrap_or_default(),
+            value: field_string(root, filter, "value"),
+        })
+        .collect();
+    Some(WorkspaceCollection {
+        id: field_string(root, item, "id")?,
+        name: field_string(root, item, "name")
+            .or_else(|| field_string(root, item, "title"))
+            .unwrap_or_default(),
+        allow_list,
+        filters,
+    })
 }
 
 fn y_error(error: impl std::fmt::Display) -> StoreError {
@@ -796,6 +843,108 @@ mod tests {
         assert_eq!(
             doc.collection_allow_list("c").unwrap(),
             Some(vec!["page-one".into()])
+        );
+    }
+
+    #[test]
+    fn collection_update_writes_javascript_rules_and_keeps_other_fields_after_reopen() {
+        let mut doc = WorkspaceRootDoc::new("ws", 1);
+        doc.initialize_meta().unwrap();
+        // Use the object shape of the JavaScript CollectionStore with two extra fields.
+        doc.with_tx(|root| {
+            let setting = TypeTarget::from(
+                root.ensure_root("setting", y_octo::YTypeKind::Map)
+                    .map_err(y_error)?,
+            );
+            let entry = object([
+                ("id", Any::String("c".into())),
+                ("name", Any::String("Original".into())),
+                ("custom", Any::String("kept".into())),
+                (
+                    "rules",
+                    object([
+                        ("filters", Any::Array(vec![])),
+                        ("groupBy", Any::String("kept".into())),
+                    ]),
+                ),
+                ("allowList", Any::Array(vec![Any::String("old".into())])),
+            ]);
+            root.map_set(
+                &setting,
+                "collections".into(),
+                SessionValue::Array(vec![SessionValue::Any(entry)]),
+            )
+            .map(drop)
+            .map_err(y_error)
+        })
+        .unwrap();
+        let filter = |key: &str, method: &str, value: Option<&str>| CollectionFilter {
+            kind: "system".into(),
+            key: key.into(),
+            method: method.into(),
+            value: value.map(Into::into),
+        };
+        let updated = WorkspaceCollection {
+            id: "c".into(),
+            name: "Edited".into(),
+            allow_list: vec!["page-two".into(), "page-one".into()],
+            filters: vec![
+                filter("tags", "include-any-of", Some("t1,t2")),
+                filter("docPrimaryMode", "is", Some("edgeless")),
+                filter("tags", "is-not-empty", None),
+            ],
+        };
+        let edit = NavigationEdit::UpdateCollection(updated.clone());
+        assert!(doc.edit_workspace_navigation(&edit, 5).unwrap().is_some());
+        assert!(doc.edit_workspace_navigation(&edit, 6).unwrap().is_none());
+        assert_plain_collection_rows(&doc, &[Some(5)]);
+
+        let cold =
+            WorkspaceRootDoc::from_update_v1("ws", 2, &doc.encode_update_v1().unwrap()).unwrap();
+        assert_eq!(
+            cold.navigation_collections().unwrap().unwrap(),
+            std::slice::from_ref(&updated)
+        );
+        let rows = cold
+            .root
+            .read_array(&TypeTarget::Path(
+                TypePath::root("setting").key("collections"),
+            ))
+            .unwrap();
+        let [SessionReadValue::Any(Any::Object(fields))] = rows.as_slice() else {
+            panic!("expected one plain collection object, got {rows:?}");
+        };
+        assert_eq!(fields.get("custom"), Some(&Any::String("kept".into())));
+        let Some(Any::Object(rules)) = fields.get("rules") else {
+            panic!("expected a rules object");
+        };
+        assert_eq!(rules.get("groupBy"), Some(&Any::String("kept".into())));
+        let Some(Any::Array(filters)) = rules.get("filters") else {
+            panic!("expected a filter array");
+        };
+        let keys: Vec<Vec<&str>> = filters
+            .iter()
+            .map(|filter| {
+                let Any::Object(filter) = filter else {
+                    panic!("expected a filter object");
+                };
+                let mut keys: Vec<_> = filter.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                keys
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                vec!["key", "method", "type", "value"],
+                vec!["key", "method", "type", "value"],
+                vec!["key", "method", "type"],
+            ]
+        );
+        // A removed member stays removed, because the update replaces `allowList`.
+        assert_eq!(
+            cold.collection_allow_list("c").unwrap(),
+            Some(updated.allow_list)
         );
     }
 

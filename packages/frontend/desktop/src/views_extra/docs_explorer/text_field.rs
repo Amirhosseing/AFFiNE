@@ -1,41 +1,83 @@
-//! The `Search tags` field at the top of the tag switcher (`TagSelectorMenu`).
+//! A one-line text field with IME support: the `Search tags` field of the tag switcher
+//! (`TagSelectorMenu`) and the fields of the collection editor.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use blocksuite_editor::inline_input::{Utf16ImeBuffer, utf16_len, utf16_to_byte};
 use ui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point,
-    Render, ShapedLine, Styled, TextAlign, TextRun, UTF16Selection, Window, canvas, div, fill,
-    point, px, size, svg,
+    Render, ShapedLine, SharedString, Styled, TextAlign, TextRun, UTF16Selection, Window, canvas,
+    div, fill, point, prelude::FluentBuilder as _, px, size, svg,
 };
 use ui_tokens::icons::SEARCH;
 
-use super::ExplorerState;
-use crate::DesktopPalette;
+use crate::{DesktopFlexExt as _, DesktopPalette};
 
-pub(super) struct TagSearch {
+/// Receives the text after each edit.
+type OnChange = Rc<dyn Fn(&str, &mut App)>;
+
+pub(super) struct TextField {
     buffer: Utf16ImeBuffer,
     pub(super) focus: FocusHandle,
     palette: DesktopPalette,
     bounds: Option<Bounds<Pixels>>,
-    /// The explorer filters the switcher rows by the query, so each edit renders it again.
-    explorer: Entity<ExplorerState>,
+    /// The snapshot ID of the field and of its parent.
+    snapshot: (SharedString, &'static str),
+    placeholder: &'static str,
+    /// Shows the search icon before the text.
+    search: bool,
+    text_size: Pixels,
+    on_change: OnChange,
 }
 
-impl TagSearch {
+impl TextField {
+    /// The `Search tags` field. The explorer filters the switcher rows by the query, so each
+    /// edit renders it again.
+    pub(super) fn tag_search(
+        focus: FocusHandle,
+        palette: DesktopPalette,
+        on_change: impl Fn(&str, &mut App) + 'static,
+    ) -> Self {
+        Self::new(
+            focus,
+            palette,
+            (
+                "desktop.explorer.tag_search".into(),
+                "desktop.explorer.menu",
+            ),
+            "Search tags",
+            String::new(),
+            on_change,
+        )
+    }
+
     pub(super) fn new(
         focus: FocusHandle,
         palette: DesktopPalette,
-        explorer: Entity<ExplorerState>,
+        snapshot: (SharedString, &'static str),
+        placeholder: &'static str,
+        text: String,
+        on_change: impl Fn(&str, &mut App) + 'static,
     ) -> Self {
         Self {
-            buffer: Utf16ImeBuffer::new(String::new(), false),
+            buffer: Utf16ImeBuffer::new(text, false),
             focus,
             palette,
             bounds: None,
-            explorer,
+            snapshot,
+            placeholder,
+            search: true,
+            text_size: px(14.0),
+            on_change: Rc::new(on_change),
         }
+    }
+
+    /// Hide the search icon and show the text at `size`.
+    pub(super) fn plain(mut self, size: f32) -> Self {
+        self.search = false;
+        self.text_size = px(size);
+        self
     }
 
     /// Whether `label` contains the query, ignoring case.
@@ -48,7 +90,7 @@ impl TagSearch {
     fn changed(&self, window: &Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus);
         window.notify_text_selection_changed(&self.focus);
-        self.explorer.update(cx, |_, cx| cx.notify());
+        (self.on_change)(self.buffer.text(), cx);
         cx.notify();
     }
 
@@ -86,7 +128,7 @@ impl TagSearch {
                 .buffer
                 .key(key, stroke.modifiers.shift, command)
                 .is_some() => {}
-            // `Escape` reaches the explorer, which closes the switcher.
+            // `Escape` reaches the parent, which closes the switcher or the dialog.
             _ => return,
         }
         self.changed(window, cx);
@@ -106,7 +148,7 @@ impl TagSearch {
         font.fallbacks = Some(blocksuite_editor::default_font_fallbacks());
         let empty = shown.is_empty();
         let text = if empty {
-            "Search tags".to_owned()
+            self.placeholder.to_owned()
         } else {
             shown
         };
@@ -124,7 +166,7 @@ impl TagSearch {
         };
         let line = window
             .text_system()
-            .shape_line(text.into(), px(14.0), &[run], None);
+            .shape_line(text.into(), self.text_size, &[run], None);
         let x = line.x_for_index(utf16_to_byte(&line.text, caret));
         let scroll = (x - (bounds.size.width - px(1.0)).max(px(0.0))).max(px(0.0));
         InputLine {
@@ -169,7 +211,7 @@ impl InputLine {
     }
 }
 
-impl Render for TagSearch {
+impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (selection, _) = self.buffer.shown_selection();
         let marked = self.buffer.marked_range();
@@ -178,28 +220,33 @@ impl Render for TagSearch {
         let layout_entity = entity.clone();
         let focus = self.focus.clone();
         let palette = self.palette;
+        let (id, parent) = self.snapshot.clone();
+        let line_height = (self.text_size * 1.5).max(px(22.0));
+        let text = self.buffer.text().to_owned();
         div()
-            .id("desktop.explorer.tag_search")
-            .snapshot("desktop.explorer.tag_search", Some("desktop.explorer.menu"))
+            .id(ui::ElementId::Name(id.clone()))
+            .snapshot(id, Some(parent))
+            .when(!text.is_empty(), |field| field.snapshot_text(text))
             .track_focus(&self.focus)
             .flex()
             .items_center()
             .gap(px(8.0))
-            .h(px(30.0))
+            .min_h(px(30.0))
             .px(px(8.0))
             .cursor(ui::CursorStyle::IBeam)
-            .child(
+            .children(self.search.then(|| {
                 svg()
                     .data(SEARCH.svg.as_bytes())
                     .size(px(16.0))
                     .flex_shrink(0.0)
-                    .text_color(palette.text_secondary),
-            )
+                    .text_color(palette.text_secondary)
+            }))
             .child(
                 div()
                     .relative()
                     .flex_1()
-                    .h(px(22.0))
+                    .min_w_0()
+                    .h(line_height)
                     .overflow_hidden()
                     .child(
                         canvas(
@@ -274,7 +321,7 @@ impl Render for TagSearch {
     }
 }
 
-impl EntityInputHandler for TagSearch {
+impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
         range: Range<usize>,

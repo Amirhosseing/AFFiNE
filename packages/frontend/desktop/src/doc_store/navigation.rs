@@ -1,8 +1,13 @@
 //! Project the workspace root's tag and collection definitions into the desktop store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-use affine_client::domain::CollectionRule;
+use affine_client::domain::{
+    CivilDate, CollectionRule, FilterParams, FilterRule, FilterScope, LocalCalendar,
+};
 use affine_store::{
     StoreResult,
     workspace_db::{
@@ -12,7 +17,7 @@ use affine_store::{
 use blocksuite_playground_doc::try_random_client_id;
 use ui_tokens::{LIGHT_THEME, ThemeTokens};
 
-use super::{DesktopCollection, DesktopDocStore};
+use super::{DesktopCollection, DesktopDocStore, stored_ms};
 
 #[derive(Default)]
 pub(super) struct NavigationProjection {
@@ -23,15 +28,37 @@ pub(super) struct NavigationProjection {
 struct NavigationSnapshot {
     tags: StoreResult<Option<Vec<WorkspaceTag>>>,
     collections: Option<Vec<WorkspaceCollection>>,
+    /// Creation dates of the pages, read only when a collection filters by them.
+    created: BTreeMap<String, i64>,
 }
 
 impl NavigationSnapshot {
     fn read(root: &WorkspaceRootDoc) -> Self {
+        let collections = root.navigation_collections().ok().flatten();
+        let by_created = collections.iter().flatten().any(|collection| {
+            collection
+                .filters
+                .iter()
+                .any(|filter| filter.key == "createdAt")
+        });
         Self {
             tags: root.navigation_tags(),
-            collections: root.navigation_collections().ok().flatten(),
+            collections,
+            created: if by_created {
+                created_dates(root)
+            } else {
+                BTreeMap::new()
+            },
         }
     }
+}
+
+fn created_dates(root: &WorkspaceRootDoc) -> BTreeMap<String, i64> {
+    root.list_pages()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|page| Some((page.id, stored_ms(page.create_date_ms)?)))
+        .collect()
 }
 
 impl DesktopDocStore {
@@ -75,10 +102,77 @@ impl DesktopDocStore {
             }
         }
         if let Some(collections) = snapshot.collections {
-            self.collections = collections.into_iter().map(project_collection).collect();
+            let scope = self.filter_scope(snapshot.created);
+            self.collections = collections
+                .into_iter()
+                .map(|collection| project_collection(collection, &scope))
+                .collect();
             changed = true;
         }
         changed
+    }
+
+    /// Set the local date that relative collection date filters count from and the zone that
+    /// turns document times into local dates, and project the collections of the workspace
+    /// root again.
+    pub(crate) fn set_calendar(&mut self, today: &str, calendar: LocalCalendar) {
+        self.derived.today = CivilDate::parse(today);
+        self.derived.calendar = calendar;
+        self.load_navigation();
+        self.touch_meta();
+    }
+
+    fn filter_scope(&self, created: BTreeMap<String, i64>) -> Arc<FilterScope> {
+        let tags = self
+            .derived
+            .navigation
+            .get(&self.active_workspace().id)
+            .and_then(|projection| projection.tags.as_ref());
+        Arc::new(FilterScope {
+            today: self.derived.today,
+            calendar: self.derived.calendar.clone(),
+            tags: tags.map(|tags| tags.keys().cloned().collect()),
+            created,
+        })
+    }
+
+    /// The documents that the filters of `record` match, without its allow list, in the
+    /// order of the document list.
+    pub(crate) fn filtered_doc_ids(&self, record: &WorkspaceCollection) -> Vec<String> {
+        let by_created = record
+            .filters
+            .iter()
+            .any(|filter| filter.key == "createdAt");
+        let created = if by_created {
+            created_dates(self.directory.db().root())
+        } else {
+            BTreeMap::new()
+        };
+        let collection = project_collection(
+            WorkspaceCollection {
+                allow_list: Vec::new(),
+                ..record.clone()
+            },
+            &self.filter_scope(created),
+        );
+        self.visible_docs()
+            .into_iter()
+            .filter(|doc| collection.matches(doc))
+            .map(|doc| doc.id.clone())
+            .collect()
+    }
+
+    /// The stored form of a collection, as the collection editor edits it.
+    pub(crate) fn collection_record(&self, id: &str) -> Option<WorkspaceCollection> {
+        self.collections
+            .iter()
+            .find(|collection| collection.id == id)
+            .map(store_collection)
+    }
+
+    /// Replace the name, documents, and filters of a collection.
+    pub(crate) fn update_collection(&mut self, collection: WorkspaceCollection) -> bool {
+        self.edit_navigation(NavigationEdit::UpdateCollection(collection))
     }
 
     pub(crate) fn tag_label(&self, id: &str) -> String {
@@ -139,6 +233,7 @@ impl DesktopDocStore {
         let collections = match &edit {
             NavigationEdit::CreateCollection(_)
             | NavigationEdit::RenameCollection { .. }
+            | NavigationEdit::UpdateCollection(_)
             | NavigationEdit::DeleteCollection(_) => Some(std::mem::take(&mut self.collections)),
             _ => None,
         };
@@ -236,6 +331,7 @@ fn legacy_definitions(
         }
         NavigationEdit::CreateCollection(_)
         | NavigationEdit::RenameCollection { .. }
+        | NavigationEdit::UpdateCollection(_)
         | NavigationEdit::DeleteCollection(_)
             if !root.has_navigation_collections() =>
         {
@@ -267,38 +363,41 @@ pub(super) fn resolve_tag_color(color: &str, theme: &ThemeTokens) -> u32 {
         .map_or(FALLBACK_TAG_RGB, |rgba| rgba.to_u32() >> 8)
 }
 
-fn project_collection(collection: WorkspaceCollection) -> DesktopCollection {
-    let mut rules = Vec::new();
-    for filter in collection.filters {
-        let Some(value) = filter.value.as_deref() else {
-            rules.clear();
-            break;
-        };
-        match (
-            filter.kind.as_str(),
-            filter.key.as_str(),
-            filter.method.as_str(),
-        ) {
-            ("system", "tags", "include-all") => {
-                rules.extend(
-                    value
-                        .split(',')
-                        .filter(|id| !id.is_empty())
-                        .map(|id| CollectionRule::HasTag(id.to_owned())),
-                );
-            }
-            ("system", "docPrimaryMode", "is") => {
-                rules.push(CollectionRule::ModeIs(value.to_owned()))
-            }
-            ("system", "title", "match") => {
-                rules.push(CollectionRule::TitleContains(value.to_owned()))
-            }
-            _ => {
-                rules.clear();
-                break;
-            }
-        }
-    }
+fn project_collection(
+    collection: WorkspaceCollection,
+    scope: &Arc<FilterScope>,
+) -> DesktopCollection {
+    let mut rules: Vec<_> = collection
+        .filters
+        .into_iter()
+        .map(|filter| {
+            // Keep the three filters that the desktop seeds as their own rules. Each one
+            // stores back to the same filter.
+            let simple = match (&*filter.kind, &*filter.key, &*filter.method, &filter.value) {
+                ("system", "tags", "include-all", Some(tag)) if !tag.contains(',') => {
+                    Some(CollectionRule::HasTag(tag.clone()))
+                }
+                ("system", "docPrimaryMode", "is", Some(mode)) => {
+                    Some(CollectionRule::ModeIs(mode.clone()))
+                }
+                ("system", "title", "match", Some(title)) => {
+                    Some(CollectionRule::TitleContains(title.clone()))
+                }
+                _ => None,
+            };
+            simple.unwrap_or_else(|| {
+                CollectionRule::Filter(FilterRule {
+                    params: FilterParams {
+                        kind: filter.kind,
+                        key: filter.key,
+                        method: filter.method,
+                        value: filter.value,
+                    },
+                    scope: Arc::clone(scope),
+                })
+            })
+        })
+        .collect();
     if !collection.allow_list.is_empty() {
         rules.push(CollectionRule::IncludeDocIds(collection.allow_list));
     }
@@ -319,6 +418,16 @@ fn store_collection(collection: &DesktopCollection) -> WorkspaceCollection {
             CollectionRule::TitleContains(title) => ("title", "match", title),
             CollectionRule::IncludeDocIds(ids) => {
                 allow_list.extend(ids.iter().cloned());
+                continue;
+            }
+            CollectionRule::Filter(rule) => {
+                let params = rule.params.clone();
+                filters.push(CollectionFilter {
+                    kind: params.kind,
+                    key: params.key,
+                    method: params.method,
+                    value: params.value,
+                });
                 continue;
             }
         };
@@ -520,6 +629,7 @@ pub(super) mod tests {
             if store.project_navigation(NavigationSnapshot {
                 tags,
                 collections: None,
+                created: BTreeMap::new(),
             }) {
                 store.touch_meta();
             }

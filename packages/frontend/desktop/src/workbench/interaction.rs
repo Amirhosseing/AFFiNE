@@ -415,6 +415,7 @@ impl DesktopShellView {
         if capture_trash_confirm_key(self, event, window, cx)
             || self.state.quick_search.open
             || matches!(self.state.modal, Some(DesktopModal::Settings))
+            || self.state.collection_editor.is_some()
         {
             return;
         }

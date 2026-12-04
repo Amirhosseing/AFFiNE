@@ -6,7 +6,7 @@ use affine_client::{
     Scope,
     nav::{LocationChoice, LocationRef, Origin},
 };
-use affine_store::directory::DocMode;
+use affine_store::{directory::DocMode, workspace_db::WorkspaceCollection};
 use ui_tokens::ThemeMode;
 
 use crate::{
@@ -33,6 +33,24 @@ pub enum DocInspectorTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopModal {
     Settings,
+}
+
+/// The open `EditCollection` dialog and the collection that it edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionEditor {
+    /// The collection as it was when the dialog opened. `Reset` returns to its rules.
+    pub(crate) init: WorkspaceCollection,
+    pub(crate) value: WorkspaceCollection,
+    /// `Rules` mode, or `Pages` mode when `false`.
+    pub(crate) rules: bool,
+    pub(crate) preview: bool,
+    pub(crate) include_open: bool,
+    pub(crate) search: String,
+    /// Keys the text fields of one opening of the dialog.
+    pub(crate) session: i64,
+    /// Counts the `Reset` clicks. The condition fields show the restored values because each
+    /// reset keys them again.
+    pub(crate) resets: u64,
 }
 
 /// Three-state desktop appearance preference (`System` / `Light` / `Dark`).
@@ -106,6 +124,7 @@ pub struct DesktopAppState {
     pub peek_view: PeekViewState,
     pub inspector_tab: Option<DocInspectorTab>,
     pub modal: Option<DesktopModal>,
+    pub collection_editor: Option<CollectionEditor>,
     doc_routes_revision: Option<u64>,
 }
 
@@ -218,7 +237,7 @@ impl DesktopAppState {
     }
 
     fn from_doc_store_and_drafts(
-        store: DesktopDocStore,
+        mut store: DesktopDocStore,
         draft_store: ComposerDraftStore<DesktopDraftBackend>,
         draft_store_error: Option<String>,
         theme: ThemeMode,
@@ -230,6 +249,7 @@ impl DesktopAppState {
             &store.active_workspace().id,
         );
         let split = SplitLayout::single(scope, initial_route(&store), DocViewMode::Page);
+        store.use_system_calendar(today_date);
         let theme_preference = match theme {
             ThemeMode::Light => ThemePreference::Light,
             ThemeMode::Dark => ThemePreference::Dark,
@@ -254,6 +274,7 @@ impl DesktopAppState {
             peek_view: PeekViewState::default(),
             inspector_tab: None,
             modal: None,
+            collection_editor: None,
             doc_routes_revision: None,
         }
     }
@@ -626,6 +647,40 @@ impl DesktopAppState {
 
     pub fn close_modal(&mut self) {
         self.modal = None;
+    }
+
+    /// Open `EditCollection` in `Rules` mode, in `Pages` mode, or in the mode that the
+    /// collection's filters choose when `rules` is `None`.
+    pub fn open_collection_editor(&mut self, id: &str, rules: Option<bool>) -> bool {
+        let Some(init) = self.store.collection_record(id) else {
+            return false;
+        };
+        self.quick_search.close();
+        self.peek_view.close();
+        self.logical_clock_ms += 1;
+        self.collection_editor = Some(CollectionEditor {
+            session: self.logical_clock_ms,
+            rules: rules.unwrap_or(!init.filters.is_empty()),
+            include_open: !init.allow_list.is_empty(),
+            value: init.clone(),
+            init,
+            preview: true,
+            search: String::new(),
+            resets: 0,
+        });
+        true
+    }
+
+    /// Write the edited collection and close the dialog. A blank name keeps it open.
+    pub fn save_collection_editor(&mut self) -> bool {
+        match self.collection_editor.take() {
+            Some(editor) if editor.value.name.trim().is_empty() => {
+                self.collection_editor = Some(editor);
+                false
+            }
+            Some(editor) => self.store.update_collection(editor.value),
+            None => false,
+        }
     }
 
     pub fn toggle_inspector(&mut self) {

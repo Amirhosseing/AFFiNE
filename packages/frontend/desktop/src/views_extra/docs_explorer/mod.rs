@@ -1,10 +1,11 @@
 mod cache;
+mod collection_editor;
 mod confirm;
 mod header;
 mod menu;
 mod new_tab;
 mod rows;
-mod tag_search;
+mod text_field;
 
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
@@ -18,7 +19,7 @@ use ui_tokens::FONT_SANS;
 
 use cache::ExplorerOrderCache;
 pub(super) use confirm::{TrashPrompt, render_trash_prompt};
-use header::{new_doc_button, tag_breadcrumb};
+use header::{collection_actions, new_doc_button, tag_breadcrumb};
 use menu::render_menu;
 pub(super) use new_tab::open_in_new_tab;
 use rows::{doc_row, empty};
@@ -26,13 +27,14 @@ use rows::{doc_row, empty};
 use super::{
     PaneLocation, button,
     doc_order::{DocOrder, order_docs},
+    journals::LocalZone,
     menu_button,
     scroll::{DocRowKey, RowStyle, virtual_scroll_shared},
     update_tag, vertical_scroll,
 };
 use crate::{
-    COLLECTION_ICON_SVG, DesktopPalette, TAG_ICON_SVG, doc_store::DesktopDocMeta,
-    split_view::DesktopRoute, workbench::DesktopShellView,
+    COLLECTION_ICON_SVG, DesktopFlexExt as _, DesktopPalette, TAG_ICON_SVG,
+    doc_store::DesktopDocMeta, split_view::DesktopRoute, workbench::DesktopShellView,
 };
 
 pub(crate) fn render_doc_list_view(
@@ -66,7 +68,7 @@ enum Menu {
     Order,
     Filter,
     Tag,
-    TagSwitch(String, Entity<tag_search::TagSearch>),
+    TagSwitch(String, Entity<text_field::TextField>),
     NewDoc,
 }
 
@@ -575,13 +577,24 @@ impl RenderOnce for DocsExplorer {
                 tag_menu,
             ));
         } else if !overview && !matches!(on_route, DesktopRoute::AllDocs) {
+            let heading = div()
+                .snapshot("desktop.explorer.heading", Some("desktop.workbench"))
+                .snapshot_text(self.heading.clone())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.heading);
             root = root.child(
                 div()
-                    .snapshot("desktop.explorer.heading", Some("desktop.workbench"))
-                    .snapshot_text(self.heading.clone())
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.heading),
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(heading)
+                    .children(collection_actions(
+                        on_route, &controls, palette, writable, false,
+                    )),
             );
         }
         if state.selecting
@@ -720,7 +733,11 @@ impl RenderOnce for DocsExplorer {
             .as_ref()
             .is_some_and(|cached| cached.order_ids.is_empty())
         {
-            content = content.child(empty("No documents", palette));
+            content = content
+                .child(empty("No documents", palette))
+                .children(collection_actions(
+                    on_route, &controls, palette, writable, true,
+                ));
         }
         let scroll_key = format!("desktop.explorer.scroll.{}", self.pane_idx);
         root = if let Some(cached) = cached.filter(|cached| !cached.order_ids.is_empty()) {

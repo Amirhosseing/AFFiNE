@@ -293,6 +293,10 @@ pub(crate) struct TagSearchHit {
 #[derive(Default)]
 pub(crate) struct DerivedCache {
     pub(super) navigation: BTreeMap<String, super::navigation::NavigationProjection>,
+    /// The date that relative collection date filters count from.
+    pub(super) today: Option<affine_client::domain::CivilDate>,
+    /// The zone that turns document times into local dates for collection date filters.
+    pub(super) calendar: affine_client::domain::LocalCalendar,
     /// Advances on every change to document metadata, membership, or folder placement.
     pub(crate) meta_rev: u64,
     /// Advances on every change to folder rows; keys the sanitized folder forest.

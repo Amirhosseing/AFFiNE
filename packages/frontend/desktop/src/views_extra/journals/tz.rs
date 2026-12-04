@@ -3,16 +3,16 @@
 
 /// The local time zone of the browser.
 #[cfg(target_arch = "wasm32")]
-pub(super) struct LocalZone;
+pub(crate) struct LocalZone;
 
 #[cfg(target_arch = "wasm32")]
 impl LocalZone {
-    pub(super) fn system() -> Self {
+    pub(crate) fn system() -> Self {
         Self
     }
 
     /// Minutes that the local calendar runs ahead of UTC at `ms`.
-    pub(super) fn offset_minutes(&self, ms: i64) -> i32 {
+    pub(crate) fn offset_minutes(&self, ms: i64) -> i32 {
         let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
         let offset = date.get_timezone_offset();
         if offset.is_finite() {
@@ -25,7 +25,7 @@ impl LocalZone {
 
 /// A time zone read once from a zone file or a POSIX `TZ` rule.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) enum LocalZone {
+pub(crate) enum LocalZone {
     /// A constant UTC offset in seconds.
     Fixed(i32),
     Tzif(Tzif),
@@ -35,13 +35,13 @@ pub(super) enum LocalZone {
 #[cfg(not(target_arch = "wasm32"))]
 impl LocalZone {
     /// The zone of `TZ`, or of `/etc/localtime` without it.
-    pub(super) fn system() -> Self {
+    pub(crate) fn system() -> Self {
         Self::from_tz(std::env::var("TZ").ok().as_deref())
     }
 
     /// The zone of a `TZ` value: a zone file name, an absolute zone file path, or a POSIX rule.
     /// Without a value, the zone in `/etc/localtime`. A zone that does not read is UTC.
-    pub(super) fn from_tz(tz: Option<&str>) -> Self {
+    pub(crate) fn from_tz(tz: Option<&str>) -> Self {
         let zone = match tz.map(|raw| raw.strip_prefix(':').unwrap_or(raw)) {
             None => std::fs::read("/etc/localtime")
                 .ok()
@@ -68,7 +68,7 @@ impl LocalZone {
     }
 
     /// Minutes that the zone runs ahead of UTC at `ms`.
-    pub(super) fn offset_minutes(&self, ms: i64) -> i32 {
+    pub(crate) fn offset_minutes(&self, ms: i64) -> i32 {
         let secs = ms.div_euclid(1000);
         let seconds = match self {
             Self::Fixed(offset) => *offset,
@@ -81,7 +81,7 @@ impl LocalZone {
 
 /// The transitions of a TZif zone file (RFC 8536).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) struct Tzif {
+pub(crate) struct Tzif {
     transitions: Vec<i64>,
     /// The local time type that starts at each transition.
     indices: Vec<u8>,
@@ -178,7 +178,7 @@ impl Tzif {
 
 /// A POSIX `TZ` rule such as `JST-9` or `EST5EDT,M3.2.0,M11.1.0` (IEEE Std 1003.1).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) struct PosixRule {
+pub(crate) struct PosixRule {
     /// Standard time offset in seconds east of UTC.
     standard: i32,
     daylight: Option<Daylight>,

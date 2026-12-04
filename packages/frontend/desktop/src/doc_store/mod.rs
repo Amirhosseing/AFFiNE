@@ -7,7 +7,10 @@
 
 use std::{cell::RefCell, collections::BTreeMap};
 
-use affine_client::{FolderForestCache, LinkGraph, WeightedSearchEngine, domain::CollectionRule};
+use affine_client::{
+    FolderForestCache, LinkGraph, WeightedSearchEngine,
+    domain::{CollectionRule, DocFacts, collection_holds},
+};
 
 use affine_store::{
     directory::{DocMode, WorkspaceDirectory},
@@ -61,30 +64,31 @@ pub struct DesktopCollection {
 
 impl DesktopCollection {
     pub fn matches(&self, doc: &DesktopDocMeta) -> bool {
-        if doc.trashed {
-            return false;
-        }
-        if self
-            .rules
-            .iter()
-            .any(|rule| matches!(rule, CollectionRule::IncludeDocIds(ids) if ids.contains(&doc.id)))
-        {
-            return true;
-        }
-        let mut filters = self
-            .rules
-            .iter()
-            .filter(|rule| !matches!(rule, CollectionRule::IncludeDocIds(_)))
-            .peekable();
-        filters.peek().is_some()
-            && filters.all(|rule| match rule {
-                CollectionRule::HasTag(tag) => doc.tags.contains(tag),
-                CollectionRule::ModeIs(mode) => doc.default_mode.as_str() == mode,
-                CollectionRule::TitleContains(needle) => {
-                    doc.title.to_lowercase().contains(&needle.to_lowercase())
-                }
-                CollectionRule::IncludeDocIds(_) => true,
-            })
+        collection_holds(
+            &self.rules,
+            &DocFacts {
+                id: &doc.id,
+                title: &doc.title,
+                tags: &doc.tags,
+                mode: doc.default_mode.as_str(),
+                page_width: doc.page_width.map(PageWidth::as_wire),
+                favorite: doc.is_favorite,
+                journal: doc.journal_date.is_some(),
+                trashed: doc.trashed,
+                created: None,
+                updated: stored_ms(doc.updated_at_ms),
+            },
+        )
+    }
+}
+
+/// A stored time in Unix milliseconds. Early desktop workspaces stored ten-digit Unix timestamps
+/// in millisecond fields.
+pub(crate) fn stored_ms(ms: i64) -> Option<i64> {
+    match ms {
+        1_000_000_000..=9_999_999_999 => Some(ms * 1_000),
+        1.. => Some(ms),
+        _ => None,
     }
 }
 
