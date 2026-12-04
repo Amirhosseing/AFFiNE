@@ -1,4 +1,10 @@
-use crate::split_view::DocViewMode;
+use playground::{BlockLink, ParsedBlockLink};
+use ui::Context;
+
+use crate::{
+    split_view::DocViewMode,
+    workbench::{BlockReveal, DesktopShellView, PendingBlockLink},
+};
 
 use super::DocTarget;
 
@@ -13,36 +19,133 @@ pub(super) fn build_share_doc_url(
     target: &DocTarget,
     mode: Option<DocViewMode>,
 ) -> String {
-    let workspace = encode_link_component(&target.workspace);
-    let doc = encode_link_component(&target.doc);
-    let (mut url, separator) = match base {
-        ShareUrlBase::Web(origin) => (
-            format!("{origin}/desktop/?workspace={workspace}&doc={doc}"),
-            '&',
-        ),
-        ShareUrlBase::Native(origin) => (format!("{origin}/workspace/{workspace}/{doc}"), '?'),
+    let (origin, web) = match base {
+        ShareUrlBase::Web(origin) => (origin, true),
+        ShareUrlBase::Native(origin) => (origin, false),
     };
-    if let Some(mode) = mode {
-        url.push(separator);
-        url.push_str(match mode {
-            DocViewMode::Page => "mode=page",
-            DocViewMode::Edgeless => "mode=edgeless",
-        });
-    }
-    url
+    let mode = mode.map(|mode| match mode {
+        DocViewMode::Page => "page",
+        DocViewMode::Edgeless => "edgeless",
+    });
+    playground::BlockLink::document_url(
+        origin,
+        &target.workspace,
+        &target.doc,
+        mode,
+        &[] as &[&str],
+        &[] as &[&str],
+        web,
+    )
 }
 
-fn encode_link_component(value: &str) -> String {
-    use std::fmt::Write;
-    let mut result = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            result.push(char::from(byte));
-        } else {
-            let _ = write!(result, "%{byte:02X}");
+impl DesktopShellView {
+    pub(crate) fn queue_block_reveal(
+        &mut self,
+        workspace_id: String,
+        doc_id: String,
+        reveal: BlockReveal,
+    ) {
+        self.pending_block = Some(PendingBlockLink {
+            workspace_id,
+            doc_id,
+            reveal,
+        });
+    }
+
+    pub(crate) fn open_block_link(&mut self, target: BlockLink, cx: &mut Context<Self>) -> bool {
+        self.open_link_target(
+            target.origin,
+            target.workspace_id,
+            target.doc_id,
+            BlockReveal::Outline(target.block_id),
+            cx,
+        )
+    }
+
+    pub(crate) fn open_document_block_link(
+        &mut self,
+        target: ParsedBlockLink,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match target {
+            ParsedBlockLink::Page { link, block_ids } => self.open_link_target(
+                link.origin,
+                link.workspace_id,
+                link.doc_id,
+                BlockReveal::Page(block_ids),
+                cx,
+            ),
+            ParsedBlockLink::Edgeless {
+                origin,
+                workspace_id,
+                doc_id,
+                block_ids,
+                element_ids,
+            } => self.open_link_target(
+                origin,
+                workspace_id,
+                doc_id,
+                BlockReveal::Edgeless {
+                    block_ids,
+                    element_ids,
+                },
+                cx,
+            ),
         }
     }
-    result
+
+    fn open_link_target(
+        &mut self,
+        origin: String,
+        workspace_id: String,
+        doc_id: String,
+        reveal: BlockReveal,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let store = &mut self.state.store;
+        let Some(index) = store.workspaces.iter().position(|ws| ws.id == workspace_id) else {
+            return false;
+        };
+        if origin
+            != self
+                .editor_host
+                .workspace_origins
+                .get(&workspace_id)
+                .cloned()
+                .unwrap_or_else(playground::default_block_link_origin)
+        {
+            return false;
+        }
+        let previous = store.active_workspace_idx;
+        self.sync_editors(cx);
+        self.state.switch_workspace(index);
+        if self.state.store.active_workspace_idx != index
+            || !self.state.is_openable_doc(&doc_id)
+            || self.state.store.ensure_doc_hydrated(&doc_id) != Ok(true)
+        {
+            self.state.switch_workspace(previous);
+            return false;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if previous != index && self.disconnect_workspace().is_err() {
+            self.state.switch_workspace(previous);
+            return false;
+        }
+        self.state.peek_view.close();
+        let mode = match reveal {
+            BlockReveal::Edgeless { .. } => DocViewMode::Edgeless,
+            BlockReveal::Page(_) | BlockReveal::Outline(_) => DocViewMode::Page,
+        };
+        if self.state.split.active().active_route().doc_id() == Some(doc_id.as_str()) {
+            self.state.split.active_mut().set_mode(mode);
+        } else {
+            self.state
+                .open_doc_in_active_pane_with_mode(&doc_id, Some(mode));
+        }
+        self.queue_block_reveal(workspace_id, doc_id, reveal);
+        cx.notify();
+        true
+    }
 }
 
 #[cfg(test)]

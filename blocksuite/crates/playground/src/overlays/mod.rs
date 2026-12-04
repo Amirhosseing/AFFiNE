@@ -70,15 +70,7 @@ pub(crate) use view_table_cell::{InlineTargetEnd, TablePaintFrame};
 
 impl OverlayHost for crate::PlaygroundView {
     fn block_url(&self, doc_id: &str, block_id: &str) -> String {
-        crate::BlockLink::url(
-            &self
-                .block_link_origin
-                .clone()
-                .unwrap_or_else(crate::default_block_link_origin),
-            self.document().workspace.room(),
-            doc_id,
-            block_id,
-        )
+        self.page_block_url(doc_id, &[block_id])
     }
 
     fn overlay_pane_origin(&self) -> ui::Point<ui::Pixels> {

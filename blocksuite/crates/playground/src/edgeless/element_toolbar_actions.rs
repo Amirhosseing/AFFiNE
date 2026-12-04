@@ -14,7 +14,7 @@ use ui::{ClipboardItem, Context, WindowTextSystem};
 use y_octo::{AHashMap, Any, SessionValue, TextDeltaOp, TextInsert};
 
 use crate::{
-    BlockLink, PlaygroundView,
+    PlaygroundView,
     clipboard::{Slice, SliceBlock},
 };
 
@@ -426,13 +426,7 @@ impl PlaygroundView {
         }
         block_ids.sort_unstable();
         element_ids.sort_unstable();
-        let url = BlockLink::edgeless_selection_url(
-            self.block_link_origin.as_deref(),
-            self.document().workspace.room(),
-            doc,
-            &block_ids,
-            &element_ids,
-        );
+        let url = self.workspace_link_url(doc, Some("edgeless"), &block_ids, &element_ids);
         cx.write_to_clipboard(ClipboardItem::new_string(url));
     }
 

@@ -96,7 +96,7 @@ pub struct BlockLink {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ParsedBlockLink {
+pub enum ParsedBlockLink {
     /// A Page link. `link` opens at the first of the ordered `block_ids`.
     Page {
         link: BlockLink,
@@ -131,39 +131,29 @@ impl BlockLink {
             .unwrap_or_else(default_block_link_origin)
     }
 
+    #[cfg(test)]
     pub(crate) fn url(origin: &str, workspace_id: &str, doc_id: &str, block_id: &str) -> String {
-        Self::page_selection_url(Some(origin), workspace_id, doc_id, &[block_id])
-    }
-
-    pub(crate) fn page_selection_url(
-        origin: Option<&str>,
-        workspace_id: &str,
-        doc_id: &str,
-        block_ids: &[impl AsRef<str>],
-    ) -> String {
-        Self::doc_url(origin, workspace_id, doc_id, None, block_ids, &[""; 0])
-    }
-
-    pub(crate) fn edgeless_selection_url(
-        origin: Option<&str>,
-        workspace_id: &str,
-        doc_id: &str,
-        block_ids: &[&str],
-        element_ids: &[&str],
-    ) -> String {
-        let mode = Some("edgeless");
-        Self::doc_url(origin, workspace_id, doc_id, mode, block_ids, element_ids)
+        Self::document_url(
+            origin,
+            workspace_id,
+            doc_id,
+            None,
+            &[block_id],
+            &[] as &[&str],
+            false,
+        )
     }
 
     /// The document URL with the non-empty `mode`, `blockIds` and `elementIds` parameters
     /// (`0.27.5` `generateDocUrl`).
-    fn doc_url(
-        origin: Option<&str>,
+    pub fn document_url(
+        origin: &str,
         workspace_id: &str,
         doc_id: &str,
         mode: Option<&str>,
         block_ids: &[impl AsRef<str>],
         element_ids: &[impl AsRef<str>],
+        web_desktop: bool,
     ) -> String {
         fn join(ids: &[impl AsRef<str>]) -> String {
             let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
@@ -172,14 +162,24 @@ impl BlockLink {
                 .collect::<Vec<_>>()
                 .join(",")
         }
-        let origin = origin.map_or_else(default_block_link_origin, str::to_owned);
-        let mut url = workspace_doc_url(&origin, workspace_id, doc_id);
+        let (mut url, mut separator) = if web_desktop {
+            (
+                format!(
+                    "{}/desktop/?workspace={}&doc={}",
+                    origin.trim_end_matches('/'),
+                    percent_encode(workspace_id),
+                    percent_encode(doc_id)
+                ),
+                '&',
+            )
+        } else {
+            (workspace_doc_url(origin, workspace_id, doc_id), '?')
+        };
         let params = [
             ("mode", mode.unwrap_or_default().to_owned()),
             ("blockIds", join(block_ids)),
             ("elementIds", join(element_ids)),
         ];
-        let mut separator = '?';
         for (key, value) in params.iter().filter(|(_, value)| !value.is_empty()) {
             let _ = write!(url, "{separator}{key}={}", percent_encode(value));
             separator = '&';
@@ -187,67 +187,80 @@ impl BlockLink {
         url
     }
 
-    pub(crate) fn parse(raw: &str) -> Option<ParsedBlockLink> {
+    pub fn parse(raw: &str) -> Option<ParsedBlockLink> {
         let url = HttpUrl::parse(raw)?;
-        if url.has_fragment {
-            return None;
-        }
-        let segment = |s: &str| String::from_utf8(percent_decode(s)).ok();
-        let mut path = url.path.strip_prefix('/')?.split('/');
-        if path.next()? != "workspace" {
-            return None;
-        }
-        let workspace_id = segment(path.next()?)?;
-        let doc_id = segment(path.next()?)?;
-        if path.next().is_some() || workspace_id.is_empty() || doc_id.is_empty() {
-            return None;
+        let web_desktop = matches!(url.path.as_str(), "/desktop/" | "/desktop");
+        let (mut workspace_id, mut doc_id) = (None, None);
+        if !web_desktop {
+            if url.has_fragment {
+                return None;
+            }
+            let mut path = url.path.split('/');
+            if path.next()? != "" || path.next()? != "workspace" {
+                return None;
+            }
+            let segment = |s: &str| String::from_utf8(percent_decode(s)).ok();
+            workspace_id = segment(path.next()?);
+            doc_id = segment(path.next()?);
+            if path.next().is_some() {
+                return None;
+            }
         }
         // Read `application/x-www-form-urlencoded` pairs as `URLSearchParams` does.
         let form =
             |s: &str| String::from_utf8_lossy(&percent_decode(&s.replace('+', " "))).into_owned();
         let mut mode = None;
-        let mut block_ids = None;
-        let mut element_ids = None;
+        let mut block_ids = Vec::new();
+        let mut element_ids = Vec::new();
         for pair in url.query.split('&').filter(|pair| !pair.is_empty()) {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             let value = form(value);
-            match form(key).as_str() {
-                "mode" if mode.as_ref().is_none_or(|mode| mode == &value) => mode = Some(value),
-                "blockIds" if block_ids.is_none() && !value.is_empty() => block_ids = Some(value),
-                "elementIds" if element_ids.is_none() && !value.is_empty() => {
-                    element_ids = Some(value);
+            let ids = match form(key).as_str() {
+                "workspace" if web_desktop && workspace_id.is_none() => {
+                    workspace_id = Some(value);
+                    continue;
                 }
+                "doc" if web_desktop && doc_id.is_none() => {
+                    doc_id = Some(value);
+                    continue;
+                }
+                "mode" if mode.as_ref().is_none_or(|mode| mode == &value) => {
+                    mode = Some(value);
+                    continue;
+                }
+                "blockIds" if web_desktop || block_ids.is_empty() => &mut block_ids,
+                "elementIds" if web_desktop || element_ids.is_empty() => &mut element_ids,
                 _ => return None,
+            };
+            if !web_desktop && value.is_empty() {
+                return None;
             }
+            ids.extend(value.split(',').map(str::to_owned));
+        }
+        let workspace_id = workspace_id.filter(|id| !id.is_empty())?;
+        let doc_id = doc_id.filter(|id| !id.is_empty())?;
+        let has_elements = !element_ids.is_empty();
+        let has_empty_block = block_ids.iter().any(String::is_empty);
+        for ids in [&mut block_ids, &mut element_ids] {
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| !id.is_empty() && seen.insert(id.clone()));
         }
         match mode.as_deref() {
-            Some("edgeless") if block_ids.is_some() || element_ids.is_some() => {
-                let ids = |value: Option<String>| {
-                    value
-                        .iter()
-                        .flat_map(|value| value.split(','))
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                };
+            Some("edgeless") if !block_ids.is_empty() || !element_ids.is_empty() => {
                 Some(ParsedBlockLink::Edgeless {
                     origin: url.origin,
                     workspace_id,
                     doc_id,
-                    block_ids: ids(block_ids),
-                    element_ids: ids(element_ids),
+                    block_ids,
+                    element_ids,
                 })
             }
-            None | Some("page") if element_ids.is_none() => {
-                let block_ids: Vec<String> = block_ids?.split(',').map(str::to_owned).collect();
-                if block_ids.iter().any(String::is_empty) {
-                    return None;
-                }
+            None | Some("page") if !has_elements && (web_desktop || !has_empty_block) => {
                 let link = Self {
                     origin: url.origin,
                     workspace_id,
                     doc_id,
-                    block_id: block_ids[0].clone(),
+                    block_id: block_ids.first()?.clone(),
                 };
                 Some(ParsedBlockLink::Page { link, block_ids })
             }
@@ -256,6 +269,7 @@ impl BlockLink {
     }
 }
 
+type DocumentBlockLinkHandler = Box<dyn Fn(ParsedBlockLink, &str, &mut ui::App)>;
 type SingleBlockLinkHandler = Box<dyn Fn(BlockLink, &str, &mut ui::App)>;
 type PageBlockLinkHandler = Box<dyn Fn(BlockLink, Vec<String>, &str, &mut ui::App)>;
 
@@ -263,10 +277,41 @@ type PageBlockLinkHandler = Box<dyn Fn(BlockLink, Vec<String>, &str, &mut ui::Ap
 pub(crate) struct OpenBlockLink {
     single: Option<SingleBlockLinkHandler>,
     page: Option<PageBlockLinkHandler>,
+    document: Option<DocumentBlockLinkHandler>,
     last_external_url: Option<String>,
 }
 
 impl PlaygroundView {
+    pub fn set_web_desktop_link_mode(&mut self, enabled: bool) {
+        self.web_desktop_link_mode = enabled;
+    }
+
+    pub(crate) fn page_block_url(&self, doc_id: &str, ids: &[impl AsRef<str>]) -> String {
+        self.workspace_link_url(doc_id, None, ids, &[] as &[&str])
+    }
+
+    pub(crate) fn workspace_link_url(
+        &self,
+        doc_id: &str,
+        mode: Option<&str>,
+        block_ids: &[impl AsRef<str>],
+        element_ids: &[impl AsRef<str>],
+    ) -> String {
+        let origin = self
+            .block_link_origin
+            .clone()
+            .unwrap_or_else(default_block_link_origin);
+        BlockLink::document_url(
+            &origin,
+            self.document().workspace.room(),
+            doc_id,
+            mode,
+            block_ids,
+            element_ids,
+            self.web_desktop_link_mode,
+        )
+    }
+
     pub fn set_block_link_origin(&mut self, origin: Option<&str>) {
         let origin = origin.map(|origin| origin.trim_end_matches('/'));
         if self.block_link_origin.as_deref() != origin {
@@ -290,6 +335,14 @@ impl PlaygroundView {
         self.open_block_link.get_or_insert_default().page = Some(Box::new(handler));
     }
 
+    /// Handle Page and Edgeless links with the selection from the URL.
+    pub fn set_document_block_link_handler(
+        &mut self,
+        handler: impl Fn(ParsedBlockLink, &str, &mut ui::App) + 'static,
+    ) {
+        self.open_block_link.get_or_insert_default().document = Some(Box::new(handler));
+    }
+
     /// The last URL passed to the platform external opener from [`Self::open_editor_url`].
     pub fn last_external_opened_url(&self) -> Option<&str> {
         self.open_block_link
@@ -304,9 +357,17 @@ impl PlaygroundView {
         else {
             return;
         };
-        let handled = if let Some(handlers) = &self.open_block_link
-            && let Some(ParsedBlockLink::Page { link, block_ids }) = BlockLink::parse(&url)
-        {
+        let handled = self.open_block_link.as_ref().is_some_and(|handlers| {
+            let Some(target) = BlockLink::parse(&url) else {
+                return false;
+            };
+            if let Some(open) = &handlers.document {
+                open(target, &url, cx);
+                return true;
+            }
+            let ParsedBlockLink::Page { link, block_ids } = target else {
+                return false;
+            };
             if let Some(open) = &handlers.page {
                 open(link, block_ids, &url, cx);
                 true
@@ -316,9 +377,7 @@ impl PlaygroundView {
             } else {
                 false
             }
-        } else {
-            false
-        };
+        });
         if !handled {
             self.open_block_link
                 .get_or_insert_default()
@@ -336,21 +395,115 @@ impl PlaygroundView {
             _ => self.resolve_ref_title(&reference.page_id, ""),
         };
         let params = reference.params.clone().unwrap_or_default();
-        let url = BlockLink::doc_url(
-            self.block_link_origin.as_deref(),
-            self.document().workspace.room(),
+        let url = self.workspace_link_url(
             &reference.page_id,
             params.mode.as_deref(),
-            params.block_ids.as_slice(),
-            params.element_ids.as_slice(),
+            &params.block_ids,
+            &params.element_ids,
         );
         (title, url)
     }
 
     pub fn reveal_linked_block(&mut self, id: String, cx: &mut ui::Context<Self>) {
-        self.editor.reveal = false;
-        self.reading_anchor = Some((id, 24.0));
-        cx.notify();
+        self.reveal_linked_blocks(vec![id], cx);
+    }
+
+    /// Select the linked blocks in URL order and scroll to the first Page block.
+    pub fn reveal_linked_blocks(&mut self, mut ids: Vec<String>, cx: &mut ui::Context<Self>) {
+        let Some(snapshot) = self.page_snapshot() else {
+            return;
+        };
+        ids.retain(|id| snapshot.block(id).is_some());
+        if ids.is_empty() {
+            return;
+        }
+        self.defer_block_reveal(cx, move |view, window, cx| {
+            let (_, size) = view.canvas_rect(window);
+            let width = view.current_page_geometry(size.width.into()).column_width;
+            let Some(layout) = view.ensure_layout(width, window) else {
+                return;
+            };
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| layout.block(id).is_some() && seen.insert(id.clone()));
+            let Some(first) = ids.first().cloned() else {
+                return;
+            };
+            view.set_mode_immediate(crate::PlaygroundMode::Page, cx);
+            view.finish_inline_targets(
+                crate::overlays::InlineTargetEnd::CommitPreedit,
+                Some(window),
+                Some(cx),
+            );
+            view.set_block_selection(ids, false, window, cx);
+            view.page_scroll_fling = None;
+            view.editor.reveal = false;
+            view.reading_anchor = Some((first, 24.0));
+        });
+    }
+
+    /// Select the linked canvas items and fit the camera to their bounds.
+    pub fn reveal_linked_edgeless_selection(
+        &mut self,
+        block_ids: Vec<String>,
+        element_ids: Vec<String>,
+        cx: &mut ui::Context<Self>,
+    ) {
+        self.defer_block_reveal(cx, move |view, window, cx| {
+            if view.mode() != crate::PlaygroundMode::Edgeless {
+                return;
+            }
+            let blocks: std::collections::HashSet<_> = block_ids.iter().collect();
+            let elements: std::collections::HashSet<_> = element_ids.iter().collect();
+            let selection: Vec<_> = view
+                .edgeless
+                .authoring
+                .painted_items
+                .iter()
+                .filter(|item| {
+                    if item.surface_id.is_some() {
+                        elements.contains(&item.id)
+                    } else {
+                        blocks.contains(&item.id)
+                    }
+                })
+                .map(|item| item.id.clone())
+                .collect();
+            if selection.is_empty() {
+                return;
+            }
+            view.edgeless_commit_inline_edit(window, cx);
+            view.edgeless_set_selection(selection, cx);
+            if let Some(bounds) = view.edgeless.authoring.selection_world_aabb() {
+                let mut camera = view.edgeless_camera();
+                camera.fit_to_bounds(bounds, view.canvas_rect(window).1, 48.0);
+                view.set_edgeless_camera(camera.pan_x, camera.pan_y, camera.zoom, cx);
+            }
+        });
+    }
+
+    fn defer_block_reveal(
+        &self,
+        cx: &mut ui::Context<Self>,
+        reveal: impl FnOnce(&mut Self, &mut ui::Window, &mut ui::Context<Self>) + 'static,
+    ) {
+        let Some(doc_id) = self.active_doc_id().map(str::to_owned) else {
+            return;
+        };
+        let workspace_id = self.document().workspace.room().to_owned();
+        let entity = cx.weak_entity();
+        let entity_id = cx.entity_id();
+        // Let the window mount the editor and prepare the canvas for the target document.
+        cx.defer(move |app| {
+            app.with_window(entity_id, |window, app| {
+                let _ = entity.update(app, |view, cx| {
+                    if view.active_doc_id() == Some(doc_id.as_str())
+                        && view.document().workspace.room() == workspace_id
+                    {
+                        reveal(view, window, cx);
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -407,7 +560,8 @@ mod tests {
             (&["b 2", "a/1"][..], "b%202%2Ca%2F1"),
             (&["first", "second", "third"][..], "first%2Csecond%2Cthird"),
         ] {
-            let url = BlockLink::page_selection_url(Some("https://h"), "w", "d", ids);
+            let url =
+                BlockLink::document_url("https://h", "w", "d", None, ids, &[] as &[&str], false);
             assert_eq!(url, format!("https://h/workspace/w/d?blockIds={query}"));
             assert_eq!(
                 BlockLink::parse(&url),
@@ -421,12 +575,14 @@ mod tests {
 
     #[test]
     fn edgeless_selection_links_round_trip_encoded_ids() {
-        let url = BlockLink::edgeless_selection_url(
-            Some("https://docs.example.test/"),
+        let url = BlockLink::document_url(
+            "https://docs.example.test/",
             "team /研",
             "doc:%2F",
+            Some("edgeless"),
             &["note#+&=", "frame 1"],
             &["shape/甲", "shape%2F"],
+            false,
         );
         assert_eq!(
             url,
@@ -560,6 +716,39 @@ mod tests {
                 }),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn desktop_links_match_canonical_links_and_keep_first_occurrence_of_each_id() {
+        for (mode, blocks, elements) in [
+            (Some("page"), &["second", "first"][..], &[][..]),
+            (Some("edgeless"), &["note"][..], &["shape", "frame"][..]),
+        ] {
+            let build = |web| {
+                BlockLink::document_url(
+                    "https://docs.example.test",
+                    "work /&",
+                    "doc+#",
+                    mode,
+                    blocks,
+                    elements,
+                    web,
+                )
+            };
+            let canonical = BlockLink::parse(&build(false));
+            let desktop = build(true);
+            assert!(desktop.starts_with(
+                "https://docs.example.test/desktop/?workspace=work%20%2F%26&doc=doc%2B%23&"
+            ));
+            assert!(canonical.is_some());
+            assert_eq!(BlockLink::parse(&desktop), canonical);
+            let with_duplicates = format!(
+                "{}&blockIds={},#section",
+                desktop.replace("/desktop/?", "/desktop?"),
+                blocks[0]
+            );
+            assert_eq!(BlockLink::parse(&with_duplicates), canonical);
         }
     }
 

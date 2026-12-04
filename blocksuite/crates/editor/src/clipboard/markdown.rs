@@ -21,8 +21,9 @@ pub fn slice_to_markdown(slice: &Slice) -> String {
 /// `reference_link` resolves as `[title](url)` (`0.27.5` `referenceDeltaToMarkdownAdapterMatcher`).
 pub fn slice_to_markdown_with(slice: &Slice, reference_link: &ReferenceLink) -> String {
     let mut lines = Vec::new();
+    let mut after_table = false;
     for block in &slice.content {
-        export_block(block, 0, reference_link, &mut lines);
+        export_block(block, 0, reference_link, &mut lines, &mut after_table);
     }
     lines.join("\n")
 }
@@ -32,7 +33,15 @@ fn export_block(
     depth: usize,
     reference_link: &ReferenceLink,
     out: &mut Vec<String>,
+    after_table: &mut bool,
 ) {
+    let table = (block.flavour == "affine:table")
+        .then(|| export_table_markdown(block, reference_link))
+        .flatten();
+    if (*after_table || table.is_some()) && out.last().is_some_and(|line| !line.is_empty()) {
+        out.push(String::new());
+    }
+    *after_table = table.is_some();
     let indent = "  ".repeat(depth);
     let inline = delta_to_markdown(&block.delta(), reference_link);
     match block.flavour.as_str() {
@@ -66,11 +75,7 @@ fn export_block(
             }
             return;
         }
-        "affine:table" => {
-            if let Some(md) = export_table_markdown(block) {
-                out.push(md);
-            }
-        }
+        "affine:table" => out.extend(table),
         "affine:list" => {
             let kind = block
                 .props
@@ -109,11 +114,11 @@ fn export_block(
         },
     }
     for child in &block.children {
-        export_block(child, depth + 1, reference_link, out);
+        export_block(child, depth + 1, reference_link, out, after_table);
     }
 }
 
-fn export_table_markdown(block: &SliceBlock) -> Option<String> {
+fn export_table_markdown(block: &SliceBlock, reference_link: &ReferenceLink) -> Option<String> {
     let mut row_ids: Vec<(String, String)> = Vec::new();
     let mut col_ids: Vec<(String, String)> = Vec::new();
     for (k, v) in &block.props {
@@ -149,13 +154,11 @@ fn export_table_markdown(block: &SliceBlock) -> Option<String> {
     if row_ids.is_empty() || col_ids.is_empty() {
         return None;
     }
-    let extract_text = |t: &Value| -> Option<String> {
-        t.as_str().map(str::to_string).or_else(|| {
-            t.get("delta").and_then(Value::as_array).map(|ops| {
-                ops.iter()
-                    .filter_map(|op| op.get("insert").and_then(Value::as_str))
-                    .collect::<String>()
-            })
+    let extract_text = |value: &Value| {
+        value.as_str().map(str::to_owned).or_else(|| {
+            super::decode_text_value(value)
+                .ok()
+                .map(|delta| delta_to_markdown(&delta, reference_link))
         })
     };
     let mut lines = Vec::new();
@@ -175,6 +178,7 @@ fn export_table_markdown(block: &SliceBlock) -> Option<String> {
                         .and_then(extract_text)
                 })
                 .unwrap_or_default();
+            let text = text.replace("\r\n", "\n").replace(['\r', '\n'], "<br>");
             row_cells.push(text.replace('|', "\\|"));
         }
         lines.push(format!("| {} |", row_cells.join(" | ")));

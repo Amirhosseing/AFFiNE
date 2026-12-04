@@ -387,11 +387,22 @@ void test('the desktop registers fonts in order, then, under the start lock, ope
   }
 });
 
-void test('a desktop share link passes its decoded target and supported mode to Wasm', async () => {
-  for (const [queryMode, initialDocMode] of [
-    ['page', 'page'],
-    ['edgeless', 'edgeless'],
-    ['foo', undefined],
+void test('a desktop URL passes its decoded target, mode and ordered selection IDs to Wasm', async () => {
+  for (const [query, initialDocMode, blockIds, elementIds = []] of [
+    ['', undefined, []],
+    ['&mode=page&blockIds=first%2Csecond', 'page', ['first', 'second']],
+    [
+      '&blockIds=first,,&blockIds=second%2Cfirst&blockIds=',
+      undefined,
+      ['first', 'second'],
+    ],
+    [
+      '&mode=edgeless&blockIds=note&elementIds=shape%2Cframe&elementIds=shape,,arrow',
+      'edgeless',
+      ['note'],
+      ['shape', 'frame', 'arrow'],
+    ],
+    ['&mode=foo', undefined, []],
   ]) {
     const wasm = {
       default() {},
@@ -401,12 +412,14 @@ void test('a desktop share link passes its decoded target and supported mode to 
         assert.equal(workspace, 'a/b &');
         assert.equal(doc, '文?#+%');
         assert.equal(host.initialDocMode, initialDocMode);
+        assert.deepEqual(host.initialBlockIds, blockIds);
+        assert.deepEqual(host.initialElementIds, elementIds);
       },
     };
     await startDesktop(
       wasm,
       [],
-      `?workspace=a%2Fb%20%26&doc=%E6%96%87%3F%23%2B%25&mode=${queryMode}`,
+      `?workspace=a%2Fb%20%26&doc=%E6%96%87%3F%23%2B%25${query}`,
       false,
       {},
       async () => null
@@ -1267,7 +1280,7 @@ void test('a failed IDB blob request leaves no committed data and can be retried
   }
 });
 
-void test('desktop keeps a cold URL mode only for the matching route selected by Wasm', async () => {
+void test('desktop keeps cold URL targets only for the matching route selected by Wasm', async () => {
   const indexedDB = createMemoryIdbFactory();
   const initial = await openDesktopStore(['ws'], { indexedDB });
   initial.pushUpdate('ws', 'trashed-page', Uint8Array.of(1));
@@ -1275,7 +1288,7 @@ void test('desktop keeps a cold URL mode only for the matching route selected by
 
   for (const doc of ['trashed-page', 'visible-page', undefined]) {
     const location = {
-      href: 'https://example.com/desktop/?theme=dark&workspace=ws&doc=trashed-page&mode=edgeless',
+      href: 'https://example.com/desktop/?theme=dark&workspace=ws&doc=trashed-page&mode=page&blockIds=first%2Csecond&blockIds=third&elementIds=shape',
     };
     const history = {
       state: { keep: true },
@@ -1306,9 +1319,14 @@ void test('desktop keeps a cold URL mode only for the matching route selected by
     assert.equal(new URL(location.href).searchParams.get('theme'), 'dark');
     const params = new URL(location.href).searchParams;
     assert.equal(params.get('doc'), doc ?? null);
+    assert.equal(params.get('mode'), doc === 'trashed-page' ? 'page' : null);
+    assert.deepEqual(
+      params.getAll('blockIds'),
+      doc === 'trashed-page' ? ['first,second', 'third'] : []
+    );
     assert.equal(
-      params.get('mode'),
-      doc === 'trashed-page' ? 'edgeless' : null
+      params.get('elementIds'),
+      doc === 'trashed-page' ? 'shape' : null
     );
   }
 });

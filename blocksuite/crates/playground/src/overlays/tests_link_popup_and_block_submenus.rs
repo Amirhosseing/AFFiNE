@@ -309,6 +309,121 @@ mod tests {
     }
 
     #[test]
+    fn grabber_and_text_range_copy_table_references_as_markdown() {
+        use y_octo::{TextDeltaOp, TextInsert};
+
+        let session = open_page_sized(1280, 800, &[("doc:target", "Target")], |page| {
+            for (id, spec) in [
+                (
+                    "before",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "Before".into(),
+                    },
+                ),
+                (
+                    "table",
+                    BlockSpec::Table {
+                        rows: vec![vec!["See ".into(), "control".into()]],
+                    },
+                ),
+                (
+                    "after",
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "After".into(),
+                    },
+                ),
+            ] {
+                page.add_block(id, spec, Some("n"), None, 3).unwrap();
+            }
+            let snap = page.read_page_snapshot().unwrap();
+            let BlockContent::Table(table) = &snap.block("table").unwrap().content else {
+                panic!("expected a table");
+            };
+            let ids = |id: &str| Any::Array(vec![Any::String(id.into())]);
+            let params = Any::Object(Box::new(y_octo::AHashMap::from_iter([
+                ("mode".into(), Any::String("edgeless".into())),
+                ("blockIds".into(), ids("block")),
+                ("elementIds".into(), ids("shape")),
+            ])));
+            let reference = Any::Object(Box::new(y_octo::AHashMap::from_iter([
+                ("type".into(), Any::String("LinkedPage".into())),
+                ("pageId".into(), Any::String("doc:target".into())),
+                ("title".into(), Any::String("Alias|Title".into())),
+                ("params".into(), params),
+            ])));
+            page.apply_table_cell_text_delta(
+                "table",
+                &table.rows[0].row_id,
+                &table.columns[0].column_id,
+                &[
+                    TextDeltaOp::Retain {
+                        retain: 4,
+                        format: None,
+                    },
+                    TextDeltaOp::Insert {
+                        insert: TextInsert::Text(" ".into()),
+                        format: Some(TextAttributes::from([("reference".into(), reference)])),
+                    },
+                    TextDeltaOp::Insert {
+                        insert: TextInsert::Text(".\nnext|line".into()),
+                        format: None,
+                    },
+                ],
+                4,
+            )
+            .unwrap();
+        });
+
+        for (web, path) in [
+            (false, "/workspace/link-popup-submenus/doc%3Atarget?"),
+            (
+                true,
+                "/desktop/?workspace=link-popup-submenus&doc=doc%3Atarget&",
+            ),
+        ] {
+            session.view(|v, _| {
+                v.set_block_link_origin(Some("https://editor.example.org"));
+                v.set_web_desktop_link_mode(web);
+            });
+            let expected = format!(
+                "| See [Alias\\|Title](https://editor.example.org{path}mode=edgeless&blockIds=block&elementIds=shape).<br>next\\|line | control |\n| --- | --- |"
+            );
+            session.click(
+                &open_block_menu(&session, "table"),
+                "overlay.block_menu.copy_markdown",
+            );
+            assert_eq!(clipboard(&session).as_deref(), Some(expected.as_str()));
+
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.select_document_range(
+                            crate::editor_session::DocumentSelection {
+                                anchor: DocPoint::new("before", 0),
+                                focus: DocPoint::new("after", 5),
+                            },
+                            w,
+                            cx,
+                        );
+                    })
+                    .unwrap();
+            });
+            session.click(&session.settle(), "overlay.format_toolbar.more");
+            session.click(
+                &session.settle(),
+                "overlay.format_toolbar.more.copy_markdown",
+            );
+            assert_eq!(
+                clipboard(&session),
+                Some(format!("Before\n\n{expected}\n\nAfter"))
+            );
+        }
+    }
+
+    #[test]
     fn block_menu_scrolls_rows_into_a_short_window_by_wheel_and_keys() {
         let session = copy_menu_page_sized(260);
         let rows_inside = |frame: &ui::FrameSnapshot, ids: &[&str]| {

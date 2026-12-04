@@ -444,12 +444,7 @@ impl PlaygroundView {
         if ids.iter().any(|id| snapshot.block(id).is_none()) {
             return;
         }
-        let url = crate::BlockLink::page_selection_url(
-            self.block_link_origin.as_deref(),
-            self.document().workspace.room(),
-            &snapshot.doc_id,
-            ids,
-        );
+        let url = self.page_block_url(&snapshot.doc_id, ids);
         cx.write_to_clipboard(ui::ClipboardItem::new_string(url));
         self.show_timed_context_toast("Copied link to clipboard", cx);
     }

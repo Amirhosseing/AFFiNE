@@ -41,15 +41,29 @@ use crate::{
     settings_modal::render_settings_modal,
     sidebar::render_sidebar,
     sidebar_tree::SidebarRowIndex,
-    split_view::DocViewMode,
     views_extra::{WORKBENCH_SIDEBAR_WIDTH, render_doc_inspector},
 };
+
+struct PendingBlockLink {
+    workspace_id: String,
+    doc_id: String,
+    reveal: BlockReveal,
+}
+
+pub(crate) enum BlockReveal {
+    Outline(String),
+    Page(Vec<String>),
+    Edgeless {
+        block_ids: Vec<String>,
+        element_ids: Vec<String>,
+    },
+}
 
 /// Interactive GPU UI root view for AFFiNE Web Desktop & Electron shell.
 pub struct DesktopShellView {
     pub state: DesktopAppState,
     editor_host: DesktopEditorHost,
-    pending_block: Option<playground::BlockLink>,
+    pending_block: Option<PendingBlockLink>,
     pub(crate) sidebar_rows: SidebarRowIndex,
     focus_handle: FocusHandle,
     quick_search_focus: FocusHandle,
@@ -251,52 +265,6 @@ impl DesktopShellView {
         let media_changed = self.editor_host.sync_blobs(&self.state.store, cx);
         self.editor_host.retain_openable_editors(&self.state, cx);
         self.editor_host.sync_documents(&mut self.state.store, cx) | media_changed
-    }
-
-    pub(crate) fn open_block_link(
-        &mut self,
-        target: playground::BlockLink,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let store = &mut self.state.store;
-        let Some(index) = store
-            .workspaces
-            .iter()
-            .position(|ws| ws.id == target.workspace_id)
-        else {
-            return false;
-        };
-        if target.origin
-            != self
-                .editor_host
-                .workspace_origins
-                .get(&target.workspace_id)
-                .cloned()
-                .unwrap_or_else(playground::default_block_link_origin)
-        {
-            return false;
-        }
-        let previous = store.active_workspace_idx;
-        self.sync_editors(cx);
-        self.state.switch_workspace(index);
-        if self.state.store.active_workspace_idx != index
-            || !self.state.is_openable_doc(&target.doc_id)
-            || self.state.store.ensure_doc_hydrated(&target.doc_id) != Ok(true)
-        {
-            self.state.switch_workspace(previous);
-            return false;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if previous != index && self.disconnect_workspace().is_err() {
-            self.state.switch_workspace(previous);
-            return false;
-        }
-        self.state.peek_view.close();
-        self.state.open_doc_in_active_pane(&target.doc_id);
-        self.state.split.active_mut().set_mode(DocViewMode::Page);
-        self.pending_block = Some(target);
-        cx.notify();
-        true
     }
 
     /// Flush any mounted `Entity<PlaygroundView>` edits into `DesktopDocStore` and fan out
@@ -522,7 +490,16 @@ impl Render for DesktopShellView {
                     == Some(target.doc_id.as_str())
                 && let Some(editor) = self.editor_host.pane_entity(self.state.split.panes[idx].id)
             {
-                editor.update(cx, |view, cx| view.reveal_linked_block(target.block_id, cx));
+                editor.update(cx, |view, cx| match target.reveal {
+                    BlockReveal::Outline(id) => view.reveal_outline_heading(Some(id), cx),
+                    BlockReveal::Page(ids) => view.reveal_linked_blocks(ids, cx),
+                    BlockReveal::Edgeless {
+                        block_ids,
+                        element_ids,
+                    } => {
+                        view.reveal_linked_edgeless_selection(block_ids, element_ids, cx);
+                    }
+                });
             }
             pane_origin_x += pane_w;
 

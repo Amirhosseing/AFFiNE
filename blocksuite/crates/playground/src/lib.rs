@@ -12,7 +12,7 @@ mod block_link;
 pub use block_flow::{
     EDITOR_FONT_SIZE_DEFAULT, EDITOR_FONT_SIZE_MAX, EDITOR_FONT_SIZE_MIN, EditorFontStyle,
 };
-pub use block_link::{BlockLink, default_block_link_origin};
+pub use block_link::{BlockLink, ParsedBlockLink, default_block_link_origin};
 mod chrome;
 mod database_authoring;
 mod doc_panel;
@@ -263,6 +263,7 @@ pub struct PlaygroundView {
     pub(crate) context_paste_task: Option<Task<()>>,
     pub(crate) context_menu_target: Option<overlays::ContextTargetSnapshot>,
     block_link_origin: Option<String>,
+    web_desktop_link_mode: bool,
     open_block_link: Option<block_link::OpenBlockLink>,
     pub(crate) last_opened_link_url: Option<String>,
     pub(crate) last_link_popup_caret: Option<(editor_session::DocPoint, u64)>,
@@ -449,6 +450,7 @@ impl PlaygroundView {
             context_paste_task: None,
             context_menu_target: None,
             block_link_origin: None,
+            web_desktop_link_mode: false,
             open_block_link: None,
             last_opened_link_url: None,
             last_link_popup_caret: None,
@@ -575,6 +577,10 @@ impl PlaygroundView {
         zoom: f32,
         cx: &mut Context<Self>,
     ) {
+        // A camera set against the measured pane supersedes its initial whole-board fit.
+        if self.embedded_probe.get().is_some() {
+            self.embedded_probe_initialized = true;
+        }
         self.edgeless_camera_transition = None;
         self.edgeless_pan_fling = None;
         self.edgeless.set_camera(pan_x, pan_y, zoom);

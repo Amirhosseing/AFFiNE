@@ -361,6 +361,7 @@ impl DesktopEditorHost {
         let font = self.editor_font;
         let (view_rev, view_sv) = entity.update(cx, |view, cx| {
             view.set_block_link_origin(origin);
+            view.set_web_desktop_link_mode(cfg!(target_arch = "wasm32"));
             view.set_embedded_bounds(width, height);
             view.set_editor_font_style(font.style, cx);
             view.set_editor_font_size(f32::from(font.size()), cx);
@@ -372,12 +373,12 @@ impl DesktopEditorHost {
                 *pending_open_cb.borrow_mut() =
                     Some((target_doc.to_string(), reference_shift.get()));
             }));
-            view.set_block_link_handler(move |target, url, app| {
+            view.set_document_block_link_handler(move |target, url, app| {
                 let shell = shell.clone();
                 let url = url.to_owned();
                 app.defer(move |app| {
                     if shell
-                        .update(app, |shell, cx| shell.open_block_link(target, cx))
+                        .update(app, |shell, cx| shell.open_document_block_link(target, cx))
                         .ok()
                         != Some(true)
                     {
@@ -3278,6 +3279,200 @@ pub(crate) mod tests {
                 assert!(!shell.state.peek_view.is_open(), "{hit}");
                 assert!(source_focus.is_focused(window), "{hit}");
             });
+        }
+    }
+    #[test]
+    fn copied_multi_block_links_reveal_both_blocks_from_pane_split_and_peek() {
+        use blocksuite_playground_doc::session::PageDocSession;
+        use playground::{
+            editor_session::{DocPoint, DocumentSelection},
+            overlays::{ActiveSelection, OverlayEvent},
+        };
+        use ui::MouseMoveEvent;
+        use y_octo::{Any, TextAttributes};
+
+        let ui = ReferenceTestShell::new();
+        let add_paragraph = |page: &mut PageDocSession, note: &str, id: &str, text: &str| {
+            page.add_block(
+                id,
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: text.into(),
+                },
+                Some(note),
+                None,
+                5_000,
+            )
+            .unwrap();
+        };
+        let active_editor = |shell: &DesktopShellView| {
+            shell
+                .editor_host()
+                .pane_entity(shell.state.split.active().id)
+                .unwrap()
+        };
+        ui.update(|shell, _, cx| {
+            let editor = active_editor(shell);
+            let note_id = shell
+                .state
+                .store
+                .get_doc("doc-arch")
+                .unwrap()
+                .note_id
+                .clone();
+            editor.update(cx, |view, cx| {
+                view.edit_document(cx, |doc| {
+                    let page = doc.workspace.page_mut("doc-arch").unwrap();
+                    for index in 0..60 {
+                        let id = match index {
+                            28 => "link-first".into(),
+                            29 => "link-second".into(),
+                            _ => format!("link-filler-{index}"),
+                        };
+                        add_paragraph(page, &note_id, &id, "Link target");
+                    }
+                });
+                view.set_web_desktop_link_mode(true);
+                view.reveal_linked_block("link-first".into(), cx);
+            });
+        });
+        ui.frame();
+
+        for menu in ["format", "grabber"] {
+            ui.update(|shell, window, cx| {
+                active_editor(shell).update(cx, |view, cx| {
+                    view.select_document_range(
+                        DocumentSelection {
+                            anchor: DocPoint::new("link-first", 0),
+                            focus: DocPoint::new("link-second", 11),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            });
+            ui.frame();
+            if menu == "format" {
+                ui.click_element("overlay.format_toolbar.more");
+                ui.click_element("overlay.format_toolbar.more.copy_link");
+            } else {
+                ui.update(|shell, _, cx| {
+                    active_editor(shell).update(cx, |view, cx| {
+                        view.reveal_linked_blocks(
+                            vec!["link-first".into(), "link-second".into()],
+                            cx,
+                        );
+                    });
+                });
+                ui.frame();
+                let bounds = ui.update(|_, window, _| {
+                    window.frame_snapshot().elements["page.block.link-first"].bounds
+                });
+                ui.window
+                    .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(px(bounds.x + 12.0), px(bounds.y + 8.0)),
+                        ..Default::default()
+                    }));
+                ui.frame();
+                ui.click_element("overlay.drag_handle");
+                ui.click_element("overlay.block_menu.copy_link");
+            }
+            let url = ui
+                .app
+                .update(|cx| cx.read_from_clipboard().unwrap().text().unwrap());
+            assert!(url.contains("/desktop/?workspace="), "{url}");
+            assert!(
+                url.ends_with("&doc=doc-arch&blockIds=link-first%2Clink-second"),
+                "{url}"
+            );
+
+            for source in ["same", "split", "peek"] {
+                ui.update(|shell, _, cx| {
+                    // Reset to the left pane before opening each entry point.
+                    while shell.state.split.panes.len() > 1 {
+                        shell.state.split.close_pane(1);
+                    }
+                    shell.state.open_doc_in_active_pane("doc-arch");
+                    match source {
+                        "split" => shell.state.open_doc_in_split("doc-sync"),
+                        "peek" => shell
+                            .state
+                            .open_peek_view_with_mode("doc-sync", Some(crate::DocViewMode::Page)),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+                ui.frame();
+                ui.update(|shell, window, cx| {
+                    let editor = if source == "peek" {
+                        shell.editor_host().peek_entity().unwrap()
+                    } else {
+                        active_editor(shell)
+                    };
+                    editor.update(cx, |view, cx| {
+                        let doc_id = view.active_page_id().unwrap().to_owned();
+                        let note_id = shell.state.store.get_doc(&doc_id).unwrap().note_id.clone();
+                        view.edit_document(cx, |doc| {
+                            let page = doc.workspace.page_mut(&doc_id).unwrap();
+                            let id = format!("open-{menu}-{source}");
+                            add_paragraph(page, &note_id, &id, "Open target");
+                            page.format_text(
+                                &id,
+                                "prop:text",
+                                0,
+                                11,
+                                TextAttributes::from([("link".into(), Any::String(url.clone()))]),
+                                5_001,
+                            )
+                            .unwrap();
+                        });
+                        view.dispatch_overlay(
+                            OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                                format!("open-{menu}-{source}"),
+                                2,
+                            ))),
+                            window,
+                            cx,
+                        );
+                    });
+                });
+                ui.frame();
+                ui.click_element("overlay.link_popup.open");
+                ui.frame();
+                ui.update(|shell, window, cx| {
+                    assert!(!shell.state.peek_view.is_open(), "{source}");
+                    let pane = shell.state.split.active();
+                    assert_eq!(pane.active_route().doc_id(), Some("doc-arch"), "{source}");
+                    assert_eq!(pane.active_mode(), crate::DocViewMode::Page, "{source}");
+                    let editor = active_editor(shell);
+                    let view = editor.read(cx);
+                    assert_eq!(
+                        view.block_selection(),
+                        ["link-first", "link-second"],
+                        "{source}"
+                    );
+                    assert!(view.scroll_offset() > 0.0, "{source}");
+                    let (origin, _) = view.canvas_rect(window);
+                    let frame = window.frame_snapshot();
+                    let first = frame.elements["page.block.link-first"].bounds;
+                    assert!(
+                        (first.y - f32::from(origin.y) - 24.0).abs() <= 1.0,
+                        "{source}: {first:?}"
+                    );
+                    assert!(
+                        frame.elements.contains_key("page.block.link-second"),
+                        "{source}"
+                    );
+                });
+            }
+            // The next menu starts in the revealed document in the left pane.
+            ui.update(|shell, _, cx| {
+                shell.state.split.focus_pane(0);
+                shell.state.open_doc_in_active_pane("doc-arch");
+                active_editor(shell).update(cx, |view, _| view.set_web_desktop_link_mode(true));
+                cx.notify();
+            });
+            ui.frame();
         }
     }
 }

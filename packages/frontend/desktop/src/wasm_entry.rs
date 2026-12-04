@@ -10,7 +10,7 @@ use ui_tokens::ThemeMode;
 use crate::{
     split_view::{DesktopRoute, DocViewMode, SplitLayout},
     state::{EditorFontPreferences, ThemePreference},
-    workbench::{DesktopAppState, StoredWorkspaces},
+    workbench::{BlockReveal, DesktopAppState, StoredWorkspaces},
 };
 
 /// Configuration parsed from host query parameters or host bridge for Web Desktop boot.
@@ -23,6 +23,8 @@ pub struct WebDesktopMountOptions {
     pub initial_workspace_id: Option<String>,
     pub initial_doc_id: Option<String>,
     pub initial_doc_mode: Option<DocMode>,
+    pub initial_block_ids: Vec<String>,
+    pub initial_element_ids: Vec<String>,
     pub split_view: bool,
     pub today_date: String,
 }
@@ -37,6 +39,8 @@ impl Default for WebDesktopMountOptions {
             initial_workspace_id: None,
             initial_doc_id: None,
             initial_doc_mode: None,
+            initial_block_ids: Vec::new(),
+            initial_element_ids: Vec::new(),
             split_view: false,
             today_date: "2026-11-28".to_string(),
         }
@@ -113,17 +117,57 @@ impl WebDesktopMountOptions {
                 .is_some_and(|doc| !doc.meta.trashed)
         {
             state.navigate_active_pane(DesktopRoute::Doc(doc_id.clone()));
-            if let Some(mode) = self.initial_doc_mode {
-                state.split.active_mut().set_mode(match mode {
-                    DocMode::Page => DocViewMode::Page,
-                    DocMode::Edgeless => DocViewMode::Edgeless,
-                });
+            match self.initial_doc_mode {
+                Some(DocMode::Edgeless) => state.split.active_mut().set_mode(DocViewMode::Edgeless),
+                Some(DocMode::Page) => state.split.active_mut().set_mode(DocViewMode::Page),
+                None if self.initial_block_target(&state).is_some() => {
+                    state.split.active_mut().set_mode(DocViewMode::Page);
+                }
+                None => {}
             }
         }
         if self.split_view {
+            let initial_pane = state.split.active_pane;
+            let reveal_selection = self.initial_block_target(&state).is_some();
             state.open_split_edgeless_for_active_doc();
+            if reveal_selection {
+                state.split.focus_pane(initial_pane);
+            }
         }
         Ok((state, sessions))
+    }
+
+    fn initial_block_target(&self, state: &DesktopAppState) -> Option<(&str, &str)> {
+        let workspace = self.initial_workspace_id.as_deref()?;
+        let doc = self.initial_doc_id.as_deref()?;
+        let has_selection = !self.initial_block_ids.is_empty()
+            || (self.initial_doc_mode == Some(DocMode::Edgeless)
+                && !self.initial_element_ids.is_empty());
+        (has_selection
+            && workspace == state.store.active_workspace().id
+            && state.split.active().active_route().doc_id() == Some(doc))
+        .then_some((workspace, doc))
+    }
+
+    /// Mount a shell and queue the selection from the initial link.
+    pub fn mount_shell(
+        &self,
+        state: DesktopAppState,
+        cx: &mut ui::Context<crate::DesktopShellView>,
+    ) -> crate::DesktopShellView {
+        let mut shell = crate::DesktopShellView::new(state, cx);
+        if let Some((workspace, doc)) = self.initial_block_target(&shell.state) {
+            let reveal = if self.initial_doc_mode == Some(DocMode::Edgeless) {
+                BlockReveal::Edgeless {
+                    block_ids: self.initial_block_ids.clone(),
+                    element_ids: self.initial_element_ids.clone(),
+                }
+            } else {
+                BlockReveal::Page(self.initial_block_ids.clone())
+            };
+            shell.queue_block_reveal(workspace.to_owned(), doc.to_owned(), reveal);
+        }
+        shell
     }
 }
 
@@ -306,6 +350,12 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = initialDocMode)]
     fn initial_doc_mode(this: &WebDesktopHost) -> Option<String>;
 
+    #[wasm_bindgen(method, getter, js_name = initialBlockIds)]
+    fn initial_block_ids(this: &WebDesktopHost) -> Option<js_sys::Array>;
+
+    #[wasm_bindgen(method, getter, js_name = initialElementIds)]
+    fn initial_element_ids(this: &WebDesktopHost) -> Option<js_sys::Array>;
+
     #[wasm_bindgen(method, js_name = savePreferences)]
     pub(crate) fn save_preferences(
         this: &WebDesktopHost,
@@ -398,6 +448,14 @@ pub fn wasm_desktop_main(
         .map_err(|err| wasm_bindgen::JsError::new(&format!("{err:#}")))?;
 
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(now_ms));
+    let read_ids = |read: fn(&WebDesktopHost) -> Option<js_sys::Array>| {
+        host.as_ref()
+            .and_then(read)
+            .into_iter()
+            .flat_map(|ids| ids.to_vec())
+            .filter_map(|id| id.as_string().filter(|id| !id.is_empty()))
+            .collect()
+    };
     let options = WebDesktopMountOptions {
         editor_font: WebDesktopMountOptions::editor_font_from_storage(web_local_storage_get),
         theme: system_theme(dark),
@@ -420,6 +478,8 @@ pub fn wasm_desktop_main(
         },
         initial_workspace_id: workspace_id,
         initial_doc_id: doc_id,
+        initial_block_ids: read_ids(WebDesktopHost::initial_block_ids),
+        initial_element_ids: read_ids(WebDesktopHost::initial_element_ids),
         initial_doc_mode: match host
             .as_ref()
             .and_then(WebDesktopHost::initial_doc_mode)
@@ -474,7 +534,7 @@ pub fn wasm_desktop_main(
         }
         if let Err(err) = cx.open_window(ui::WindowOptions::default(), |_, cx| {
             cx.new(|cx| {
-                let mut shell = crate::workbench::DesktopShellView::new(state, cx);
+                let mut shell = options.mount_shell(state, cx);
                 if let Some(host) = &host {
                     let shell = cx.weak_entity();
                     let app = cx.to_async();
@@ -526,6 +586,209 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cold_block_link_selects_the_ordered_page_targets_in_the_requested_workspace() {
+        use blocksuite_editor::directory::EditorDocMode;
+        use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
+        use std::rc::Rc;
+
+        let (_, sessions) = DesktopAppState::open_local(
+            &StoredWorkspaces::default(),
+            ThemeMode::Light,
+            "2026-12-02",
+            100,
+        )
+        .unwrap();
+        let mut stored = StoredWorkspaces::default();
+        let mut target_doc = None;
+        let workspace_id = crate::showcase::SHOWCASE_WORKSPACE_IDS[1];
+        for (workspace, mut session) in sessions {
+            if workspace == workspace_id {
+                let (summary, pending) = session
+                    .create_document("Cold link target", EditorDocMode::Edgeless, None, 101)
+                    .unwrap();
+                session.enqueue_pending_persist_updates(pending);
+                let doc = summary.id.as_str().to_owned();
+                session.open_document(&doc).unwrap();
+                let page = session.active_doc_mut().unwrap();
+                for (id, text) in [("second", "Second block"), ("first", "First block")] {
+                    page.add_block(
+                        id,
+                        BlockSpec::Paragraph {
+                            paragraph_type: ParagraphType::Text,
+                            text: text.into(),
+                        },
+                        Some("note-1"),
+                        None,
+                        102,
+                    )
+                    .unwrap();
+                }
+                target_doc = Some((doc, page.encode_update_v1().unwrap()));
+            }
+            for frame in session.drain_persist_updates() {
+                stored
+                    .entry(workspace.clone())
+                    .or_default()
+                    .entry(frame.doc_id)
+                    .or_default()
+                    .push(frame.update);
+            }
+        }
+        let (doc, update) = target_doc.unwrap();
+        stored
+            .entry(workspace_id.into())
+            .or_default()
+            .insert(doc.clone(), vec![update]);
+
+        for split_view in [false, true] {
+            let options = WebDesktopMountOptions {
+                initial_workspace_id: Some(workspace_id.into()),
+                initial_doc_id: Some(doc.clone()),
+                initial_block_ids: ["missing", "first", "second", "first"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                split_view,
+                ..Default::default()
+            };
+            let (state, _) = options.build_state(Some(&stored), 103).unwrap();
+            let state = std::cell::RefCell::new(Some(state));
+            let platform = ui::HeadlessPlatform::new(1440, 900, 1.0);
+
+            let handle = Rc::new(std::cell::Cell::new(None));
+            let mounted = handle.clone();
+            let app = ui::Application::with_platform(platform.clone()).run_embedded(move |cx| {
+                use ui::AppContext;
+                crate::register_desktop_fonts(cx).unwrap();
+                mounted.set(Some(
+                    cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                        cx.new(|cx| options.mount_shell(state.borrow_mut().take().unwrap(), cx))
+                    })
+                    .unwrap(),
+                ));
+            });
+            platform.windows()[0].request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .get()
+                    .unwrap()
+                    .update(cx, |shell, _, cx| {
+                        assert_eq!(shell.state.store.active_workspace().id, workspace_id);
+                        let pane = shell.state.split.active();
+                        assert_eq!(pane.active_route().doc_id(), Some(doc.as_str()));
+                        assert_eq!(pane.active_mode(), DocViewMode::Page);
+                        let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                        assert_eq!(editor.read(cx).block_selection(), ["first", "second"]);
+                    })
+                    .unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn copied_edgeless_link_cold_opens_with_its_element_selected_and_centered() {
+        use playground::{BlockLink, ParsedBlockLink, edgeless::EdgelessElementAction};
+        use ui::AppContext;
+
+        let mut source = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        source.open_doc_in_active_pane("doc-board");
+        source.split.active_mut().set_mode(DocViewMode::Edgeless);
+        let (platform, app, source_handle, source_window) =
+            crate::editor_host::tests::open_test_shell(source, 1280, 800);
+        source_window.request_frame();
+        platform.run_until_parked();
+        let copied = app.update(|cx| {
+            source_handle
+                .update(cx, |shell, _, cx| {
+                    let editor = shell
+                        .editor_host()
+                        .pane_entity(shell.state.split.active().id)
+                        .unwrap();
+                    editor.update(cx, |view, cx| {
+                        view.set_web_desktop_link_mode(true);
+                        view.edgeless_set_selection(["shape-sidebar".to_owned()], cx);
+                        view.apply_edgeless_element_action(
+                            EdgelessElementAction::CopyElementLink,
+                            cx,
+                        );
+                    });
+                })
+                .unwrap();
+            cx.read_from_clipboard().unwrap().text().unwrap()
+        });
+        assert!(copied.contains("/desktop/?workspace="), "{copied}");
+        assert!(
+            copied.ends_with("&mode=edgeless&elementIds=shape-sidebar"),
+            "{copied}"
+        );
+        let Some(ParsedBlockLink::Edgeless {
+            workspace_id,
+            doc_id,
+            block_ids,
+            element_ids,
+            ..
+        }) = BlockLink::parse(&copied)
+        else {
+            panic!("expected an Edgeless selection link");
+        };
+        let options = WebDesktopMountOptions {
+            initial_workspace_id: Some(workspace_id),
+            initial_doc_id: Some(doc_id),
+            initial_doc_mode: Some(DocMode::Edgeless),
+            initial_block_ids: block_ids,
+            initial_element_ids: element_ids,
+            ..Default::default()
+        };
+        let (cold, _) = options.build_state(None, 100).unwrap();
+        let handle = app.update(|cx| {
+            cx.open_window(ui::WindowOptions::default(), |_, cx| {
+                cx.new(|cx| options.mount_shell(cold, cx))
+            })
+            .unwrap()
+        });
+        let cold_window = platform.windows().pop().unwrap();
+        for _ in 0..2 {
+            cold_window.request_frame();
+            platform.run_until_parked();
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        let pane = shell.state.split.active();
+                        assert_eq!(pane.active_route().doc_id(), Some("doc-board"));
+                        assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
+                        assert!(
+                            window
+                                .frame_snapshot()
+                                .elements
+                                .contains_key("edgeless.selection_box")
+                        );
+                        let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                        editor.update(cx, |view, cx| {
+                            let center = view
+                                .edgeless_camera()
+                                .viewport_center_world(view.canvas_rect(window).1);
+                            assert!(
+                                (center.0 - 730.).abs() < 1. && (center.1 - 142.).abs() < 1.,
+                                "{center:?}"
+                            );
+                            view.set_web_desktop_link_mode(true);
+                            cx.write_to_clipboard(ui::ClipboardItem::new_string(String::new()));
+                            view.apply_edgeless_element_action(
+                                EdgelessElementAction::CopyElementLink,
+                                cx,
+                            );
+                            assert_eq!(
+                                cx.read_from_clipboard().unwrap().text().as_deref(),
+                                Some(copied.as_str())
+                            );
+                        });
+                    })
+                    .unwrap();
+            });
+        }
+    }
 
     #[test]
     fn explicit_cold_doc_mode_changes_only_the_primary_pane_view() {
