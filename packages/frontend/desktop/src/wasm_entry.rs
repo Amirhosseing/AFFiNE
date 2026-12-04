@@ -416,6 +416,17 @@ mod web_store {
             super::web_local_storage_get(&format!("affine.desktop.tabs.{workspace_id}"))
         }
 
+        fn set_explorer_prefs(&self, workspace_id: &str, prefs: &str) {
+            super::web_local_storage_set(
+                &format!("affine.desktop.explorerPrefs.{workspace_id}"),
+                prefs,
+            );
+        }
+
+        fn explorer_prefs(&self, workspace_id: &str) -> Option<String> {
+            super::web_local_storage_get(&format!("affine.desktop.explorerPrefs.{workspace_id}"))
+        }
+
         fn set_view_route(&self, workspace_id: &str, route: &DesktopRoute) {
             let (doc_id, tag_id, collection_id) = match route {
                 DesktopRoute::Doc(id) => (Some(id.clone()), None, None),

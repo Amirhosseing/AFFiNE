@@ -6,17 +6,18 @@ use ui::{
 
 use ui_tokens::{ThemeMode, icons};
 
-use super::{Controls, DocAction, Menu, Popup};
+use super::{Controls, DocAction, Menu, Popup, button, vertical_scroll};
 use crate::{
     DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, PEEK_ICON_SVG,
     STAR_FILLED_SVG, STAR_ICON_SVG, TRASH_ICON_SVG,
+    doc_store::{ExplorerOrder, ExplorerRouteScope},
     split_view::DesktopRoute,
-    views_extra::{button, doc_order::DocOrder, vertical_scroll},
 };
 
 pub(super) fn render_menu(
     popup: &Popup,
     controls: &Controls,
+    scope: ExplorerRouteScope,
     palette: DesktopPalette,
     (writable, can_split, favorite): (bool, bool, bool),
     tags: Vec<(String, String, u32)>,
@@ -103,18 +104,27 @@ pub(super) fn render_menu(
     match &popup.menu {
         Menu::Order => {
             for (label, order) in [
-                ("Updated", DocOrder::Updated),
-                ("Created", DocOrder::Created),
-                ("Title", DocOrder::Title),
+                ("Updated", ExplorerOrder::Updated),
+                ("Created", ExplorerOrder::Created),
+                ("Title", ExplorerOrder::Title),
             ] {
                 for (direction, ascending) in [("ascending", true), ("descending", false)] {
+                    let controls_for_click = controls.clone();
+                    let state_for_click = controls.state.clone();
                     menu = menu.child(
                         option(format!("{label} {direction}").into(), true).on_click(
-                            controls.change(move |state, _| {
-                                state.order = order;
-                                state.ascending = ascending;
-                                state.popup = None;
-                            }),
+                            move |_, window, app| {
+                                app.stop_propagation();
+                                window.focus(&controls_for_click.focus, app);
+                                controls_for_click.update_display_prefs(scope, app, move |p| {
+                                    p.order = order;
+                                    p.ascending = ascending;
+                                });
+                                state_for_click.update(app, |state, cx| {
+                                    state.popup = None;
+                                    cx.notify();
+                                });
+                            },
                         ),
                     );
                 }
@@ -317,6 +327,7 @@ pub(super) fn render_menu(
                 ));
             }
         }
+        Menu::Display | Menu::AddPinnedCollection => {}
     }
     menu
 }

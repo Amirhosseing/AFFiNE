@@ -6,82 +6,100 @@ use ui::{
     SharedString, StatefulInteractiveElement, Styled, div, hsla, prelude::FluentBuilder as _, px,
     svg,
 };
-use ui_tokens::{ThemeMode, icons::MORE_VERTICAL};
+use ui_tokens::{ThemeMode, icons};
 
-use super::{Controls, DocAction, ExplorerState};
+use super::{
+    Controls, DocAction, DocRowKey, ExplorerGroup, ExplorerState, PageWidth, display_time,
+    doc_identity,
+    grouping::{GRID_PAIR_PREFIX, GROUP_HEADER_PREFIX, render_group_header},
+    max_width, resolve_tag_color, selection_icon, tag_chip,
+};
 use crate::{
-    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, STAR_FILLED_SVG,
-    STAR_ICON_SVG,
-    doc_store::{DesktopDocMeta, DocViews},
+    DOC_ICON_SVG, DesktopFlexExt, DesktopPalette, EDGELESS_ICON_SVG, SPLIT_ICON_SVG,
+    STAR_FILLED_SVG, STAR_ICON_SVG, TRASH_ICON_SVG,
+    doc_store::{DesktopDocMeta, DisplayPreference, DocViews, ExplorerPropertySnapshot},
     theme_color, theme_tokens_for,
-    views_extra::{
-        display_time, resolve_tag_color,
-        scroll::{DocRowKey, doc_identity},
-        selection_icon, tag_chip,
-    },
 };
 
-impl ExplorerState {
-    pub(super) fn leave_selection(&mut self) {
-        self.selecting = false;
-        self.selected.clear();
-        self.anchor = None;
-    }
-
-    /// Toggle every row from the anchor to `id` except the anchor itself, then move the anchor to
-    /// `id`. Without an anchor in `order`, toggle `id` alone.
-    pub(super) fn select_range(&mut self, order: &[String], id: &str) {
-        let anchor = self
-            .anchor
-            .as_deref()
-            .and_then(|anchor| order.iter().position(|row| row == anchor));
-        let (Some(anchor), Some(target)) = (anchor, order.iter().position(|row| row == id)) else {
-            self.toggle(id);
-            return;
-        };
-        for row in &order[anchor.min(target)..=anchor.max(target)] {
-            if *row == order[anchor] {
-                continue;
-            }
-            if !self.selected.remove(row) {
-                self.selected.insert(row.clone());
-            }
-        }
-        self.anchor = Some(id.to_owned());
-    }
-
-    pub(super) fn toggle(&mut self, id: &str) {
-        if !self.selected.remove(id) {
-            self.selected.insert(id.to_owned());
-        }
-        self.anchor = Some(id.to_owned());
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn doc_row(
     keys: &[DocRowKey],
-    (grid, writable): (bool, bool),
+    (grid, writable, can_split): (bool, bool, bool),
     order: &Rc<Vec<String>>,
+    prefs: &DisplayPreference,
+    props: &ExplorerPropertySnapshot,
+    groups: &Rc<Vec<ExplorerGroup>>,
     palette: DesktopPalette,
     controls: &Controls,
     app: &App,
 ) -> AnyElement {
+    let Some(first_key) = keys.first() else {
+        return div().into_any_element();
+    };
     let shell = controls.shell.read(app);
     let store = &shell.state.store;
     let theme = shell.state.theme;
+    let state = controls.state.read(app);
+    let selecting = state.selecting && writable;
+
+    if let Some(group_key) = first_key.id.strip_prefix(GROUP_HEADER_PREFIX) {
+        let Some(group) = groups.iter().find(|g| g.key == group_key) else {
+            return div().into_any_element();
+        };
+        let collapsed = state.collapsed_groups.contains(group_key);
+        return render_group_header(
+            group,
+            collapsed,
+            (selecting, writable),
+            &state.selected,
+            palette,
+            controls,
+        );
+    }
+
     let tag_color = |tag: &str| resolve_tag_color(tag, store, theme);
     let views = store.views();
-    let state = controls.state.read(app);
+
+    if let Some(pair) = first_key.id.strip_prefix(GRID_PAIR_PREFIX) {
+        let mut ids = pair.split('\0').filter(|s| !s.is_empty());
+        let first_doc = ids.next().and_then(|id| store.get_doc(id)).map(|e| &e.meta);
+        let second_doc = ids.next().and_then(|id| store.get_doc(id)).map(|e| &e.meta);
+        let Some(first) = first_doc else {
+            return div().into_any_element();
+        };
+        let render_card = |doc: &DesktopDocMeta| {
+            doc_item(
+                doc,
+                (&views, &tag_color),
+                (true, writable, can_split),
+                (selecting, state.selected.contains(&doc.id)),
+                prefs,
+                props,
+                (palette, theme),
+                (controls, order),
+            )
+        };
+        let first_el = render_card(first);
+        let second_el = second_doc.map_or_else(|| div().flex_1().into_any_element(), render_card);
+        return div()
+            .flex()
+            .w_full()
+            .gap(px(12.0))
+            .pb(px(12.0))
+            .child(first_el)
+            .child(second_el)
+            .into_any_element();
+    }
+
     let mut cards = keys.iter().filter_map(|key| {
         let doc = &store.get_doc(&key.id)?.meta;
         Some(doc_item(
             doc,
             (&views, &tag_color),
-            (grid, writable),
-            (
-                state.selecting && writable,
-                state.selected.contains(&doc.id),
-            ),
+            (grid, writable, can_split),
+            (selecting, state.selected.contains(&doc.id)),
+            prefs,
+            props,
             (palette, theme),
             (controls, order),
         ))
@@ -116,11 +134,14 @@ pub(super) fn empty(label: &'static str, palette: DesktopPalette) -> Div {
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn doc_item(
     doc: &DesktopDocMeta,
     (views, tag_color): (&DocViews, &impl Fn(&str) -> u32),
-    (grid, writable): (bool, bool),
+    (grid, writable, can_split): (bool, bool, bool),
     (selecting, selected): (bool, bool),
+    prefs: &DisplayPreference,
+    props: &ExplorerPropertySnapshot,
     (palette, theme): (DesktopPalette, ThemeMode),
     (controls, order): (&Controls, &Rc<Vec<String>>),
 ) -> AnyElement {
@@ -144,6 +165,7 @@ fn doc_item(
     let mut base = base.on_click(controls.row_click(id.clone(), order.clone(), writable));
     base.interactivity()
         .on_aux_click(controls.row_aux_click(id.clone()));
+
     let hover_only = |mut element: ui::Stateful<Div>| {
         element.style().visibility = Some(ui::Visibility::Hidden);
         element.group_hover(group.clone(), |mut style| {
@@ -151,72 +173,56 @@ fn doc_item(
             style
         })
     };
-    let star = div()
-        .id(("DesktopExplorerFavorite", identity))
-        .snapshot(
-            ui::snap_id!("desktop.explorer.favorite.{id}"),
-            Some("desktop.workbench"),
-        )
-        .size(px(28.0))
-        .flex_shrink(0.0)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.0))
-        .when(writable, |star| {
-            star.cursor_pointer()
-                .hover(move |style| style.bg(palette.hover_overlay))
-                .on_click(controls.doc_action(vec![id.clone()], DocAction::Favorite))
-        })
-        .child(
-            svg()
-                .data(if doc.is_favorite {
-                    STAR_FILLED_SVG
-                } else {
-                    STAR_ICON_SVG
-                })
-                .size(px(18.0))
-                .text_color(if doc.is_favorite {
-                    palette.accent
-                } else {
-                    palette.text_secondary
-                }),
-        );
-    let star = if doc.is_favorite {
-        star
-    } else {
-        hover_only(star)
-    };
-    let more = div()
-        .id(("DesktopExplorerMenu", identity))
-        .snapshot(
-            ui::snap_id!("desktop.explorer.doc_menu.{id}"),
-            Some("desktop.workbench"),
-        )
-        .size(px(28.0))
-        .flex_shrink(0.0)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(move |style| style.bg(palette.hover_overlay))
-        .on_click(controls.open_popup({
-            let id = id.clone();
-            move || super::Menu::Row(id.clone())
-        }))
-        .child(
-            svg()
-                .data(MORE_VERTICAL.svg.as_bytes())
-                .size(px(18.0))
-                .text_color(palette.text_secondary),
-        );
-    let more = hover_only(more);
+
+    let actions = build_quick_actions(
+        doc,
+        &id,
+        identity,
+        (writable, can_split, selecting, selected),
+        prefs,
+        palette,
+        controls,
+        &hover_only,
+    );
+
     let title = if doc.title.is_empty() {
         "Untitled".to_string()
     } else {
         doc.title.clone()
     };
+    let show_list_body = !grid && prefs.show_doc_preview && !doc.summary.is_empty();
+    let title_block = if show_list_body {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(palette.text_secondary)
+                    .child(doc.summary.clone()),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(14.0))
+            .font_weight(FontWeight::MEDIUM)
+            .child(title)
+            .into_any_element()
+    };
+
     let title_row = div()
         .flex()
         .items_center()
@@ -235,32 +241,20 @@ fn doc_item(
                     .child(selection_icon(selected, palette)),
             )
         })
-        .child(
-            svg()
-                .data(icon)
-                .size(px(18.0))
-                .flex_shrink(0.0)
-                .text_color(palette.text_secondary),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .child(title),
-        );
-    let tags = div().flex().flex_wrap().gap(px(4.0)).min_w_0().children(
-        doc.tags
-            .iter()
-            .map(|tag| tag_chip(views.tag_label(tag), tag_color(tag), palette)),
-    );
-    let timestamp = div()
-        .flex_shrink(0.0)
-        .text_size(px(12.0))
-        .text_color(palette.text_muted)
-        .child(display_time(Some(doc.updated_at_ms)));
+        .when(prefs.show_doc_icon, |row| {
+            row.child(
+                svg()
+                    .data(icon)
+                    .size(px(18.0))
+                    .flex_shrink(0.0)
+                    .text_color(palette.text_secondary),
+            )
+        })
+        .child(title_block);
+
+    let badges = render_display_badges(doc, prefs, props, views, tag_color, palette);
+    let inline_dates = render_inline_dates(doc, prefs, props, palette);
+
     if grid {
         let tokens = theme_tokens_for(theme);
         let card_bg = theme_color(
@@ -289,6 +283,10 @@ fn doc_item(
             BoxShadow::new(px(0.0), px(2.0), hsla(0.0, 0.0, 0.0, 0.05)).blur_radius(px(3.0));
         let hover_shadow =
             BoxShadow::new(px(0.0), px(4.0), hsla(0.0, 0.0, 0.0, 0.10)).blur_radius(px(6.0));
+        let mut header_row = title_row;
+        for act in actions {
+            header_row = header_row.child(act);
+        }
         base.flex()
             .flex_1()
             .flex_col()
@@ -305,20 +303,24 @@ fn doc_item(
                     .border_color(hover_border)
                     .shadow([hover_shadow].into_iter().collect())
             })
-            .child(title_row.child(star).child(more))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .truncate()
-                    .text_size(px(13.0))
-                    .text_color(palette.text_muted)
-                    .child(doc.summary.clone()),
-            )
-            .child(tags)
-            .child(timestamp)
+            .child(header_row)
+            .when(prefs.show_doc_preview, |card| {
+                card.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(palette.text_muted)
+                        .child(doc.summary.clone()),
+                )
+            })
+            .when(!prefs.show_doc_preview, |card| card.child(div().flex_1()))
+            .children(badges)
+            .children(inline_dates)
     } else {
-        base.flex()
+        let mut row = base
+            .flex()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
@@ -333,12 +335,362 @@ fn doc_item(
             })
             .hover(move |style| style.bg(palette.hover_overlay))
             .child(title_row.flex_1().min_w(px(96.0)))
-            .child(tags)
-            .child(timestamp)
-            .child(star)
-            .child(more)
+            .children(badges)
+            .children(inline_dates);
+        for act in actions {
+            row = row.child(act);
+        }
+        row
     }
     .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_quick_actions(
+    doc: &DesktopDocMeta,
+    id: &str,
+    identity: u64,
+    (writable, can_split, selecting, selected): (bool, bool, bool, bool),
+    prefs: &DisplayPreference,
+    palette: DesktopPalette,
+    controls: &Controls,
+    hover_only: &impl Fn(ui::Stateful<Div>) -> ui::Stateful<Div>,
+) -> Vec<AnyElement> {
+    let mut actions = Vec::new();
+
+    if prefs.quick_favorite {
+        let id_fav = id.to_owned();
+        let star = div()
+            .id(("DesktopExplorerFavorite", identity))
+            .snapshot(
+                ui::snap_id!("desktop.explorer.favorite.{id}"),
+                Some("desktop.workbench"),
+            )
+            .size(px(28.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .when(writable, |star| {
+                star.cursor_pointer()
+                    .hover(move |style| style.bg(palette.hover_overlay))
+                    .on_click(controls.doc_action(vec![id_fav], DocAction::Favorite))
+            })
+            .child(
+                svg()
+                    .data(if doc.is_favorite {
+                        STAR_FILLED_SVG
+                    } else {
+                        STAR_ICON_SVG
+                    })
+                    .size(px(18.0))
+                    .text_color(if doc.is_favorite {
+                        palette.accent
+                    } else {
+                        palette.text_secondary
+                    }),
+            );
+        actions.push(
+            if doc.is_favorite {
+                star
+            } else {
+                hover_only(star)
+            }
+            .into_any_element(),
+        );
+    }
+
+    if prefs.quick_split && can_split {
+        let id_split = id.to_owned();
+        let btn = div()
+            .id(("DesktopExplorerQuickSplit", identity))
+            .snapshot(
+                ui::snap_id!("desktop.explorer.quick_split.{id}"),
+                Some("desktop.workbench"),
+            )
+            .size(px(28.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_overlay))
+            .on_click(controls.doc_action(vec![id_split], DocAction::Split))
+            .child(
+                svg()
+                    .data(SPLIT_ICON_SVG)
+                    .size(px(16.0))
+                    .text_color(palette.text_secondary),
+            );
+        actions.push(hover_only(btn).into_any_element());
+    }
+
+    if prefs.quick_tab {
+        let id_tab = id.to_owned();
+        let btn = div()
+            .id(("DesktopExplorerQuickTab", identity))
+            .snapshot(
+                ui::snap_id!("desktop.explorer.quick_tab.{id}"),
+                Some("desktop.workbench"),
+            )
+            .size(px(28.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_overlay))
+            .on_click(controls.doc_action(vec![id_tab], DocAction::NewTab))
+            .child(
+                svg()
+                    .data(icons::OPEN_IN_NEW.svg.as_bytes())
+                    .size(px(16.0))
+                    .text_color(palette.text_secondary),
+            );
+        actions.push(hover_only(btn).into_any_element());
+    }
+
+    if prefs.quick_trash && writable {
+        let id_trash = id.to_owned();
+        let btn = div()
+            .id(("DesktopExplorerQuickTrash", identity))
+            .snapshot(
+                ui::snap_id!("desktop.explorer.quick_trash.{id}"),
+                Some("desktop.workbench"),
+            )
+            .size(px(28.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_overlay))
+            .on_click(controls.trash(vec![id_trash]))
+            .child(
+                svg()
+                    .data(TRASH_ICON_SVG)
+                    .size(px(16.0))
+                    .text_color(palette.danger),
+            );
+        actions.push(hover_only(btn).into_any_element());
+    }
+
+    if prefs.quick_select && writable && !selecting {
+        let state = controls.state.clone();
+        let focus = controls.focus.clone();
+        let id_sel = id.to_owned();
+        let btn = div()
+            .id(("DesktopExplorerQuickSelect", identity))
+            .snapshot(
+                ui::snap_id!("desktop.explorer.quick_select.{id}"),
+                Some("desktop.workbench"),
+            )
+            .size(px(28.0))
+            .flex_shrink(0.0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_overlay))
+            .on_click(move |_, window, app| {
+                app.stop_propagation();
+                window.focus(&focus, app);
+                state.update(app, |s: &mut ExplorerState, cx| {
+                    s.selecting = true;
+                    s.toggle(&id_sel);
+                    s.popup = None;
+                    cx.notify();
+                });
+            })
+            .child(selection_icon(selected, palette));
+        actions.push(hover_only(btn).into_any_element());
+    }
+
+    let more = div()
+        .id(("DesktopExplorerMenu", identity))
+        .snapshot(
+            ui::snap_id!("desktop.explorer.doc_menu.{id}"),
+            Some("desktop.workbench"),
+        )
+        .size(px(28.0))
+        .flex_shrink(0.0)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(move |style| style.bg(palette.hover_overlay))
+        .on_click(controls.open_popup({
+            let id = id.to_owned();
+            move || super::Menu::Row(id.clone())
+        }))
+        .child(
+            svg()
+                .data(icons::MORE_VERTICAL.svg.as_bytes())
+                .size(px(18.0))
+                .text_color(palette.text_secondary),
+        );
+    actions.push(hover_only(more).into_any_element());
+    actions
+}
+
+fn render_display_badges(
+    doc: &DesktopDocMeta,
+    prefs: &DisplayPreference,
+    props: &ExplorerPropertySnapshot,
+    views: &DocViews,
+    tag_color: &impl Fn(&str) -> u32,
+    palette: DesktopPalette,
+) -> Option<Div> {
+    let mut wrap = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(4.0))
+        .min_w_0();
+    let mut count = 0usize;
+
+    let badge_pill = |label: String| {
+        max_width(div(), px(140.0))
+            .h(px(22.0))
+            .px(px(7.0))
+            .rounded(px(11.0))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.bg_canvas)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .text_color(palette.text_secondary)
+            .truncate()
+            .child(label)
+    };
+
+    if prefs.has_property("system:docPrimaryMode") {
+        let label = match doc.default_mode {
+            DocMode::Page => "Page",
+            DocMode::Edgeless => "Edgeless",
+        };
+        wrap = wrap.child(badge_pill(label.to_owned()));
+        count += 1;
+    }
+
+    if prefs.has_property("system:pageWidth")
+        && let Some(width) = doc.page_width
+    {
+        let label = match width {
+            PageWidth::Standard => "Standard",
+            PageWidth::Full => "Full width",
+        };
+        wrap = wrap.child(badge_pill(label.to_owned()));
+        count += 1;
+    }
+
+    if prefs.has_property("system:journal")
+        && let Some(ref date) = doc.journal_date
+    {
+        wrap = wrap.child(badge_pill(date.clone()));
+        count += 1;
+    }
+
+    for def in &props.custom_defs {
+        let key = format!("property:{}", def.id);
+        if !prefs.has_property(&key) {
+            continue;
+        }
+        let name = def
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Property");
+        let val = props
+            .custom_values
+            .get(&doc.id)
+            .and_then(|map| map.get(&def.id))
+            .map(String::as_str)
+            .unwrap_or("");
+        if def.property_type == "checkbox" {
+            let checked = val == "true";
+            let glyph = if checked {
+                icons::CHECKBOX_CHECKED_LINEAR
+            } else {
+                icons::CHECKBOX_UNCHECKED
+            };
+            wrap = wrap.child(
+                max_width(div(), px(140.0))
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.bg_canvas)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(palette.text_secondary)
+                    .child(
+                        svg()
+                            .data(glyph.svg.as_bytes())
+                            .size(px(12.0))
+                            .flex_shrink(0.0)
+                            .text_color(if checked {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            }),
+                    )
+                    .child(div().truncate().child(name.to_owned())),
+            );
+            count += 1;
+        } else if !val.is_empty() {
+            wrap = wrap.child(badge_pill(format!("{name}: {val}")));
+            count += 1;
+        }
+    }
+
+    if prefs.has_property("system:tags") && !doc.tags.is_empty() {
+        for tag in &doc.tags {
+            wrap = wrap.child(tag_chip(views.tag_label(tag), tag_color(tag), palette));
+            count += 1;
+        }
+    }
+
+    (count > 0).then_some(wrap)
+}
+
+fn render_inline_dates(
+    doc: &DesktopDocMeta,
+    prefs: &DisplayPreference,
+    props: &ExplorerPropertySnapshot,
+    palette: DesktopPalette,
+) -> Option<Div> {
+    let show_created = prefs.has_property("system:createdAt");
+    let show_updated = prefs.has_property("system:updatedAt");
+    if !show_created && !show_updated {
+        return None;
+    }
+    let mut row = div()
+        .flex()
+        .flex_shrink(0.0)
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(12.0))
+        .text_color(palette.text_muted);
+    if show_created {
+        let created = props.created_at_ms.get(&doc.id).copied();
+        row = row.child(format!("Created {}", display_time(created)));
+    }
+    if show_updated {
+        row = row.child(display_time(Some(doc.updated_at_ms)));
+    }
+    Some(row)
 }
 
 #[cfg(test)]

@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use blocksuite_playground_doc::{
     read::PageSnapshot, session::PageDocSession, try_random_client_id,
 };
+pub(crate) use explorer_prefs::{
+    DisplayPreference, ExplorerGroupBy, ExplorerOrder, ExplorerPrefsStore,
+    ExplorerPropertySnapshot, ExplorerRouteScope, ExplorerViewMode, RouteExplorerState,
+};
 pub(crate) use load::{LoadedWorkspace, load_workspace};
 pub(crate) use skeleton::{build_basic_doc_session, populate_note_and_surface_ids};
 pub use views::DerivedWork;
@@ -490,6 +494,7 @@ impl DesktopDocStore {
     }
 }
 
+mod explorer_prefs;
 mod hydration;
 mod load;
 mod mutations;

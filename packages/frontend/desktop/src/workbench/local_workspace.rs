@@ -43,10 +43,11 @@ pub type StoredDocs = BTreeMap<String, Vec<Vec<u8>>>;
 /// Stored documents of each local workspace, by workspace ID.
 pub type StoredWorkspaces = BTreeMap<String, StoredDocs>;
 
-const TABLES: [WorkspaceDbTableName; 3] = [
+const TABLES: [WorkspaceDbTableName; 4] = [
     WorkspaceDbTableName::Folders,
     WorkspaceDbTableName::DocProperties,
     WorkspaceDbTableName::DocCustomPropertyInfo,
+    WorkspaceDbTableName::PinnedCollections,
 ];
 
 /// Blob payloads keyed by source ID within one workspace.
@@ -87,6 +88,15 @@ pub trait LocalDocStore {
 
     /// The app tabs that [`LocalDocStore::set_tabs`] remembered for workspace `workspace_id`.
     fn tabs(&self, _workspace_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Remember the explorer display preferences of workspace `workspace_id`, as JSON.
+    fn set_explorer_prefs(&self, _workspace_id: &str, _prefs: &str) {}
+
+    /// The explorer display preferences that [`LocalDocStore::set_explorer_prefs`] remembered
+    /// for workspace `workspace_id`.
+    fn explorer_prefs(&self, _workspace_id: &str) -> Option<String> {
         None
     }
 }
@@ -676,6 +686,28 @@ impl DesktopShellView {
             self.save_local_workspaces();
         }
     }
+
+    /// Read serialized explorer preferences from the bound `LocalDocStore`, paired with a
+    /// binding identity token so prefs re-hydrate if `bind_local_workspaces` ran after frame 1.
+    pub(crate) fn local_explorer_prefs(&self, workspace_id: &str) -> (usize, Option<String>) {
+        let Some(local) = &self.local else {
+            return (0, None);
+        };
+        (
+            Rc::as_ptr(&local.workspaces) as usize,
+            local.workspaces.store.explorer_prefs(workspace_id),
+        )
+    }
+
+    /// Write serialized explorer preferences to the bound `LocalDocStore`.
+    pub(crate) fn save_local_explorer_prefs(&self, workspace_id: &str, prefs: &str) {
+        if let Some(local) = &self.local {
+            local
+                .workspaces
+                .store
+                .set_explorer_prefs(workspace_id, prefs);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -723,6 +755,7 @@ mod tests {
         blob_attempts: std::cell::Cell<usize>,
         writes: RefCell<Vec<(&'static str, String)>>,
         tabs: RefCell<BTreeMap<String, String>>,
+        explorer_prefs: RefCell<BTreeMap<String, String>>,
     }
 
     impl LocalDocStore for MemoryStore {
@@ -799,6 +832,16 @@ mod tests {
 
         fn tabs(&self, workspace_id: &str) -> Option<String> {
             self.tabs.borrow().get(workspace_id).cloned()
+        }
+
+        fn set_explorer_prefs(&self, workspace_id: &str, prefs: &str) {
+            self.explorer_prefs
+                .borrow_mut()
+                .insert(workspace_id.to_owned(), prefs.to_owned());
+        }
+
+        fn explorer_prefs(&self, workspace_id: &str) -> Option<String> {
+            self.explorer_prefs.borrow().get(workspace_id).cloned()
         }
     }
 
