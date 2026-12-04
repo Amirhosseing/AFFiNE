@@ -1,8 +1,9 @@
 //! Canvas tools that act on one press or one key: the eraser release, mind map placement, the
 //! linked document picker, and the shared move of items by a world delta.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
+use blocksuite_editor::inline_input::Utf16ImeBuffer;
 use blocksuite_playground_doc::{
     DocError, DocResult,
     fractional_index::generate_key_between,
@@ -12,7 +13,7 @@ use blocksuite_playground_doc::{
     },
     session::PageDocSession,
 };
-use ui::{AnyElement, Context, Pixels, Size, Window};
+use ui::{AnyElement, Bounds, ClipboardItem, Context, Pixels, Point, Size, UTF16Selection, Window};
 use y_octo::{Any, SessionValue};
 
 use crate::{PlaygroundView, block_flow::FlowRect, directory::DocQueryRequest, theme::Palette};
@@ -207,12 +208,58 @@ impl PlaygroundView {
         self.edgeless_select_tool(EdgelessTool::Select, window, cx);
     }
 
+    pub(crate) fn has_edgeless_link_picker(&self) -> bool {
+        self.mode == crate::PlaygroundMode::Edgeless
+            && self.edgeless.authoring.link_picker.is_some()
+    }
+
+    pub(in crate::edgeless) fn edgeless_open_link_picker_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_edgeless_write_readonly() {
+            return;
+        }
+        self.edgeless_commit_inline_edit(window, cx);
+        self.edgeless_open_link_picker(cx);
+        self.editor_focus.focus(window, cx);
+        window.notify_text_input_changed(&self.editor_focus);
+        window.notify_text_selection_changed(&self.editor_focus);
+    }
+
+    pub(crate) fn edgeless_close_link_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.edgeless.authoring.link_picker.take().is_none() {
+            return false;
+        }
+        self.editor_focus.focus(window, cx);
+        window.notify_text_input_changed(&self.editor_focus);
+        window.notify_text_selection_changed(&self.editor_focus);
+        cx.notify();
+        true
+    }
+
     /// Open the linked document picker (`Link` tool or the canvas `@` key).
     pub(in crate::edgeless) fn edgeless_open_link_picker(&mut self, cx: &mut Context<Self>) {
         if self.is_edgeless_write_readonly() {
             return;
         }
         self.dismiss_edgeless_element_popovers();
+        let now_ms = self.now_ms(cx);
+        self.edgeless.authoring.shape_picker_open = false;
+        if let Some(presence) = self.edgeless_shape_picker_presence.as_mut() {
+            presence.close(now_ms);
+        }
+        if matches!(
+            self.edgeless.authoring.tool,
+            EdgelessTool::Shape(_) | EdgelessTool::Mindmap(_)
+        ) {
+            self.set_edgeless_authoring_tool(EdgelessTool::Select);
+        }
         self.edgeless.authoring.link_picker = Some(LinkPicker::default());
         self.edgeless_query_link_picker(cx);
     }
@@ -224,7 +271,7 @@ impl PlaygroundView {
             .authoring
             .link_picker
             .as_ref()
-            .map(|p| p.query.clone())
+            .map(LinkPicker::query)
         else {
             return;
         };
@@ -244,6 +291,93 @@ impl PlaygroundView {
             picker.scroll_y = 0.0;
         }
         cx.notify();
+    }
+
+    /// Edit the filter field of the open link picker, and filter the list again when the text
+    /// it shows changed (a composition included).
+    pub(crate) fn edgeless_link_picker_input<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Utf16ImeBuffer) -> R,
+    ) {
+        let Some(picker) = self.edgeless.authoring.link_picker.as_mut() else {
+            return;
+        };
+        let before = picker.query();
+        f(&mut picker.input);
+        if picker.query() != before {
+            self.edgeless_query_link_picker(cx);
+        }
+        window.notify_text_input_changed(&self.editor_focus);
+        cx.notify();
+    }
+
+    /// Paste into the filter field: the lines of the text join into one line.
+    pub(crate) fn edgeless_link_picker_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = item.text() {
+            let line = text.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+            self.edgeless_link_picker_input(window, cx, |q| q.replace(None, line.trim()));
+        }
+    }
+
+    /// The filter field of the open link picker, as the platform input handler reads it.
+    pub(crate) fn edgeless_link_picker_query(&self) -> Option<&Utf16ImeBuffer> {
+        self.edgeless
+            .authoring
+            .link_picker
+            .as_ref()
+            .map(|p| &p.input)
+    }
+
+    pub(crate) fn edgeless_link_picker_len(&self) -> Option<usize> {
+        Some(
+            self.edgeless_link_picker_query()?
+                .display_text()
+                .encode_utf16()
+                .count(),
+        )
+    }
+
+    pub(crate) fn edgeless_link_picker_text_for_range(
+        &self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+    ) -> Option<String> {
+        let (text, covered) = self.edgeless_link_picker_query()?.text_for_range(range);
+        *adjusted = Some(covered);
+        Some(text)
+    }
+
+    pub(crate) fn edgeless_link_picker_selection(&self) -> Option<UTF16Selection> {
+        let (range, reversed) = self.edgeless_link_picker_query()?.shown_selection();
+        Some(UTF16Selection { range, reversed })
+    }
+
+    /// The filter field in window coordinates: input method candidates open under it.
+    pub(crate) fn edgeless_link_picker_field(&self, window: &Window) -> Option<Bounds<Pixels>> {
+        self.edgeless.authoring.link_picker.as_ref()?;
+        let (origin, size) = self.canvas_rect(window);
+        Some(LinkPicker::query_rect(f32::from(size.width)).bounds(origin))
+    }
+
+    /// The caret of the filter field for a point inside the field, `None` elsewhere.
+    pub(crate) fn edgeless_link_picker_index_for_point(
+        &self,
+        point: Point<Pixels>,
+        window: &Window,
+    ) -> Option<usize> {
+        let field = self.edgeless_link_picker_field(window)?;
+        if !field.contains(&point) {
+            return None;
+        }
+        let (range, reversed) = self.edgeless_link_picker_query()?.shown_selection();
+        Some(if reversed { range.start } else { range.end })
     }
 
     /// The open picker and its screen rectangle, laid over the creation toolbar.
@@ -276,10 +410,18 @@ impl EdgelessLinkPickerHost for PlaygroundView {
 
     /// Insert a `vertical` `affine:embed-linked-doc` card for the row at the viewport center
     /// (`insertEmbedCard`) in one undo step, select it, and close the picker.
-    fn edgeless_link_picker_choose(&mut self, row: usize, _: &mut Window, cx: &mut Context<Self>) {
+    fn edgeless_link_picker_choose(
+        &mut self,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(picker) = self.edgeless.authoring.link_picker.take() else {
             return;
         };
+        self.editor_focus.focus(window, cx);
+        window.notify_text_input_changed(&self.editor_focus);
+        window.notify_text_selection_changed(&self.editor_focus);
         let Some((doc_id, _)) = picker.docs.get(row).cloned() else {
             cx.notify();
             return;
@@ -325,5 +467,150 @@ impl EdgelessLinkPickerHost for PlaygroundView {
             self.edgeless.authoring.selection = BTreeSet::from([card]);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use blocksuite_playground_doc::read::SurfaceElementKind;
+    use ui::{Context, Modifiers, PlatformInputHandler, PlatformWindow, Window};
+
+    use crate::{
+        PlaygroundMode, PlaygroundView,
+        edgeless::{
+            edgeless_canvas_media_tests::{click, keystroke},
+            edgeless_toolbar_tests::{ToolbarView, start_edgeless_toolbar_view},
+            find_surface_element,
+        },
+    };
+
+    const LINK_BUTTON: &str = "chrome.edgeless_toolbar.link";
+
+    fn update<R>(
+        (platform, app, win, hw): &ToolbarView,
+        f: impl FnOnce(&mut PlaygroundView, &mut Window, &mut Context<PlaygroundView>) -> R,
+    ) -> R {
+        let result = app.update(|cx| win.update(cx, f)).unwrap();
+        platform.run_until_parked();
+        hw.request_frame();
+        result
+    }
+
+    fn toolbar_click((platform, app, win, hw): &ToolbarView, id: &str) {
+        click(app, *win, hw, platform, id);
+    }
+
+    fn ime((platform, _, _, hw): &ToolbarView, f: impl FnOnce(&mut PlatformInputHandler)) {
+        hw.request_frame();
+        let mut window = hw.clone();
+        let mut handler = window.take_input_handler().expect("editor input handler");
+        f(&mut handler);
+        window.set_input_handler(handler);
+        platform.run_until_parked();
+        hw.request_frame();
+    }
+
+    #[test]
+    fn link_picker_replaces_the_platform_utf16_selection() {
+        let view = start_edgeless_toolbar_view();
+        toolbar_click(&view, LINK_BUTTON);
+        ime(&view, |input| {
+            input.replace_text_in_range(None, "东京都");
+            input.set_selected_text_range(1..2);
+            assert_eq!(input.selected_text_range(false).unwrap().range, 1..2);
+            input.replace_and_mark_text_in_range(None, "海", None);
+            assert_eq!(input.marked_text_range(), Some(1..2));
+            input.unmark_text();
+            assert_eq!(
+                input.text_for_range(0..3, &mut None).as_deref(),
+                Some("东海都")
+            );
+        });
+    }
+
+    #[test]
+    fn leaving_edgeless_closes_the_picker_and_restores_page_ime_input() {
+        let view = start_edgeless_toolbar_view();
+        toolbar_click(&view, LINK_BUTTON);
+        ime(&view, |input| {
+            input.replace_and_mark_text_in_range(None, "query", None);
+        });
+        update(&view, |v, _, cx| {
+            v.set_mode_immediate(PlaygroundMode::Page, cx);
+            assert!(v.edgeless.authoring.link_picker.is_none());
+        });
+        toolbar_click(&view, "page.block.note-p2");
+        ime(&view, |input| {
+            input.set_selected_text_range(0..0);
+            input.replace_and_mark_text_in_range(None, "海", None);
+            assert_eq!(input.marked_text_range(), Some(0..1));
+            input.replace_text_in_range(None, "海");
+            assert_eq!(
+                input.text_for_range(0..6, &mut None).as_deref(),
+                Some("海First")
+            );
+        });
+    }
+
+    #[test]
+    fn window_escape_cancels_picker_composition_then_closes_without_deselecting() {
+        let view = start_edgeless_toolbar_view();
+        let selection = BTreeSet::from(["shape-a".to_owned(), "shape-b".to_owned()]);
+        update(&view, |v, w, cx| {
+            v.edgeless_set_selection(selection.clone(), cx);
+            v.editor_focus.focus(w, cx);
+        });
+        let (platform, app, win, hw) = &view;
+        keystroke(app, *win, hw, platform, "@", Modifiers::default());
+        ime(&view, |input| {
+            input.replace_and_mark_text_in_range(None, "nihon", None);
+            assert_eq!(input.marked_text_range(), Some(0..5));
+        });
+        for picker_open in [true, false] {
+            keystroke(app, *win, hw, platform, "escape", Modifiers::default());
+            update(&view, |v, _, _| {
+                assert_eq!(v.edgeless.authoring.link_picker.is_some(), picker_open);
+                assert_eq!(v.edgeless.authoring.selection, selection);
+            });
+            if picker_open {
+                ime(&view, |input| {
+                    assert_eq!(input.marked_text_range(), None);
+                    assert_eq!(input.text_length_utf16(), Some(0));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_link_commits_inline_composition_and_focuses_picker_input() {
+        let view = start_edgeless_toolbar_view();
+        update(&view, |v, w, cx| {
+            assert!(v.edgeless_begin_inline_edit("shape-a", w, cx));
+        });
+        ime(&view, |input| {
+            input.set_selected_text_range(0..7);
+            input.replace_and_mark_text_in_range(None, "海", None);
+            assert_eq!(input.marked_text_range(), Some(0..1));
+        });
+        toolbar_click(&view, LINK_BUTTON);
+        update(&view, |v, w, _| {
+            assert!(v.edgeless.authoring.inline_edit.is_none());
+            assert!(v.editor_focus.is_focused(w));
+            let snapshot = v.snapshot.as_deref().unwrap();
+            let (_, shape) = find_surface_element(snapshot, "shape-a").unwrap();
+            let SurfaceElementKind::Shape(shape) = &shape.kind else {
+                panic!("expected shape-a to be a shape");
+            };
+            assert_eq!(shape.text.plain, "海");
+        });
+        ime(&view, |input| {
+            input.replace_text_in_range(None, "日本");
+            assert_eq!(
+                input.text_for_range(0..2, &mut None).as_deref(),
+                Some("日本")
+            );
+        });
     }
 }

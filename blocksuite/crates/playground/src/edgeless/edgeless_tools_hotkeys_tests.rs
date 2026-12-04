@@ -9,7 +9,7 @@ use crate::directory::EditorDocMode;
 
 use super::{
     EdgelessElementAction, EdgelessTool, SpatialItemKind,
-    edgeless_canvas_media_tests::{click, frame},
+    edgeless_canvas_media_tests::{click, frame, keystroke},
     edgeless_toolbar_tests::{
         ToolbarView, start_edgeless_toolbar_view, start_edgeless_toolbar_view_sized,
     },
@@ -633,4 +633,157 @@ fn link_picker_scrolls_in_a_short_view_and_inserts_its_last_row() {
             .and_then(|v| v.as_str())
             .is_some_and(|s| s.contains("364") && s.contains("390"))
     );
+}
+
+#[test]
+fn opening_link_picker_closes_shape_and_mindmap_tools() {
+    for (tool_button, shape) in [
+        ("chrome.edgeless_toolbar.shape", true),
+        ("chrome.edgeless_toolbar.mindmap", false),
+    ] {
+        for use_hotkey in [true, false] {
+            let view = start_edgeless_toolbar_view();
+            let (platform, app, win, hw) = &view;
+            click(app, *win, hw, platform, tool_button);
+            with_view(&view, |v, _, _| {
+                let authoring = &v.edgeless.authoring;
+                assert_eq!(authoring.shape_picker_open, shape, "{tool_button}");
+                assert!(matches!(
+                    (shape, authoring.tool),
+                    (true, EdgelessTool::Shape(_)) | (false, EdgelessTool::Mindmap(_))
+                ));
+            });
+
+            if use_hotkey {
+                assert!(press_key(&view, "2", Some("@"), true), "{tool_button}");
+            } else {
+                click(app, *win, hw, platform, "chrome.edgeless_toolbar.link");
+            }
+
+            with_view(&view, |v, _, _| {
+                let authoring = &v.edgeless.authoring;
+                assert!(authoring.link_picker.is_some(), "{tool_button}");
+                assert!(!authoring.shape_picker_open, "{tool_button}");
+                assert_eq!(authoring.tool, EdgelessTool::Select, "{tool_button}");
+            });
+        }
+    }
+}
+
+#[test]
+fn link_picker_edits_and_commits_platform_ime_before_inserting_one_card() {
+    use ui::PlatformWindow;
+
+    let view = start_edgeless_toolbar_view();
+    let (latin, japanese) = with_view(&view, |v, w, cx| {
+        let mut create = |title| {
+            v.create_linked_doc(title, EditorDocMode::Page, None)
+                .unwrap()
+                .id
+                .as_str()
+                .to_owned()
+        };
+        let ids = (create("nihon notes"), create("日本 plan"));
+        v.edgeless_set_selection([], cx);
+        v.editor_focus.focus(w, cx);
+        ids
+    });
+    let titles = |view: &ToolbarView| {
+        with_view(view, |v, _, _| {
+            let picker = v.edgeless.authoring.link_picker.as_ref().unwrap();
+            (
+                picker.query(),
+                picker
+                    .docs
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    let (platform, app, win, hw) = &view;
+    let mut window = hw.clone();
+    let mut ime = |f: &dyn Fn(&mut ui::PlatformInputHandler)| {
+        let mut input = window.take_input_handler().expect("canvas input handler");
+        f(&mut input);
+        window.set_input_handler(input);
+        platform.run_until_parked();
+        hw.request_frame();
+    };
+    let before = with_view(&view, |v, _, _| v.doc_rev);
+
+    assert!(press_key(&view, "2", Some("@"), true));
+    ime(&|input| {
+        input.replace_and_mark_text_in_range(None, "nihon", None);
+        assert_eq!(input.marked_text_range(), Some(0..5));
+    });
+    assert_eq!(titles(&view), ("nihon".to_owned(), vec![latin.clone()]));
+    // `Escape` drops the composition and keeps the picker; the next one closes it.
+    assert!(press_key(&view, "escape", None, false));
+    ime(&|input| assert_eq!(input.marked_text_range(), None));
+    assert_eq!(titles(&view).0, "");
+    assert!(press_key(&view, "escape", None, false));
+    assert!(with_view(&view, |v, _, _| v
+        .edgeless
+        .authoring
+        .link_picker
+        .is_none()));
+
+    assert!(press_key(&view, "2", Some("@"), true));
+    keystroke(app, *win, hw, platform, "n", Modifiers::default());
+    assert_eq!(titles(&view).0, "n");
+    keystroke(app, *win, hw, platform, "backspace", Modifiers::default());
+    ime(&|input| input.replace_text_in_range(None, "n"));
+    assert_eq!(titles(&view).0, "n");
+    keystroke(app, *win, hw, platform, "backspace", Modifiers::default());
+
+    ime(&|input| input.replace_and_mark_text_in_range(None, "nihon", None));
+    keystroke(app, *win, hw, platform, "enter", Modifiers::default());
+    ime(&|input| assert_eq!(input.marked_text_range(), None));
+    assert_eq!(titles(&view), ("nihon".to_owned(), vec![latin]));
+    assert_eq!(with_view(&view, |v, _, _| v.doc_rev), before);
+
+    // Replace the previous query with a new composition and commit the converted text.
+    let field = frame(app, *win, hw).elements["edgeless.link_picker.query"].bounds;
+    ime(&|input| {
+        input.replace_and_mark_text_in_range(Some(0..5), "nihon", None);
+        input.replace_text_in_range(None, "日本");
+        assert_eq!(input.marked_text_range(), None);
+        assert_eq!(
+            input.selected_text_range(false).map(|s| s.range),
+            Some(2..2)
+        );
+        let bounds = input.bounds_for_range(0..0).expect("field bounds");
+        assert_eq!(
+            (
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            ),
+            (field.x, field.y, field.width, field.height)
+        );
+    });
+    assert_eq!(titles(&view), ("日本".to_owned(), vec![japanese.clone()]));
+
+    assert!(press_key(&view, "enter", None, false));
+    let card = with_view(&view, |v, w, _| {
+        assert!(v.edgeless.authoring.link_picker.is_none());
+        assert!(v.editor_focus.is_focused(w));
+        assert_eq!(v.edgeless.authoring.selection.len(), 1);
+        let id = v
+            .edgeless
+            .authoring
+            .selection
+            .iter()
+            .next()
+            .cloned()
+            .unwrap();
+        v.snapshot.as_deref().unwrap().block(&id).unwrap().clone()
+    });
+    match &card.content {
+        BlockContent::EmbedLinkedDoc { page_id, .. } => assert_eq!(page_id, &japanese),
+        other => panic!("not a linked card: {other:?}"),
+    }
+    assert_eq!(with_view(&view, |v, _, _| v.doc_rev), before + 1);
 }

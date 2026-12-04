@@ -104,6 +104,10 @@ impl EdgelessToolbarHost for crate::PlaygroundView {
         window: &mut ui::Window,
         cx: &mut ui::Context<Self>,
     ) {
+        if tool == EdgelessTool::Link {
+            self.edgeless_open_link_picker_with_window(window, cx);
+            return;
+        }
         crate::PlaygroundView::edgeless_select_tool(self, tool, window, cx);
     }
 

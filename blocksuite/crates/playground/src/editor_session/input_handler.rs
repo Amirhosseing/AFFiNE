@@ -20,6 +20,9 @@ impl EntityInputHandler for PlaygroundView {
         if self.has_non_text_modal_open() {
             return;
         }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_paste(&item, w, cx);
+        }
         self.touch_selection_menu_open = false;
         if self.overlays.active_text_field().is_some() {
             if let Some(text) = item.text() {
@@ -80,6 +83,9 @@ impl EntityInputHandler for PlaygroundView {
         if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_text_for_range(range, adjusted);
+        }
         if let Some(link) = self.overlays.active_text_field() {
             let (text, covered) = link.text_for_range(range);
             *adjusted = Some(covered);
@@ -125,6 +131,9 @@ impl EntityInputHandler for PlaygroundView {
     ) -> Option<UTF16Selection> {
         if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_selection();
         }
         if let Some(link) = self.overlays.active_text_field() {
             let (range, reversed) = link.shown_selection();
@@ -175,6 +184,9 @@ impl EntityInputHandler for PlaygroundView {
         if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_len();
+        }
         if let Some(link) = self.overlays.active_text_field() {
             return Some(link.text().encode_utf16().count());
         }
@@ -203,6 +215,9 @@ impl EntityInputHandler for PlaygroundView {
             || (self.table_cell.is_some() && self.table_is_readonly())
         {
             return;
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_input(w, cx, |q| q.select(r));
         }
         if self
             .link_input(w, cx, |link| link.select(r.clone()))
@@ -254,6 +269,9 @@ impl EntityInputHandler for PlaygroundView {
         if self.has_non_text_modal_open() || self.has_table_area() {
             return None;
         }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_query()?.marked_range();
+        }
         if let Some(link) = self.overlays.active_text_field() {
             return link.marked_range();
         }
@@ -284,6 +302,9 @@ impl EntityInputHandler for PlaygroundView {
             || (self.table_cell.is_some() && self.table_is_readonly())
         {
             return;
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_input(w, cx, |q| q.unmark());
         }
         self.touch_selection_menu_open = false;
         if self.link_input(w, cx, LinkBar::unmark).is_some() {
@@ -335,6 +356,9 @@ impl EntityInputHandler for PlaygroundView {
             || (self.table_cell.is_some() && self.table_is_readonly())
         {
             return;
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_input(w, cx, |q| q.replace(r, text));
         }
         self.touch_selection_menu_open = false;
         if self
@@ -405,6 +429,9 @@ impl EntityInputHandler for PlaygroundView {
             || (self.table_cell.is_some() && self.table_is_readonly())
         {
             return;
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_input(w, cx, |q| q.mark(r, text, selected));
         }
         self.touch_selection_menu_open = false;
         if self
@@ -511,6 +538,12 @@ impl EntityInputHandler for PlaygroundView {
         w: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
+        if self.has_non_text_modal_open() {
+            return Vec::new();
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_field(w).into_iter().collect();
+        }
         // The link field answers with its box: candidates open under the field.
         if let Some(link) = self.overlays.active_text_field() {
             return link
@@ -608,6 +641,12 @@ impl EntityInputHandler for PlaygroundView {
         w: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.has_non_text_modal_open() {
+            return None;
+        }
+        if self.has_edgeless_link_picker() {
+            return self.edgeless_link_picker_index_for_point(p, w);
+        }
         if let Some(editor) = self.overlays.equation_editor()
             && let Some(idx) = editor.hit_test_point(f32::from(p.x), f32::from(p.y))
         {

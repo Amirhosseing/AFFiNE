@@ -2,6 +2,7 @@
 //! `K` / `-`, `@`, arrow nudges and mind map navigation, typing over a mind map node, and the
 //! one-layer `[` / `]` order steps. They run only on a writable canvas with no inline edit.
 
+use blocksuite_editor::inline_input::Utf16ImeBuffer;
 use blocksuite_playground_doc::DocResult;
 use ui::{Context, KeyDownEvent, Window, px, size};
 
@@ -13,7 +14,10 @@ use super::{
 };
 
 impl PlaygroundView {
-    /// Keys of the open link picker, which takes every key while it is open.
+    /// Keys of the open link picker, which takes every key while it is open. While an input
+    /// method composes, `Escape` drops the composition and `Enter` commits it to the filter;
+    /// other keys belong to the input method. Otherwise the filter field edits like a single
+    /// line input, `Up` / `Down` / `Tab` pick a row, `Enter` inserts it and `Escape` closes.
     pub(in crate::edgeless) fn edgeless_link_picker_key_down(
         &mut self,
         e: &KeyDownEvent,
@@ -21,11 +25,31 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> bool {
         let m = e.keystroke.modifiers;
+        let (secondary, word) = (m.secondary(cx), m.alt || (m.control && !m.platform));
         let Some(picker) = self.edgeless.authoring.link_picker.as_mut() else {
             return false;
         };
-        match e.keystroke.key.as_str() {
-            "escape" => self.edgeless.authoring.link_picker = None,
+        // A key the platform sends as text reaches the filter through the input handler.
+        if e.prefer_character_input {
+            return false;
+        }
+        let key = e.keystroke.key.as_str();
+        if picker.composing() {
+            match key {
+                "escape" => {
+                    self.edgeless_link_picker_input(window, cx, Utf16ImeBuffer::cancel_preedit);
+                }
+                "enter" => {
+                    self.edgeless_link_picker_input(window, cx, Utf16ImeBuffer::unmark);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        match key {
+            "escape" => {
+                return self.edgeless_close_link_picker(window, cx);
+            }
             "up" => picker.step(-1),
             "down" => picker.step(1),
             "tab" => picker.step(if m.shift { -1 } else { 1 }),
@@ -33,17 +57,16 @@ impl PlaygroundView {
                 let row = picker.selected;
                 self.edgeless_link_picker_choose(row, window, cx);
             }
-            "backspace" => {
-                picker.query.pop();
-                self.edgeless_query_link_picker(cx);
-            }
             _ => {
-                let typed = e.keystroke.key_char.as_deref().filter(|text| {
+                let typed = e.keystroke.key_char.clone().filter(|text| {
                     !m.platform && !m.control && !text.chars().any(char::is_control)
                 });
                 if let Some(text) = typed {
-                    picker.query.push_str(text);
-                    self.edgeless_query_link_picker(cx);
+                    self.edgeless_link_picker_input(window, cx, |q| q.replace(None, &text));
+                } else {
+                    self.edgeless_link_picker_input(window, cx, |q| {
+                        q.key_with_word(key, m.shift, secondary, word);
+                    });
                 }
             }
         }
@@ -69,7 +92,7 @@ impl PlaygroundView {
             return Some(self.edgeless_arrow_key(arrow, m.shift, cx));
         }
         if typed == Some("@") {
-            self.edgeless_open_link_picker(cx);
+            self.edgeless_open_link_picker_with_window(window, cx);
             return Some(true);
         }
         // A bare bracket steps the order before a mind map node can take it as text.

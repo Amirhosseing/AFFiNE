@@ -9,6 +9,7 @@ use ui::{
 
 use crate::{
     block_flow::FlowRect,
+    inline_input::{Utf16ImeBuffer, utf16_to_byte},
     theme::{FONT_SANS, IconPaint, Palette, PlaygroundTheme},
 };
 
@@ -18,17 +19,19 @@ use super::EDGELESS_VIEWPORT_ID;
 pub const LINK_PICKER_LIMIT: usize = 8;
 const PANEL_MAX_W: f32 = 480.0;
 const PANEL_TOP: f32 = 72.0;
+const PANEL_BORDER: f32 = 1.0;
 const PANEL_PAD: f32 = 8.0;
 const QUERY_H: f32 = 40.0;
 const ROW_H: f32 = 32.0;
 /// Room the panel leaves under itself at the bottom of the canvas.
 const PANEL_BOTTOM_GAP: f32 = 8.0;
 
-/// Open picker state: the typed filter, the matching documents `(id, title)`, the row that
-/// `Enter` takes, and how far a list taller than its room is scrolled.
+/// Open picker state: the single-line filter field with its caret and input method composition,
+/// the matching documents `(id, title)`, the row that `Enter` takes, and how far a list taller
+/// than its room is scrolled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LinkPicker {
-    pub query: String,
+    pub input: Utf16ImeBuffer,
     pub docs: Vec<(String, String)>,
     pub selected: usize,
     pub scroll_y: f32,
@@ -37,6 +40,28 @@ pub struct LinkPicker {
 }
 
 impl LinkPicker {
+    /// The filter as shown, with a running composition spliced in.
+    pub fn query(&self) -> String {
+        self.input.display_text()
+    }
+
+    pub fn composing(&self) -> bool {
+        self.input.composing()
+    }
+
+    /// The filter field (`edgeless.link_picker.query`) in the coordinates of a canvas
+    /// `viewport_width` wide, where input method candidates open.
+    pub fn query_rect(viewport_width: f32) -> FlowRect {
+        let (left, width) = panel_span(viewport_width);
+        let inset = PANEL_PAD + PANEL_BORDER;
+        FlowRect::new(
+            left + inset,
+            PANEL_TOP + inset,
+            width - 2.0 * inset,
+            QUERY_H,
+        )
+    }
+
     /// Move the selected row by `step`, wrapping at both ends.
     pub fn step(&mut self, step: isize) {
         let len = self.docs.len() as isize;
@@ -71,6 +96,12 @@ pub trait EdgelessLinkPickerHost: 'static + Sized {
     fn edgeless_link_picker_scroll(&mut self, scroll_y: f32, cx: &mut Context<Self>);
 }
 
+/// Left edge and width of the panel in a canvas `viewport_width` wide.
+fn panel_span(viewport_width: f32) -> (f32, f32) {
+    let width = PANEL_MAX_W.min(viewport_width - 32.0).max(160.0);
+    (((viewport_width - width) * 0.5).round().max(8.0), width)
+}
+
 /// The picker panel (`edgeless.link_picker`) and its screen rectangle, centered under the top of
 /// the canvas. A list taller than the canvas leaves room for scrolls inside the panel.
 pub fn build_link_picker<V: EdgelessLinkPickerHost>(
@@ -81,20 +112,38 @@ pub fn build_link_picker<V: EdgelessLinkPickerHost>(
     theme: PlaygroundTheme,
     cx: &mut Context<V>,
 ) -> (AnyElement, FlowRect) {
-    let width = PANEL_MAX_W.min(viewport_width - 32.0).max(160.0);
+    let (left, width) = panel_span(viewport_width);
     let rows_h = picker.docs.len().max(1) as f32 * ROW_H;
     let room = viewport_height - PANEL_TOP - PANEL_BOTTOM_GAP - 2.0 * PANEL_PAD - QUERY_H;
     let list_h = rows_h.min(room.max(ROW_H));
     let scroll_y = picker.scroll_for(list_h);
     let max_scroll = (rows_h - list_h).max(0.0);
     let height = 2.0 * PANEL_PAD + QUERY_H + list_h;
-    let left = ((viewport_width - width) * 0.5).round().max(8.0);
     let rect = FlowRect::new(left, PANEL_TOP, width, height);
     let hover_bg = palette.hover;
-    let (query, query_color) = if picker.query.is_empty() {
-        ("Search docs".to_string(), palette.text_secondary)
+    let query = picker.query();
+    let query_color = if query.is_empty() {
+        palette.text_secondary
     } else {
-        (picker.query.clone(), palette.text_primary)
+        palette.text_primary
+    };
+    // A running composition shows underlined between the committed text around it.
+    let query_text = match picker.input.marked_range() {
+        Some(marked) => {
+            let (start, end) = (
+                utf16_to_byte(&query, marked.start),
+                utf16_to_byte(&query, marked.end),
+            );
+            div()
+                .flex()
+                .whitespace_nowrap()
+                .child(query[..start].to_string())
+                .child(div().underline().child(query[start..end].to_string()))
+                .child(query[end..].to_string())
+                .into_any_element()
+        }
+        None if query.is_empty() => "Search docs".into_any_element(),
+        None => query.into_any_element(),
     };
     let mut panel = div()
         .absolute()
@@ -104,7 +153,7 @@ pub fn build_link_picker<V: EdgelessLinkPickerHost>(
         .p(px(PANEL_PAD))
         .rounded(px(12.0))
         .bg(palette.panel)
-        .border_1()
+        .border(px(PANEL_BORDER))
         .border_color(palette.border)
         .font_family(FONT_SANS)
         .flex()
@@ -123,7 +172,7 @@ pub fn build_link_picker<V: EdgelessLinkPickerHost>(
                 .text_size(px(15.0))
                 .text_color(query_color)
                 .snapshot("edgeless.link_picker.query", Some("edgeless.link_picker"))
-                .child(query),
+                .child(query_text),
         );
     let shadows = theme.shadows("--affine-overlay-shadow");
     if !shadows.is_empty() {
@@ -233,6 +282,26 @@ mod tests {
             };
             picker.step(step);
             assert_eq!(picker.selected, to, "{len} {from} {step}");
+        }
+    }
+
+    #[test]
+    fn link_picker_query_splices_composition_and_field_sits_in_the_panel() {
+        let mut picker = LinkPicker::default();
+        picker.input.replace(None, "a");
+        picker.input.mark(None, "nihon", None);
+        assert!(picker.composing());
+        assert_eq!(picker.query(), "anihon");
+        picker.input.replace(None, "日本");
+        assert!(!picker.composing());
+        assert_eq!(picker.query(), "a日本");
+        for viewport in [320.0, 1280.0] {
+            let (left, width) = panel_span(viewport);
+            let field = LinkPicker::query_rect(viewport);
+            let inset = PANEL_PAD + PANEL_BORDER;
+            assert_eq!(field.x, left + inset, "{viewport}");
+            assert_eq!(field.w, width - 2.0 * inset, "{viewport}");
+            assert_eq!((field.y, field.h), (PANEL_TOP + inset, QUERY_H));
         }
     }
 }

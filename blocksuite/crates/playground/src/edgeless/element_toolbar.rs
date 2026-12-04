@@ -140,6 +140,7 @@ impl PlaygroundView {
         self.edgeless.authoring.element_panel_anchor = None;
         self.edgeless.authoring.shape_picker_open = false;
         self.edgeless_shape_picker_presence = None;
+        self.edgeless.authoring.link_picker = None;
     }
 
     pub(super) fn render_element_toolbar(

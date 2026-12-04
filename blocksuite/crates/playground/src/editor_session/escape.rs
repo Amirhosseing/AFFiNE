@@ -67,7 +67,8 @@ impl PlaygroundView {
             return true;
         }
         self.mode == PlaygroundMode::Edgeless
-            && self.dismiss_edgeless_transient_on_escape(event, window, cx)
+            && (self.edgeless_close_link_picker(window, cx)
+                || self.dismiss_edgeless_transient_on_escape(event, window, cx))
     }
 
     pub(super) fn route_editor_key_before_document(

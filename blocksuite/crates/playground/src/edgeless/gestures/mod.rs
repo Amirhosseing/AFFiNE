@@ -60,7 +60,7 @@ impl PlaygroundView {
         }
         self.edgeless.authoring.hovered_note_slice = None;
         self.edgeless.authoring.note_slicer = None;
-        self.edgeless.authoring.link_picker = None;
+        self.edgeless_close_link_picker(window, cx);
         self.edgeless.authoring.quick_connect_hover = None;
         if self.doc_panel_tab.is_some() {
             self.doc_panel_tab = None;
