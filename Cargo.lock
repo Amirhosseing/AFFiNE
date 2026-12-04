@@ -4962,9 +4962,9 @@ dependencies = [
 
 [[package]]
 name = "llm_adapter"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "354989556fc4652502ad5b57507ebf7f2f761b2dfddb46573efa9598f8b651bd"
+checksum = "036650b1c0e4ee1d91863185417fdefaca1184ae08f167b398725c10cf1ba2e2"
 dependencies = [
  "base64 0.22.1",
  "jsonschema",

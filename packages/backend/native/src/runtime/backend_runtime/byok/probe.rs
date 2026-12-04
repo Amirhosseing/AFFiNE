@@ -7,7 +7,8 @@ use llm_adapter::{
   },
   core::{
     CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolChoice, CoreToolDefinition, EmbeddingRequest,
-    ImageOptions, ImageProviderOptions, ImageRequest, RerankCandidate, RerankRequest, StructuredRequest,
+    ImageOptions, ImageProviderOptions, ImageRequest, ReasoningConfig, RerankCandidate, RerankRequest,
+    StructuredRequest,
   },
   router::{ExecutableRequest, ExecutableResponse, dispatch_prepared_route},
   target::{BackendCredential, BackendOperation, EgressPolicy, prepare_backend_target},
@@ -240,7 +241,7 @@ fn probe_request_for_operation(operation: &str) -> ExecutableRequest {
         name: "byok_probe".to_string(),
       }),
       include: None,
-      reasoning: None,
+      reasoning: Some(ReasoningConfig::default_only_effort("minimal").to_value()),
       response_schema: None,
     }),
     "structured" => ExecutableRequest::Structured(StructuredRequest {
@@ -254,7 +255,7 @@ fn probe_request_for_operation(operation: &str) -> ExecutableRequest {
       }),
       max_tokens: Some(128),
       temperature: None,
-      reasoning: None,
+      reasoning: Some(ReasoningConfig::default_only_effort("minimal").to_value()),
       strict: Some(true),
       response_mime_type: Some("application/json".to_string()),
     }),
@@ -595,6 +596,31 @@ mod tests {
       connection_status(1, &[output(failed(1, "model_disabled"))]).kind,
       "not_tested"
     );
+  }
+
+  #[test]
+  fn chat_and_structured_probes_encode_minimal_effort_only_for_always_on_models() {
+    use llm_adapter::protocol::{
+      anthropic::request::encode_thinking, gemini::request::encode_thinking_config, openai::encode_chat_reasoning,
+    };
+
+    for operation in ["chat", "tool_calling", "structured"] {
+      let request = probe_request_for_operation(operation);
+      let reasoning = match &request {
+        ExecutableRequest::Chat(request) => request.reasoning.as_ref(),
+        ExecutableRequest::Structured(request) => request.reasoning.as_ref(),
+        _ => unreachable!(),
+      };
+      assert_eq!(
+        encode_thinking_config("gemini-4-hydrogen", reasoning, false),
+        Some(json!({"thinkingLevel": "low"}))
+      );
+      assert!(encode_thinking("claude-sonnet-4-6", reasoning).is_none());
+      assert_eq!(reasoning, Some(&json!({"effort": "minimal", "policy": "default_only"})));
+      for model in ["gpt-4o-mini", "custom-chat-model"] {
+        assert!(encode_chat_reasoning(model, reasoning).is_none(), "{model}");
+      }
+    }
   }
 
   #[test]

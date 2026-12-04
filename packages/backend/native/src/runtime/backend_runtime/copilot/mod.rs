@@ -283,7 +283,7 @@ impl BackendRuntime {
         slot,
       )
       .await?;
-    dispatch::apply_prompt_reasoning_default(&mut request, &authorized.targets, built_in_route_id.as_deref());
+    dispatch::apply_prompt_reasoning_default(&mut request, built_in_route_id.as_deref());
     let managed_credential = resolve_managed_credential(&authorized.targets, &self.managed_token_providers).await?;
     Ok((
       authorized.config,

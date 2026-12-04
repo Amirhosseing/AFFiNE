@@ -5,9 +5,9 @@ use std::{
 
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use llm_adapter::{
-  backend::{BackendError, BackendProvider, BackendRequestLayer, CredentialPlan, DefaultHttpClient},
+  backend::{BackendError, CredentialPlan, DefaultHttpClient},
   capability::{AttachmentKind, AttachmentSource},
-  core::{CoreContent, ImageInput, ImageRequest},
+  core::{CoreContent, ImageInput, ImageRequest, ReasoningConfig},
   router::{ExecutableRequest, ExecutableResponse},
   target::{BackendCredential, prepare_backend_target},
 };
@@ -98,36 +98,19 @@ pub(super) fn request_and_slot(
   ))
 }
 
-pub(super) fn apply_prompt_reasoning_default(
-  request: &mut ExecutableRequest,
-  targets: &AuthorizedRouteTargets,
-  prompt_name: Option<&str>,
-) {
-  let AuthorizedRouteTargets::Managed(managed) = targets else {
-    return;
-  };
-  if managed.target.wire_model() != "gemini-4-hydrogen"
-    || !matches!(
-      (managed.provider, managed.target.request_layer()),
-      (BackendProvider::Gemini, BackendRequestLayer::GeminiApi)
-        | (BackendProvider::GeminiVertex, BackendRequestLayer::GeminiVertex)
-    )
-  {
-    return;
-  }
+pub(super) fn apply_prompt_reasoning_default(request: &mut ExecutableRequest, prompt_name: Option<&str>) {
   let reasoning = match request {
     ExecutableRequest::Chat(request) => &mut request.reasoning,
     ExecutableRequest::Structured(request) => &mut request.reasoning,
     _ => return,
   };
   if reasoning.is_none()
-    && prompt_name
+    && let Some(effort) = prompt_name
       .and_then(built_in_prompt_spec)
       .and_then(|prompt| prompt.config.as_ref())
       .and_then(|config| config["reasoningEffort"].as_str())
-      == Some("low")
   {
-    *reasoning = Some(serde_json::json!({ "effort": "low" }));
+    *reasoning = Some(ReasoningConfig::default_only_effort(effort).to_value());
   }
 }
 
@@ -461,9 +444,9 @@ mod tests {
   use crate::llm::route::slot;
 
   #[test]
-  fn prompt_reasoning_defaults_use_only_resolved_managed_gemini_and_preserve_explicit_effort() {
+  fn prompt_reasoning_defaults_follow_model_policy_and_preserve_explicit_effort() {
     use llm_adapter::{
-      backend::{HttpRequest, HttpResponse},
+      backend::{BackendRequestLayer, HttpRequest, HttpResponse},
       router::dispatch_prepared_route,
       target::{BackendOperation, EgressPolicy},
     };
@@ -487,84 +470,40 @@ mod tests {
       }
     }
 
+    use BackendRequestLayer::{Anthropic, ChatCompletions, GeminiApi, GeminiVertex};
+
     let gemini = "gemini-4-hydrogen";
     let edit = "Translate to";
-    let cases = [
-      (Some(BackendRequestLayer::GeminiApi), gemini, edit, None, Some("low")),
-      (Some(BackendRequestLayer::GeminiVertex), gemini, edit, None, Some("low")),
-      (
-        Some(BackendRequestLayer::GeminiApi),
-        gemini,
-        edit,
-        Some("medium"),
-        Some("medium"),
-      ),
-      (
-        Some(BackendRequestLayer::GeminiApi),
-        gemini,
-        "Continue writing",
-        None,
-        None,
-      ),
-      (
-        Some(BackendRequestLayer::GeminiApi),
-        gemini,
-        "Chat With AFFiNE AI",
-        None,
-        None,
-      ),
-      (
-        Some(BackendRequestLayer::GeminiApi),
-        "gemini-2.0-flash",
-        edit,
-        None,
-        None,
-      ),
-      (
-        Some(BackendRequestLayer::Anthropic),
-        "claude-sonnet-5-5",
-        edit,
-        None,
-        None,
-      ),
-      (Some(BackendRequestLayer::ChatCompletions), gemini, edit, None, None),
-      (
-        Some(BackendRequestLayer::ChatCompletions),
-        "gpt-4o-mini",
-        edit,
-        None,
-        None,
-      ),
-      (None, gemini, edit, None, None),
-      (None, gemini, edit, Some("medium"), Some("medium")),
+    let actions = [
+      ("Improve writing for it", Some("low")),
+      ("Fix spelling for it", Some("low")),
+      (edit, Some("low")),
+      ("Change tone to", Some("low")),
+      ("Make it shorter", Some("low")),
+      ("Create headings", Some("low")),
+      ("Generate a caption", Some("low")),
+      ("Write a twitter about this", Some("low")),
+      ("Explain this image", None),
+      ("Explain this code", None),
+      ("Write a poem about this", None),
+      ("Write outline", None),
+      ("Brainstorm ideas about this", None),
+      ("Make it longer", None),
+      ("Continue writing", None),
     ];
+    let cases = actions
+      .into_iter()
+      .map(|(prompt, expected)| (GeminiApi, gemini, prompt, None, expected))
+      .chain([
+        (GeminiVertex, gemini, edit, None, Some("low")),
+        (GeminiApi, gemini, edit, Some("medium"), Some("medium")),
+        (GeminiApi, gemini, "Chat With AFFiNE AI", None, None),
+        (Anthropic, "claude-sonnet-4-6", edit, None, None),
+        (ChatCompletions, "gpt-4o-mini", edit, None, None),
+        (ChatCompletions, "custom-chat-model", edit, None, None),
+      ]);
 
     for (layer, model, prompt, explicit, expected) in cases {
-      let targets = if let Some(layer) = layer {
-        AuthorizedRouteTargets::Managed(crate::llm::route::ResolvedManagedTarget {
-          profile_id: "fixture".into(),
-          provider: match layer {
-            BackendRequestLayer::GeminiApi => BackendProvider::Gemini,
-            BackendRequestLayer::GeminiVertex => BackendProvider::GeminiVertex,
-            BackendRequestLayer::Anthropic => BackendProvider::Anthropic,
-            _ => BackendProvider::OpenAi,
-          },
-          target: prepare_backend_target(
-            layer,
-            BackendOperation::Chat,
-            model.into(),
-            "https://provider.example.com",
-            None,
-            EgressPolicy::PublicOnly,
-          )
-          .unwrap(),
-          capabilities: Vec::new(),
-          credential_plan: Arc::new(CredentialPlan::Field { field: "apiKey".into() }),
-          credential_config: Arc::new(json!({})),
-        })
-      } else {
-        AuthorizedRouteTargets::Byok(Vec::new())
-      };
       let (_, mut request) = request_and_slot(
         slot("chat.default").unwrap(),
         json!({
@@ -574,35 +513,28 @@ mod tests {
         }),
       )
       .unwrap();
-      apply_prompt_reasoning_default(&mut request, &targets, Some(prompt));
-      let ExecutableRequest::Chat(chat) = &request else {
-        panic!("expected chat request");
-      };
+      apply_prompt_reasoning_default(&mut request, Some(prompt));
+      let client = CaptureBody(Default::default());
+      let route = prepare_backend_target(
+        layer,
+        BackendOperation::Chat,
+        model.into(),
+        "https://provider.example.com",
+        None,
+        EgressPolicy::PublicOnly,
+      )
+      .unwrap()
+      .bind(BackendCredential::new("fixture".into()), request)
+      .unwrap();
+      assert!(dispatch_prepared_route(&client, &route).is_err());
+      let body = client.0.into_inner().expect("upstream request body");
       assert_eq!(
-        chat
-          .reasoning
-          .as_ref()
-          .and_then(|reasoning| reasoning["effort"].as_str()),
-        expected,
+        body.pointer("/generationConfig/thinkingConfig"),
+        expected.map(|level| json!({"thinkingLevel": level})).as_ref(),
         "{layer:?} {model} {prompt}"
       );
-
-      if let AuthorizedRouteTargets::Managed(managed) = targets {
-        let client = CaptureBody(Default::default());
-        let route = managed
-          .target
-          .bind(BackendCredential::new("fixture".into()), request)
-          .unwrap();
-        assert!(dispatch_prepared_route(&client, &route).is_err());
-        let body = client.0.into_inner().expect("upstream request body");
-        assert_eq!(
-          body
-            .pointer("/generationConfig/thinkingConfig/thinkingLevel")
-            .and_then(serde_json::Value::as_str),
-          expected
-        );
-        assert!(body.get("reasoning_effort").is_none());
-        assert!(body.get("thinking").is_none());
+      for field in ["reasoning", "reasoning_effort", "thinking", "output_config", "policy"] {
+        assert!(body.get(field).is_none(), "{layer:?} {model} {prompt}: {body}");
       }
     }
   }
@@ -612,7 +544,7 @@ mod tests {
     let (_, request) = request_and_slot(
       slot("action.image.filter.pixel").unwrap(),
       json!({
-        "model": "gpt-image-1",
+        "model": "gpt-image-2",
         "prompt": "apply pixel filter",
         "operation": "edit",
         "images": [{
