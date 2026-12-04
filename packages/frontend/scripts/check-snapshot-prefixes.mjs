@@ -266,6 +266,10 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'overlay.pdf_viewer',
   'overlay.slash_menu',
   'overlay.table_toolbar',
+  'desktop.explorer.display.prop.',
+  'desktop.inspector.frame.title.',
+  'desktop.sidebar.linked_doc.',
+  'edgeless.link_picker',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);

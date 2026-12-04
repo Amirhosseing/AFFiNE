@@ -229,6 +229,11 @@ pub fn build_edgeless_layer_prepared(
         _ => None,
     };
 
+    let erase_targets: std::collections::HashSet<String> = match &state.authoring.gesture {
+        Some(super::EdgelessGesture::Erase { targets, .. }) => targets.iter().cloned().collect(),
+        _ => std::collections::HashSet::new(),
+    };
+
     let paint_canvas = canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
@@ -257,11 +262,11 @@ pub fn build_edgeless_layer_prepared(
                         size(px(visible_world.w), px(visible_world.h)),
                     );
                     for item in order.iter() {
-                        match *item {
+                        let paint = |window: &mut Window| match *item {
                             PaintItem::Frame(i) => {
                                 let frame = &frames[i];
                                 if !frame.rect.intersects(cull_world) {
-                                    continue;
+                                    return;
                                 }
                                 let is_drop_target =
                                     hovered_frame_id.as_deref() == Some(frame.id.as_str());
@@ -334,7 +339,7 @@ pub fn build_edgeless_layer_prepared(
                             PaintItem::Note(i) => {
                                 let note = &notes[i];
                                 if !note.rect.intersects(cull_world) {
-                                    continue;
+                                    return;
                                 }
                                 let nb = Bounds::new(
                                     point(px(note.rect.x), px(note.rect.y)),
@@ -501,7 +506,7 @@ pub fn build_edgeless_layer_prepared(
                             PaintItem::Text(i) => {
                                 let et = &texts[i];
                                 if !et.world_aabb.intersects(cull_world) {
-                                    continue;
+                                    return;
                                 }
                                 let (cx_w, cy_w) = et.rect.center();
                                 let scale_from_tl = TransformationMatrix::unit()
@@ -559,7 +564,22 @@ pub fn build_edgeless_layer_prepared(
                                     block.paint(window, cx);
                                 }
                             }
-                        }
+                        };
+                        let erase_opacity = if erase_targets.is_empty() {
+                            None
+                        } else {
+                            let id = match *item {
+                                PaintItem::Frame(i) => frames[i].id.as_str(),
+                                PaintItem::Surface(l, i) => surfaces[l].item_id(i),
+                                PaintItem::Note(i) => notes[i].id.as_str(),
+                                PaintItem::Text(i) => texts[i].id.as_str(),
+                                PaintItem::SurfaceBlock(i) => surface_blocks[i].id.as_str(),
+                            };
+                            erase_targets
+                                .contains(id)
+                                .then_some(super::eraser::ERASE_TARGET_OPACITY)
+                        };
+                        window.with_element_opacity(erase_opacity, paint);
                     }
                 });
             });
@@ -748,9 +768,10 @@ mod tests {
     };
 
     use blocksuite_playground_doc::read::{
-        BlockContent, BlockNode, NoteDisplayMode, PageSnapshot, RichText,
+        BlockContent, BlockNode, NoteDisplayMode, PageSnapshot, RichText, SurfaceElement,
     };
     use image::RgbaImage;
+    use serde_json::{Value, json};
     use ui::{Application, HeadlessPlatform};
 
     use super::super::ShapePreset;
@@ -814,7 +835,202 @@ mod tests {
     const THUMB_W: u32 = 200;
     const THUMB_H: u32 = 120;
 
-    fn page_with_notes(notes: Vec<BlockNode>) -> PageSnapshot {
+    const ERASER_SIZE: u32 = 200;
+
+    struct EraserPreview {
+        snapshot: PageSnapshot,
+        target: Option<&'static str>,
+        zoom: f32,
+    }
+
+    impl ui::Render for EraserPreview {
+        fn render(&mut self, window: &mut Window, _: &mut ui::Context<Self>) -> impl IntoElement {
+            let theme = PlaygroundTheme::Light;
+            let mut palette = theme.palette();
+            palette.background = ui::rgb(0xffffff).into();
+            palette.edgeless_grid = palette.background;
+            let mut state = EdgelessCanvasState::new();
+            state.camera = super::super::EdgelessCamera::new(0.0, 0.0, self.zoom);
+            state.camera_initialized = true;
+            state.authoring.gesture = self.target.map(|id| super::super::EdgelessGesture::Erase {
+                trail_world: Vec::new(),
+                targets: vec![id.into()],
+            });
+            let input = EdgelessRenderInput {
+                snapshot: &self.snapshot,
+                doc_rev: 1,
+                env_rev: 1,
+                preview_rev: 0,
+                preedit_nonce: 0,
+                theme,
+                palette: &palette,
+                page_titles: &BTreeMap::new(),
+                images: &HashMap::new(),
+                pdf_previews: None,
+                doc_directory: None,
+                viewport_width: ERASER_SIZE as f32,
+                viewport_height: ERASER_SIZE as f32,
+                direction: ui::Direction::Ltr,
+                form_factor: crate::FormFactor::Desktop,
+                utc_offset_minutes: 0,
+                utc_offset_at: None,
+                editing_selection: None,
+                local_collapsed: None,
+            };
+            build_edgeless_layer(&mut state, &input, window, div().into_any_element(), None)
+        }
+    }
+
+    fn render_eraser_preview(
+        snapshot: PageSnapshot,
+        target: &'static str,
+        zoom: f32,
+    ) -> [(RgbaImage, usize); 2] {
+        let platform = HeadlessPlatform::new(ERASER_SIZE, ERASER_SIZE, 1.);
+        let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
+            crate::register_bundled_fonts(cx).unwrap();
+        });
+        let win = app
+            .update(|cx| {
+                cx.open_window(
+                    ui::WindowOptions {
+                        window_bounds: Some(ui::WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(ERASER_SIZE as f32), px(ERASER_SIZE as f32)),
+                        ))),
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        cx.new(|_| EraserPreview {
+                            snapshot,
+                            target: None,
+                            zoom,
+                        })
+                    },
+                )
+            })
+            .unwrap();
+        [None, Some(target)].map(|target| {
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    view.target = target;
+                    cx.notify();
+                })
+            })
+            .unwrap();
+            platform.windows()[0].request_frame();
+            app.update(|cx| {
+                win.update(cx, |_, window, _| {
+                    let image = window.render_to_image().unwrap();
+                    (image, window.rendered_scene().paths.len())
+                })
+            })
+            .unwrap()
+        })
+    }
+
+    fn surface_with_shapes(elements: Vec<SurfaceElement>, children: Vec<BlockNode>) -> BlockNode {
+        BlockNode {
+            id: "surface".into(),
+            flavour: "affine:surface".into(),
+            version: None,
+            props: BTreeMap::new(),
+            content: BlockContent::Surface {
+                element_count: elements.len(),
+                elements,
+            },
+            children,
+        }
+    }
+
+    fn surface_shape(id: &str, properties: Value) -> SurfaceElement {
+        SurfaceElement::from_properties(id.into(), properties, RichText::default())
+    }
+
+    #[test]
+    fn eraser_fades_target_under_solid_and_hollow_rotated_shapes() {
+        let gray = [178, 178, 178, 255];
+        for filled in [true, false] {
+            let shapes = vec![
+                surface_shape(
+                    "target",
+                    json!({
+                        "type": "shape", "shapeType": "rect", "index": "a0",
+                        "xywh": [20, 20, 160, 80], "filled": true, "fillColor": "#000000",
+                        "strokeStyle": "none",
+                    }),
+                ),
+                surface_shape(
+                    "above",
+                    json!({
+                        "type": "shape", "shapeType": "rect", "index": "a1",
+                        "xywh": [75, 38, 50, 44], "rotate": 45,
+                        "filled": filled, "fillColor": "#0078ff",
+                        "strokeColor": "#e00000", "strokeWidth": 6, "strokeStyle": "solid",
+                    }),
+                ),
+            ];
+            let snapshot = page_with_children(vec![surface_with_shapes(shapes, vec![])]);
+            let [(before, _), (after, _)] = render_eraser_preview(snapshot, "target", 1.0);
+            let center = if filled { [0, 120, 255, 255] } else { gray };
+            assert_eq!(before.get_pixel(34, 51).0, [0, 0, 0, 255]);
+            for (x, y, expected) in [
+                (34, 51, gray),
+                (100, 60, center),
+                (114, 46, [224, 0, 0, 255]),
+            ] {
+                let actual = after.get_pixel(x, y).0;
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(&a, e)| a.abs_diff(e) <= 1),
+                    "filled={filled}, ({x}, {y}): {actual:?}, expected {expected:?}"
+                );
+            }
+            assert_eq!(before.get_pixel(114, 46), after.get_pixel(114, 46));
+            if filled {
+                assert_eq!(before.get_pixel(100, 60), after.get_pixel(100, 60));
+            }
+        }
+    }
+
+    #[test]
+    fn eraser_adds_no_paths_to_frame_with_sixteen_ellipses() {
+        let frame = BlockNode {
+            id: "frame".into(),
+            flavour: "affine:frame".into(),
+            version: None,
+            props: BTreeMap::new(),
+            content: BlockContent::Frame {
+                title: RichText::default(),
+                xywh: "[0,0,2000,2000]".into(),
+            },
+            children: vec![],
+        };
+        let mut shapes = Vec::new();
+        for row in 0..4 {
+            for column in 0..4 {
+                let x = 100 + column * 450;
+                let y = 100 + row * 450;
+                shapes.push(surface_shape(
+                    &format!("ellipse-{row}-{column}"),
+                    json!({
+                        "type": "shape", "shapeType": "ellipse",
+                        "index": format!("a{}", 1 + row * 4 + column),
+                        "xywh": [x, y, 80, 80], "filled": true, "fillColor": "#0078ff",
+                        "strokeStyle": "none",
+                    }),
+                ));
+            }
+        }
+        let snapshot = page_with_children(vec![surface_with_shapes(shapes, vec![frame])]);
+        let [(_, before), (_, after)] = render_eraser_preview(snapshot, "frame", 0.1);
+        assert_eq!(before, 16);
+        assert_eq!(after, before);
+    }
+
+    fn page_with_children(children: Vec<BlockNode>) -> PageSnapshot {
         PageSnapshot {
             doc_id: "thumb".into(),
             root: Some(BlockNode {
@@ -825,7 +1041,7 @@ mod tests {
                     title: RichText::default(),
                 },
                 props: BTreeMap::new(),
-                children: notes,
+                children,
             }),
             detached: vec![],
         }
@@ -915,7 +1131,7 @@ mod tests {
 
     #[test]
     fn frame_thumbnail_paints_white_note_shadow_and_border_on_white_background() {
-        let empty = render_thumbnail(page_with_notes(vec![]));
+        let empty = render_thumbnail(page_with_children(vec![]));
         assert!(empty.pixels().all(|p| p.0 == [255, 255, 255, 255]));
         let no_shadow = ("shadowType", serde_json::json!(""));
         let size = ("borderSize", serde_json::json!(8));
@@ -935,7 +1151,7 @@ mod tests {
                 (40..48, 30..90),
             ),
         ] {
-            let with_note = render_thumbnail(page_with_notes(vec![white_note(&style)]));
+            let with_note = render_thumbnail(page_with_children(vec![white_note(&style)]));
             let changed = empty
                 .pixels()
                 .zip(with_note.pixels())

@@ -686,16 +686,9 @@ pub fn build_edgeless_authoring_overlay(
                 .into_any_element(),
             );
         }
-        Some(EdgelessGesture::Erase {
-            trail_world,
-            targets,
-        }) => elements.push(super::eraser::build_eraser_overlay(
-            trail_world,
-            targets,
-            &authoring.painted_items,
-            camera,
-            palette.background,
-        )),
+        Some(EdgelessGesture::Erase { trail_world, .. }) => {
+            elements.push(super::eraser::build_eraser_overlay(trail_world, camera));
+        }
         _ => {}
     }
 

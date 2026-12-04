@@ -238,14 +238,22 @@ const SHELL_CONTAINER_AND_DIALOG_PREFIXES = [
   'overlay.table_toolbar',
 ];
 
-const NON_OVERLAPPING_DIALOG_PREFIXES = [
+const DISPLAY_AND_LINK_PICKER_PREFIXES = [
+  'desktop.explorer.display.prop.',
+  'desktop.inspector.frame.title.',
+  'desktop.sidebar.linked_doc.',
+  'edgeless.link_picker',
+];
+
+const NON_OVERLAPPING_PREFIXES = new Set([
   'desktop.explorer.display.body',
   'desktop.explorer.display.icon',
   'desktop.trash.confirm.close.icon',
   'desktop.trash.confirm.title',
   'desktop.trash_prompt.close.icon',
   'desktop.trash_prompt.title',
-];
+  ...DISPLAY_AND_LINK_PICKER_PREFIXES,
+]);
 
 /**
  * Encodes an unsigned integer as LEB128.
@@ -344,8 +352,8 @@ test('rejects bare snapshot container IDs in Wasm Data segments', () => {
   }
 });
 
-test('verifies all 246 live prefixes including desktop production sources', () => {
-  assert.equal(ZERO_IN_PRODUCTION.length, 246);
+test('verifies all 250 live prefixes including desktop production sources', () => {
+  assert.equal(ZERO_IN_PRODUCTION.length, 250);
   const firstBatchAdditions = ZERO_IN_PRODUCTION.slice(81, 175);
   assert.deepEqual(
     firstBatchAdditions,
@@ -373,7 +381,7 @@ test('verifies all 246 live prefixes including desktop production sources', () =
     EXPLORER_SNAPSHOT_PREFIXES,
     'Explorer snapshot prefixes must match appended order'
   );
-  const shellAdditions = ZERO_IN_PRODUCTION.slice(224);
+  const shellAdditions = ZERO_IN_PRODUCTION.slice(224, 246);
   assert.deepEqual(
     shellAdditions,
     SHELL_CONTAINER_AND_DIALOG_PREFIXES,
@@ -383,6 +391,10 @@ test('verifies all 246 live prefixes including desktop production sources', () =
     shellAdditions,
     [...shellAdditions].sort(),
     'Shell container and dialog prefixes must stay sorted lexicographically'
+  );
+  assert.deepEqual(
+    ZERO_IN_PRODUCTION.slice(246),
+    DISPLAY_AND_LINK_PICKER_PREFIXES
   );
   assert.equal(
     new Set(ZERO_IN_PRODUCTION).size,
@@ -435,7 +447,10 @@ test('verifies all 246 live prefixes including desktop production sources', () =
       );
     }
   }
-  for (const prefix of SHELL_CONTAINER_AND_DIALOG_PREFIXES) {
+  for (const prefix of [
+    ...SHELL_CONTAINER_AND_DIALOG_PREFIXES,
+    ...DISPLAY_AND_LINK_PICKER_PREFIXES,
+  ]) {
     for (const existing of ZERO_IN_PRODUCTION) {
       if (existing === prefix) continue;
       assert.equal(
@@ -443,7 +458,7 @@ test('verifies all 246 live prefixes including desktop production sources', () =
         false,
         `Redundant addition ${prefix} is already covered by ${existing}`
       );
-      if (NON_OVERLAPPING_DIALOG_PREFIXES.includes(prefix)) {
+      if (NON_OVERLAPPING_PREFIXES.has(prefix)) {
         assert.equal(
           existing.startsWith(prefix),
           false,
@@ -458,7 +473,7 @@ test('verifies all 246 live prefixes including desktop production sources', () =
     true,
     `Missing prefixes in repo: ${result.missing.join(', ')}`
   );
-  assert.equal(Object.keys(result.counts).length, 246);
+  assert.equal(Object.keys(result.counts).length, 250);
   for (const prefix of [
     ...DESKTOP_PREFIXES,
     ...NEW_DESKTOP_PREFIXES,
@@ -467,6 +482,7 @@ test('verifies all 246 live prefixes including desktop production sources', () =
     ...EXTENDED_SNAPSHOT_PREFIXES,
     ...EXPLORER_SNAPSHOT_PREFIXES,
     ...SHELL_CONTAINER_AND_DIALOG_PREFIXES,
+    ...DISPLAY_AND_LINK_PICKER_PREFIXES,
   ]) {
     assert.ok(
       result.counts[prefix] >= 1,
@@ -544,6 +560,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
     ...EXTENDED_SNAPSHOT_PREFIXES,
     ...EXPLORER_SNAPSHOT_PREFIXES,
     ...SHELL_CONTAINER_AND_DIALOG_PREFIXES,
+    ...DISPLAY_AND_LINK_PICKER_PREFIXES,
   ]) {
     const payload = `${prefix}item-1`;
     const wasm = buildWasm([buildPassiveDataSection([payload])]);
@@ -612,6 +629,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
         'desktop.qs.doc.doc-1 desktop.qs.cmd.0 desktop.list.doc.a',
         ...EXTENDED_SNAPSHOT_PREFIXES,
         ...EXPLORER_SNAPSHOT_PREFIXES,
+        ...DISPLAY_AND_LINK_PICKER_PREFIXES,
       ].join(' '),
       'utf8'
     );
@@ -659,7 +677,7 @@ test('fails CLI gate on desktop prefixes in Section 11 and ignores custom/code s
       encoding: 'utf8',
     });
     assert.equal(passRun.status, 0, passRun.stderr);
-    assert.match(passRun.stdout, /246\/246 prefixes at 0/);
+    assert.match(passRun.stdout, /250\/250 prefixes at 0/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
