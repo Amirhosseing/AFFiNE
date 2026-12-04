@@ -6,7 +6,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{CivilDate, FilterScope};
+use super::{CivilDate, FilterScope, PropertyColumns, PropertyKind};
 
 /// Smart collection filter rule.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,6 +79,11 @@ impl FilterRule {
         &self.params
     }
 
+    /// The workspace facts that the filter reads.
+    pub fn scope(&self) -> &Arc<FilterScope> {
+        &self.scope
+    }
+
     /// Whether the document matches the filter, or `None` for an unsupported filter.
     pub fn matches(&self, doc: &DocFacts<'_>) -> Option<bool> {
         self.matches_with_scratch(doc, &mut String::new())
@@ -98,8 +103,12 @@ impl FilterRule {
 
     #[inline]
     fn matches_with_scratch(&self, doc: &DocFacts<'_>, scratch: &mut String) -> Option<bool> {
-        self.prepared()
-            .matches(self.params.value.as_deref(), &self.scope, doc, scratch)
+        let (prepared, value) = (self.prepared(), self.params.value.as_deref());
+        if let PreparedFilter::Property { .. } = prepared {
+            let columns = self.scope.properties.as_ref()?.read();
+            return prepared.matches(value, &self.scope, doc, scratch, Some(&**columns));
+        }
+        prepared.matches(value, &self.scope, doc, scratch, None)
     }
 }
 
@@ -125,6 +134,30 @@ pub struct PreparedRule<'a> {
     filter: Cow<'a, PreparedFilter>,
     value: Option<&'a str>,
     scope: &'a FilterScope,
+    /// The custom properties at compile time, for a custom property filter.
+    properties: Option<Arc<PropertyColumns>>,
+}
+
+impl<'a> PreparedRule<'a> {
+    fn new(
+        filter: Cow<'a, PreparedFilter>,
+        value: Option<&'a str>,
+        scope: &'a FilterScope,
+    ) -> Self {
+        let properties = match *filter {
+            PreparedFilter::Property { .. } => scope
+                .properties
+                .as_ref()
+                .map(|source| Arc::clone(&*source.read())),
+            _ => None,
+        };
+        Self {
+            filter,
+            value,
+            scope,
+            properties,
+        }
+    }
 }
 
 impl<'a> CompiledFilter<'a> {
@@ -135,11 +168,11 @@ impl<'a> CompiledFilter<'a> {
         value: Option<&'a str>,
         scope: &'a FilterScope,
     ) -> Self {
-        Self::System(PreparedRule {
-            filter: Cow::Owned(PreparedFilter::new(kind, key, method, value, scope)),
+        Self::System(PreparedRule::new(
+            Cow::Owned(PreparedFilter::new(kind, key, method, value, scope)),
             value,
             scope,
-        })
+        ))
     }
 
     /// Match a tag ID directly, as legacy collection rules do.
@@ -155,7 +188,15 @@ impl<'a> CompiledFilter<'a> {
             Self::ModeIs(mode) => doc.mode == *mode,
             Self::IncludeDocIds(ids) => ids.iter().any(|id| id == doc.id),
             Self::Title(title) => title.matches(doc.title, scratch),
-            Self::System(rule) => return rule.filter.matches(rule.value, rule.scope, doc, scratch),
+            Self::System(rule) => {
+                return rule.filter.matches(
+                    rule.value,
+                    rule.scope,
+                    doc,
+                    scratch,
+                    rule.properties.as_deref(),
+                );
+            }
         })
     }
 }
@@ -190,6 +231,131 @@ enum PreparedFilter {
     Favorite(bool),
     Trash(bool),
     Journal(bool),
+    /// A workspace custom property, by property ID.
+    Property {
+        key: String,
+        test: PropertyTest,
+    },
+}
+
+/// A test of the `custom:<id>` text value of a document, as the property filters of the web
+/// client do. A document without the value reads as `undefined`. The type of the property
+/// selects the methods that apply when the filter reads the value.
+#[derive(Clone, Debug)]
+enum PropertyTest {
+    /// `is` or `is-not` the filter value, for text and checkbox properties. A checkbox reads
+    /// `false` unless its value is `true`.
+    Equal(bool),
+    /// `is-empty` or `is-not-empty`, for text, number, and date properties: no value or an
+    /// empty text.
+    Empty(bool),
+    /// A number comparison with `Number(value)`, where `Number(undefined)` is `NaN`.
+    Number { op: NumberOp, target: f64 },
+    /// A `YYYY-MM-DD` value in the range, for date properties.
+    Date(RangeInclusive<CivilDate>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NumberOp {
+    Equal,
+    NotEqual,
+    Greater,
+    Less,
+    GreaterOrEqual,
+    LessOrEqual,
+}
+
+impl PropertyTest {
+    fn new(method: &str, value: Option<&str>, today: Option<CivilDate>) -> Option<Self> {
+        let op = match method {
+            "is" | "is-not" => return Some(Self::Equal(method == "is")),
+            "is-empty" | "is-not-empty" => return Some(Self::Empty(method == "is-empty")),
+            "=" => NumberOp::Equal,
+            "≠" => NumberOp::NotEqual,
+            ">" => NumberOp::Greater,
+            "<" => NumberOp::Less,
+            "≥" => NumberOp::GreaterOrEqual,
+            "≤" => NumberOp::LessOrEqual,
+            _ => return date_range(method, value, today).map(Self::Date),
+        };
+        Some(Self::Number {
+            op,
+            target: value.map_or(f64::NAN, js_number),
+        })
+    }
+
+    /// Whether the stored value matches, or `None` when the method does not apply to the type.
+    #[inline]
+    fn matches(
+        &self,
+        kind: PropertyKind,
+        stored: Option<&str>,
+        value: Option<&str>,
+    ) -> Option<bool> {
+        use PropertyKind::{Checkbox, Date, Number, Text};
+        Some(match (self, kind) {
+            (Self::Equal(equal), Text) => (stored == value) == *equal,
+            (Self::Equal(equal), Checkbox) => {
+                let checked = if stored == Some("true") {
+                    "true"
+                } else {
+                    "false"
+                };
+                (Some(checked) == value) == *equal
+            }
+            (Self::Empty(empty), Text | Number | Date) => {
+                stored.is_none_or(str::is_empty) == *empty
+            }
+            (Self::Number { op, target }, Number) => {
+                let (number, target) = (stored.map_or(f64::NAN, js_number), *target);
+                match op {
+                    NumberOp::Equal => (number - target).abs() < f64::EPSILON,
+                    NumberOp::NotEqual => (number - target).abs() >= f64::EPSILON,
+                    NumberOp::Greater => number > target,
+                    NumberOp::Less => number < target,
+                    NumberOp::GreaterOrEqual => number >= target,
+                    NumberOp::LessOrEqual => number <= target,
+                }
+            }
+            (Self::Date(range), Date) => stored
+                .and_then(CivilDate::parse)
+                .is_some_and(|date| range.contains(&date)),
+            _ => return None,
+        })
+    }
+}
+
+/// JavaScript `Number(text)`: blank text is `0`, and text that is not a number is `NaN`.
+fn js_number(text: &str) -> f64 {
+    let text = text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    let radix = match text.get(..2) {
+        Some("0x" | "0X") => 16,
+        Some("0o" | "0O") => 8,
+        Some("0b" | "0B") => 2,
+        _ => 10,
+    };
+    match text {
+        "" => 0.0,
+        "Infinity" | "+Infinity" => f64::INFINITY,
+        "-Infinity" => f64::NEG_INFINITY,
+        _ if radix != 10 => {
+            let digits = &text[2..];
+            digits
+                .chars()
+                .try_fold(0.0, |number, ch| {
+                    Some(number * f64::from(radix) + f64::from(ch.to_digit(radix)?))
+                })
+                .filter(|_| !digits.is_empty())
+                .unwrap_or(f64::NAN)
+        }
+        _ if text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')) =>
+        {
+            text.parse().unwrap_or(f64::NAN)
+        }
+        _ => f64::NAN,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +366,17 @@ enum DateTest {
 
 impl PreparedFilter {
     fn new(kind: &str, key: &str, method: &str, value: Option<&str>, scope: &FilterScope) -> Self {
+        if kind == "property" {
+            // The filter reads the property and its type with each value, so it stays valid when
+            // the properties change. An unknown method is an error for every type.
+            return PropertyTest::new(method, value, scope.today).map_or(
+                Self::Unsupported,
+                |test| Self::Property {
+                    key: key.to_owned(),
+                    test,
+                },
+            );
+        }
         if kind != "system" {
             return Self::Unsupported;
         }
@@ -276,6 +453,7 @@ impl PreparedFilter {
         scope: &FilterScope,
         doc: &DocFacts<'_>,
         scratch: &mut String,
+        properties: Option<&PropertyColumns>,
     ) -> Option<bool> {
         Some(match self {
             Self::Unsupported => return None,
@@ -319,6 +497,12 @@ impl PreparedFilter {
             Self::Favorite(expected) => doc.favorite == *expected,
             Self::Trash(expected) => doc.trashed == *expected,
             Self::Journal(expected) => doc.journal == *expected,
+            // An unknown or deleted property is an error.
+            Self::Property { key, test } => {
+                let column = properties?.get(key)?;
+                let stored = column.values.get(doc.id).map(String::as_str);
+                return test.matches(column.kind, stored, value);
+            }
         })
     }
 }
@@ -439,11 +623,11 @@ impl CollectionRule {
             Self::ModeIs(mode) => CompiledFilter::ModeIs(mode),
             Self::TitleContains(needle) => CompiledFilter::Title(TitleFilter::new(needle)),
             Self::IncludeDocIds(ids) => CompiledFilter::IncludeDocIds(ids),
-            Self::Filter(rule) => CompiledFilter::System(PreparedRule {
-                filter: Cow::Borrowed(rule.prepared()),
-                value: rule.params.value.as_deref(),
-                scope: &rule.scope,
-            }),
+            Self::Filter(rule) => CompiledFilter::System(PreparedRule::new(
+                Cow::Borrowed(rule.prepared()),
+                rule.params.value.as_deref(),
+                &rule.scope,
+            )),
         }
     }
 }
@@ -484,7 +668,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
-    use crate::domain::LocalCalendar;
+    use crate::domain::{LocalCalendar, PropertyColumn, PropertySource};
 
     #[test]
     fn civil_dates_round_trip_and_start_relative_ranges() {
@@ -524,6 +708,7 @@ mod tests {
             calendar: LocalCalendar::default(),
             tags: Some(BTreeSet::from(["a".into(), "b".into(), "c".into()])),
             created: BTreeMap::from([("doc".into(), noon("2026-11-01").unwrap())]),
+            properties: None,
         });
         let tags = vec!["a".to_owned(), "b".to_owned(), "deleted".to_owned()];
         let doc = DocFacts {
@@ -640,6 +825,152 @@ mod tests {
             ..doc
         };
         assert!(!collection_holds(&[listed()], &trashed));
+    }
+
+    #[test]
+    fn custom_property_filters_match_like_the_web_client() {
+        let column = |kind: &str, values: [(&str, &str); 2]| PropertyColumn {
+            kind: PropertyKind::parse(kind),
+            values: values
+                .into_iter()
+                .map(|(doc, value)| (doc.into(), value.into()))
+                .collect(),
+        };
+        let columns = PropertyColumns::from([
+            ("state".into(), column("text", [("a", "ready"), ("b", "")])),
+            ("score".into(), column("number", [("a", "5"), ("b", "")])),
+            (
+                "done".into(),
+                column("checkbox", [("a", "true"), ("b", "false")]),
+            ),
+            (
+                "due".into(),
+                column("date", [("a", "2026-12-01"), ("b", "")]),
+            ),
+            ("rating".into(), column("rating", [("a", "3"), ("b", "")])),
+        ]);
+        let scope = Arc::new(FilterScope {
+            today: CivilDate::parse("2026-12-03"),
+            properties: Some(Arc::new(PropertySource::new(columns))),
+            ..FilterScope::default()
+        });
+        let rule = |key: &str, method: &str, value: Option<&str>, scope: &Arc<FilterScope>| {
+            FilterRule::new(
+                FilterParams {
+                    kind: "property".into(),
+                    key: key.into(),
+                    method: method.into(),
+                    value: value.map(Into::into),
+                },
+                Arc::clone(scope),
+            )
+        };
+        let doc = |id| DocFacts {
+            id,
+            title: "",
+            tags: &[],
+            mode: "page",
+            page_width: None,
+            favorite: false,
+            journal: false,
+            trashed: false,
+            created: None,
+            updated: None,
+        };
+        // Document `c` has no value for any property.
+        const T: Option<bool> = Some(true);
+        const F: Option<bool> = Some(false);
+        for (key, method, value, expected) in [
+            ("state", "is", Some("ready"), [T, F, F]),
+            ("state", "is", Some(""), [F, T, F]),
+            ("state", "is", None, [F, F, T]),
+            ("state", "is-not", Some("ready"), [F, T, T]),
+            ("state", "is-not-empty", None, [T, F, F]),
+            ("state", "is-empty", None, [F, T, T]),
+            ("state", "contains", Some("r"), [None; 3]),
+            ("score", "=", Some("5"), [T, F, F]),
+            ("score", "=", Some("0"), [F, T, F]),
+            ("score", "=", None, [F, F, F]),
+            ("score", "≠", Some("5"), [F, T, F]),
+            ("score", ">", Some("1"), [T, F, F]),
+            ("score", "<", Some("1"), [F, T, F]),
+            ("score", "≥", Some(" 5 "), [T, F, F]),
+            ("score", "≤", Some("5"), [T, T, F]),
+            ("score", "is-empty", None, [F, T, T]),
+            ("score", "is-not-empty", None, [T, F, F]),
+            ("score", "is", Some("5"), [None; 3]),
+            ("done", "is", Some("true"), [T, F, F]),
+            ("done", "is", Some("false"), [F, T, T]),
+            ("done", "is-not", Some("true"), [F, T, T]),
+            ("done", "is-empty", None, [None; 3]),
+            ("due", "after", Some("2026-11-30"), [T, F, F]),
+            ("due", "before", Some("2026-11-30"), [F, F, F]),
+            ("due", "between", Some("2026-12-01,2026-12-01"), [T, F, F]),
+            ("due", "this-month", None, [T, F, F]),
+            ("due", "is-empty", None, [F, T, T]),
+            ("due", "between", Some("2026-12-01"), [None; 3]),
+            ("due", "after", None, [None; 3]),
+            ("rating", "is", Some("3"), [None; 3]),
+            ("deleted", "is", Some("ready"), [None; 3]),
+        ] {
+            let rule = rule(key, method, value, &scope);
+            let actual = ["a", "b", "c"].map(|id| rule.matches(&doc(id)));
+            assert_eq!(actual, expected, "{key} {method} {value:?}");
+        }
+        // A prepared filter reads the current properties: new values, a new type, and a
+        // deleted property.
+        let ready = rule("state", "is", Some("ready"), &scope);
+        let source = scope.properties.as_ref().unwrap();
+        for (columns, expected) in [
+            (
+                PropertyColumns::from([(
+                    "state".into(),
+                    column("text", [("a", "draft"), ("b", "ready")]),
+                )]),
+                [F, T, F],
+            ),
+            (
+                PropertyColumns::from([(
+                    "state".into(),
+                    column("number", [("a", "1"), ("b", "")]),
+                )]),
+                [None; 3],
+            ),
+            (PropertyColumns::new(), [None; 3]),
+        ] {
+            source.replace(columns);
+            assert_eq!(["a", "b", "c"].map(|id| ready.matches(&doc(id))), expected);
+        }
+        // Without the custom properties of the workspace, a property filter is an error.
+        let unread = Arc::new(FilterScope::default());
+        assert_eq!(
+            rule("state", "is", Some("ready"), &unread).matches(&doc("a")),
+            None
+        );
+    }
+
+    #[test]
+    fn js_number_reads_text_like_javascript() {
+        for (text, expected) in [
+            ("", 0.0),
+            (" \n", 0.0),
+            (" 12 ", 12.0),
+            ("-1.5", -1.5),
+            ("1.", 1.0),
+            (".5", 0.5),
+            ("1e3", 1000.0),
+            ("0x10", 16.0),
+            ("0b11", 3.0),
+            ("Infinity", f64::INFINITY),
+            ("-Infinity", f64::NEG_INFINITY),
+        ] {
+            assert_eq!(js_number(text), expected, "{text:?}");
+        }
+        for text in [
+            "abc", ".", "1e", "1_0", "inf", "NaN", "0x", "-0x10", "\u{85}1",
+        ] {
+            assert!(js_number(text).is_nan(), "{text:?}");
+        }
     }
 
     #[test]

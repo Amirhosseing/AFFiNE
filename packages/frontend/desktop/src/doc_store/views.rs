@@ -149,6 +149,8 @@ pub(crate) struct DocViews {
     pub(crate) tags: Vec<VisibleTag>,
     /// Matching visible document count of each collection, in `DesktopDocStore::collections` order.
     pub(crate) collection_counts: Vec<usize>,
+    /// Whether a saved collection filters by a custom property.
+    uses_property_filters: bool,
     pub(crate) folders: SidebarFolderTree,
     filter_scope: OnceLock<Arc<FilterScope>>,
     dated_filter_scope: Mutex<Option<(u64, Arc<FilterScope>)>>,
@@ -273,6 +275,7 @@ impl DocViews {
             journals: ids(journals),
             tags,
             collection_counts,
+            uses_property_filters: store.saved_property_filters(),
             filter_scope: OnceLock::new(),
             dated_filter_scope: Mutex::new(None),
         }
@@ -333,6 +336,8 @@ pub(crate) struct TagSearchHit {
     pub(crate) matched_tags: Vec<String>,
 }
 
+type ViewsKey = (u64, Option<super::navigation::PropertiesKey>);
+
 /// Revision counter and lazily built caches of the derived views.
 #[derive(Default)]
 pub(crate) struct DerivedCache {
@@ -341,11 +346,17 @@ pub(crate) struct DerivedCache {
     pub(super) today: Option<affine_client::domain::CivilDate>,
     /// The zone that turns document times into local dates for collection date filters.
     pub(super) calendar: affine_client::domain::LocalCalendar,
+    /// The custom properties of the active workspace, shared by every collection filter.
+    pub(super) properties: Arc<affine_client::domain::PropertySource>,
+    /// The workspace, writer, and table revisions of the last read of `properties`.
+    pub(super) properties_key: Cell<Option<super::navigation::PropertiesKey>>,
+    /// The directory of the connected session, which holds its property tables.
+    pub(super) session_directory: Option<Arc<Mutex<affine_store::directory::WorkspaceDirectory>>>,
     /// Advances on every change to document metadata, membership, or folder placement.
     pub(crate) meta_rev: u64,
     /// Advances on every change to folder rows; keys the sanitized folder forest.
     folder_rev: u64,
-    views: RefCell<Option<(u64, Arc<DocViews>)>>,
+    views: RefCell<Option<(ViewsKey, Arc<DocViews>)>>,
     search: RefCell<SearchCache>,
     work: Cell<DerivedWork>,
 }
@@ -392,8 +403,17 @@ impl DesktopDocStore {
         }
     }
 
+    /// The derived views of the current metadata and custom property revisions. A change to
+    /// the custom property tables builds the views again even when no store command made it.
     pub(crate) fn views(&self) -> Arc<DocViews> {
-        let rev = self.derived.meta_rev;
+        if let Some(((meta_rev, _), views)) = self.derived.views.borrow().as_ref()
+            && *meta_rev == self.derived.meta_rev
+            && !views.uses_property_filters
+        {
+            return Arc::clone(views);
+        }
+        self.sync_custom_properties(false);
+        let rev = (self.derived.meta_rev, self.derived.properties_key.get());
         if let Some((cached_rev, views)) = self.derived.views.borrow().as_ref()
             && *cached_rev == rev
         {

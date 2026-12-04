@@ -261,6 +261,8 @@ impl RowRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RowKey {
     meta_rev: u64,
+    /// Collection members also change with the custom property tables.
+    properties_key: Option<(usize, bool, Option<u64>, Option<u64>)>,
     sections: BTreeSet<SidebarSection>,
     folders: BTreeSet<String>,
     groups: BTreeSet<TreeGroup>,
@@ -307,10 +309,19 @@ impl SidebarRowIndex {
         (content + TREE_BOTTOM - self.viewport_height).max(0.0)
     }
 
-    fn sync(&mut self, sidebar: &SidebarState, store: &DesktopDocStore, views: &DocViews) {
+    /// Build the rows again when the metadata, the custom properties, or the expansion state
+    /// changed. Call it after `DesktopDocStore::views`, which reads the custom properties.
+    pub(crate) fn sync(
+        &mut self,
+        sidebar: &SidebarState,
+        store: &DesktopDocStore,
+        views: &DocViews,
+    ) {
         let meta_rev = store.derived.meta_rev;
+        let properties_key = store.properties_cache_key();
         if self.key.as_ref().is_some_and(|k| {
             k.meta_rev == meta_rev
+                && k.properties_key == properties_key
                 && k.sections == sidebar.expanded_sections
                 && k.folders == sidebar.expanded_folders
                 && k.groups == sidebar.expanded_groups
@@ -326,6 +337,7 @@ impl SidebarRowIndex {
         match &mut self.key {
             Some(key) => {
                 key.meta_rev = meta_rev;
+                key.properties_key = properties_key;
                 key.sections.clone_from(&sidebar.expanded_sections);
                 key.folders.clone_from(&sidebar.expanded_folders);
                 key.groups.clone_from(&sidebar.expanded_groups);
@@ -334,6 +346,7 @@ impl SidebarRowIndex {
             None => {
                 self.key = Some(RowKey {
                     meta_rev,
+                    properties_key,
                     sections: sidebar.expanded_sections.clone(),
                     folders: sidebar.expanded_folders.clone(),
                     groups: sidebar.expanded_groups.clone(),

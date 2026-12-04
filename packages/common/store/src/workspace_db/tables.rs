@@ -550,6 +550,24 @@ impl YjsTableDoc {
         Ok(rows)
     }
 
+    /// Visit each row that is not deleted with its primary key and a reader of its text fields.
+    /// The reader copies only the fields that the caller asks for, so other fields cause no
+    /// work.
+    pub fn for_each_row(&self, mut visit: impl FnMut(&str, &dyn Fn(&str) -> Option<String>)) {
+        for key in self.doc.keys() {
+            let Ok(map) = self.doc.get_map(&key) else {
+                continue;
+            };
+            if is_map_deleted(&map) {
+                continue;
+            }
+            visit(&key, &|field| match map.get(field) {
+                Some(Value::Any(Any::String(text))) => Some(text),
+                _ => None,
+            });
+        }
+    }
+
     /// Return `true` if `primary_key` exists in the underlying YDoc with `$$DELETED = true`.
     pub fn is_soft_deleted(&self, primary_key: &str) -> StoreResult<bool> {
         let Ok(map) = self.doc.get_map(primary_key) else {

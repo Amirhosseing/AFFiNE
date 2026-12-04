@@ -2,12 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, TryLockError},
 };
 
 use affine_client::domain::{
     CivilDate, CollectionRule, CompiledFilter, DocFacts, FilterParams, FilterRule, FilterScope,
-    LocalCalendar, filters_match,
+    LocalCalendar, filters_match, property_table_revisions, read_property_columns,
 };
 use affine_store::{
     StoreResult,
@@ -19,6 +19,14 @@ use blocksuite_playground_doc::try_random_client_id;
 use ui_tokens::{LIGHT_THEME, ThemeTokens};
 
 use super::{DesktopCollection, DesktopDocMeta, DesktopDocStore, PageWidth, stored_ms};
+
+/// The workspace, writer, and table revisions of the last read of the custom properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PropertiesKey {
+    workspace: usize,
+    connected: bool,
+    revisions: (Option<u64>, Option<u64>),
+}
 
 #[derive(Default)]
 pub(super) struct NavigationProjection {
@@ -64,17 +72,72 @@ pub(super) fn created_dates(root: &WorkspaceRootDoc) -> BTreeMap<String, i64> {
 
 impl DesktopDocStore {
     pub(crate) fn load_navigation(&mut self) {
+        self.derived.properties_key.set(None);
         self.project_navigation(NavigationSnapshot::read(self.directory.db().root()));
     }
 
     pub(super) fn load_connected_navigation(&mut self) {
+        self.derived.properties_key.set(None);
         let now = self.writer_now();
+        self.derived.session_directory = self
+            .with_session(now, |session| Ok(session.directory().shared_directory()))
+            .and_then(Result::ok);
         if let Some(Ok(snapshot)) = self.with_session(now, |session| {
             let dir = session.directory().lock_directory();
             Ok(NavigationSnapshot::read(dir.db().root()))
         }) && self.project_navigation(snapshot)
         {
             self.touch_meta();
+        }
+    }
+
+    /// Whether a saved collection of the active workspace filters by a custom property.
+    pub(super) fn saved_property_filters(&self) -> bool {
+        self.collections.iter().flat_map(|c| &c.rules).any(
+            |rule| matches!(rule, CollectionRule::Filter(rule) if rule.params().kind == "property"),
+        )
+    }
+
+    /// The workspace, writer, and table revisions of the last read of the custom properties.
+    /// A cache of collection members keys on it together with the metadata revision.
+    pub(crate) fn properties_cache_key(&self) -> Option<(usize, bool, Option<u64>, Option<u64>)> {
+        self.derived.properties_key.get().map(|key| {
+            let (info, values) = key.revisions;
+            (key.workspace, key.connected, info, values)
+        })
+    }
+
+    /// Read the custom properties of the active workspace again when their tables changed.
+    /// Without `force`, only a saved collection that filters by a custom property reads them,
+    /// so other workspaces read no property table. While another thread holds the directory of
+    /// the connected session, the current properties stay until the next read.
+    pub(super) fn sync_custom_properties(&self, force: bool) {
+        if !force && !self.saved_property_filters() {
+            return;
+        }
+        let connected = self.saves_active_workspace();
+        let session = self
+            .derived
+            .session_directory
+            .as_ref()
+            .filter(|_| connected);
+        let guard = match session.map(|directory| directory.try_lock()) {
+            None => None,
+            Some(Ok(guard)) => Some(guard),
+            Some(Err(TryLockError::Poisoned(error))) => Some(error.into_inner()),
+            Some(Err(TryLockError::WouldBlock)) => return,
+        };
+        let db = guard
+            .as_ref()
+            .map_or(self.directory.db(), |guard| guard.db());
+        let key = PropertiesKey {
+            workspace: self.active_workspace_idx,
+            connected,
+            revisions: property_table_revisions(db),
+        };
+        if self.derived.properties_key.get() != Some(key) {
+            self.derived.properties.replace(read_property_columns(db));
+            self.derived.properties_key.set(Some(key));
         }
     }
 
@@ -134,6 +197,7 @@ impl DesktopDocStore {
             calendar: self.derived.calendar.clone(),
             tags: tags.map(|tags| tags.keys().cloned().collect()),
             created,
+            properties: Some(Arc::clone(&self.derived.properties)),
         })
     }
 
@@ -142,6 +206,13 @@ impl DesktopDocStore {
     pub(crate) fn filtered_doc_ids(&self, record: &WorkspaceCollection) -> Vec<String> {
         if record.filters.is_empty() {
             return Vec::new();
+        }
+        if record
+            .filters
+            .iter()
+            .any(|filter| filter.kind == "property")
+        {
+            self.sync_custom_properties(true);
         }
         let views = self.views();
         let scope = views.filter_scope(
@@ -505,6 +576,8 @@ pub(super) mod tests {
         TypeTarget, YTypeKind,
     };
 
+    use affine_client::WorkspaceSession;
+
     use super::*;
     use crate::{DesktopAppState, DesktopShellView, LocalDocStore, StoredWorkspaces};
 
@@ -658,6 +731,138 @@ pub(super) mod tests {
         assert!(!store.filtered_doc_ids(&record).contains(&next));
         store.switch_workspace(0);
         assert!(store.filtered_doc_ids(&record).contains(&next));
+    }
+
+    #[test]
+    fn custom_property_collections_match_in_every_entry_point_and_rule_order() {
+        let storage = Rc::new(LocalUpdates::default());
+        for connected in [false, true] {
+            let check = |store: &mut DesktopDocStore| {
+                // A workspace without custom property filters reads no property table.
+                store.touch_meta();
+                store.views();
+                assert!(store.derived.properties_key.get().is_none());
+                let now = 1_900_000_000_000;
+                let a = store.create_doc("Cross memo A", DocMode::Page, None, now);
+                let b = store.create_doc("Cross memo B", DocMode::Page, None, now + 1);
+                let state = store
+                    .create_custom_property(&a, "Review state", "text")
+                    .unwrap();
+                assert!(store.set_custom_property_value(&a, &state, "ready"));
+                assert!(store.set_custom_property_value(&b, &state, "draft"));
+                store.views();
+                assert!(store.derived.properties_key.get().is_none());
+                let filter = |kind: &str, key: &str, method: &str, value: &str| CollectionFilter {
+                    kind: kind.into(),
+                    key: key.into(),
+                    method: method.into(),
+                    value: Some(value.into()),
+                };
+                let property = filter("property", &state, "is", "ready");
+                let title = filter("system", "title", "match", "Cross memo");
+                let records = [
+                    ("only", vec![property.clone()]),
+                    ("property-first", vec![property.clone(), title.clone()]),
+                    ("title-first", vec![title, property]),
+                ]
+                .map(|(id, filters)| WorkspaceCollection {
+                    id: id.into(),
+                    name: id.into(),
+                    allow_list: Vec::new(),
+                    filters,
+                });
+                // The preview of a collection that is not saved reads the properties too.
+                for record in &records {
+                    assert_eq!(
+                        store.filtered_doc_ids(record),
+                        std::slice::from_ref(&a),
+                        "draft {}",
+                        record.id
+                    );
+                }
+                for record in &records {
+                    assert!(
+                        store.edit_navigation(NavigationEdit::CreateCollection(record.clone()))
+                    );
+                }
+                let assert_members =
+                    |store: &DesktopDocStore, expected: [&[&String]; 3], step: &str| {
+                        let views = store.views();
+                        for (record, expected) in records.iter().zip(expected) {
+                            let mut expected: Vec<_> =
+                                expected.iter().map(|id| (*id).clone()).collect();
+                            expected.sort();
+                            let mut preview = store.filtered_doc_ids(record);
+                            preview.sort();
+                            let mut saved: Vec<_> = store
+                                .docs_for_collection(&record.id)
+                                .into_iter()
+                                .map(|doc| doc.id.clone())
+                                .collect();
+                            saved.sort();
+                            let index = store
+                                .collections
+                                .iter()
+                                .position(|collection| collection.id == record.id)
+                                .unwrap();
+                            let context = format!("connected={connected} {step} {}", record.id);
+                            assert_eq!(preview, expected, "preview {context}");
+                            assert_eq!(saved, expected, "saved {context}");
+                            assert_eq!(views.collection_counts[index], expected.len(), "{context}");
+                        }
+                    };
+                assert_members(store, [&[&a], &[&a], &[&a]], "initial");
+                assert!(store.set_custom_property_value(&b, &state, "ready"));
+                assert_members(store, [&[&a, &b], &[&a, &b], &[&a, &b]], "edit");
+                assert!(store.set_custom_property_value(&a, &state, ""));
+                assert_members(store, [&[&b], &[&b], &[&b]], "clear");
+
+                // The expanded collection in the sidebar lists its members.
+                let mut sidebar = crate::sidebar::SidebarState::default();
+                sidebar
+                    .expanded_groups
+                    .insert(crate::sidebar_tree::TreeGroup::Collection("only".into()));
+                let mut index = crate::sidebar_tree::SidebarRowIndex::default();
+                let mut sidebar_rows = |store: &DesktopDocStore| {
+                    index.sync(&sidebar, store, &store.views());
+                    index.row_count()
+                };
+                let rows = sidebar_rows(store);
+                // A table change that the store did not make shows in every entry point at once.
+                let written = match store.with_session(now, |session| {
+                    session.set_custom_property_value(&a, &state, "ready", now)
+                }) {
+                    Some(result) => result.unwrap(),
+                    None => WorkspaceSession::set_custom_property_value_in(
+                        store.directory.db_mut(),
+                        &a,
+                        &state,
+                        "ready",
+                    )
+                    .unwrap()
+                    .is_some(),
+                };
+                assert!(written);
+                assert_members(store, [&[&a, &b], &[&a, &b], &[&a, &b]], "unseen write");
+                assert_eq!(sidebar_rows(store), rows + 1, "connected={connected}");
+
+                assert!(store.trash_doc(&b, now + 2));
+                assert_members(store, [&[&a], &[&a], &[&a]], "trash");
+                store.switch_workspace(1);
+                store.switch_workspace(0);
+                assert_members(store, [&[&a], &[&a], &[&a]], "workspace switch");
+
+                // A deleted property is an error: as the first filter it matches nothing, and
+                // after another filter the collection skips it.
+                assert!(store.edit_custom_property(&a, &state, None, None, true));
+                assert_members(store, [&[], &[], &[&a]], "deleted property");
+            };
+            if connected {
+                open_with_local_writes(&storage, 0, check);
+            } else {
+                check(&mut DesktopDocStore::seed_showcase("2026-12-04"));
+            }
+        }
     }
 
     #[test]

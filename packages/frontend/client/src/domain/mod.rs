@@ -3,13 +3,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
 };
 
 use affine_store::{
     directory::{DocId, WorkspaceDirectory},
     workspace_db::{
-        DocPropertiesRow, FavoriteRow, FolderRow, UserdataTableName, WorkspaceDbTableName,
+        DocCustomPropertyInfoRow, DocPropertiesRow, FavoriteRow, FolderRow, UserdataTableName,
+        WorkspaceDb, WorkspaceDbTableName,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -209,6 +210,115 @@ pub struct FilterScope {
     /// Creation times in Unix milliseconds by document ID. Documents not in this map were
     /// created today.
     pub created: BTreeMap<String, i64>,
+    /// The custom properties of the workspace. A store reads them only when a collection
+    /// filters by a custom property. Custom property filters are errors without them.
+    pub properties: Option<Arc<PropertySource>>,
+}
+
+/// Workspace custom properties that remain, by property ID.
+pub type PropertyColumns = BTreeMap<String, PropertyColumn>;
+
+/// The type of a workspace custom property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PropertyKind {
+    Text,
+    Number,
+    Checkbox,
+    Date,
+    /// A type that collection filters do not read.
+    Other,
+}
+
+impl PropertyKind {
+    pub fn parse(kind: &str) -> Self {
+        match kind {
+            "text" => Self::Text,
+            "number" => Self::Number,
+            "checkbox" => Self::Checkbox,
+            "date" => Self::Date,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// One workspace custom property and its text values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PropertyColumn {
+    pub kind: PropertyKind,
+    /// The `custom:<id>` text value of each document that has one, by document ID.
+    pub values: BTreeMap<String, String>,
+}
+
+/// The current custom properties of a workspace. A store replaces them when the property
+/// tables change, and each filter reads the current properties.
+#[derive(Debug, Default)]
+pub struct PropertySource(RwLock<Arc<PropertyColumns>>);
+
+impl PropertySource {
+    pub fn new(columns: PropertyColumns) -> Self {
+        Self(RwLock::new(Arc::new(columns)))
+    }
+
+    pub fn read(&self) -> RwLockReadGuard<'_, Arc<PropertyColumns>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn replace(&self, columns: PropertyColumns) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(columns);
+    }
+}
+
+impl PartialEq for PropertySource {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for PropertySource {}
+
+/// The revisions of the property definition and document property tables of a workspace.
+pub fn property_table_revisions(db: &WorkspaceDb) -> (Option<u64>, Option<u64>) {
+    let revision = |table| db.db_table(table).map(|table| table.revision());
+    (
+        revision(WorkspaceDbTableName::DocCustomPropertyInfo),
+        revision(WorkspaceDbTableName::DocProperties),
+    )
+}
+
+/// Read the custom properties of a workspace and the text value of each document, in one
+/// pass over each table.
+pub fn read_property_columns(db: &WorkspaceDb) -> PropertyColumns {
+    let mut columns: PropertyColumns = db
+        .db_table(WorkspaceDbTableName::DocCustomPropertyInfo)
+        .and_then(|table| table.list_rows::<DocCustomPropertyInfoRow>().ok())
+        .into_iter()
+        .flatten()
+        .filter(|row| row.is_deleted != Some(true))
+        .map(|row| {
+            let column = PropertyColumn {
+                kind: PropertyKind::parse(&row.property_type),
+                values: BTreeMap::new(),
+            };
+            (row.id, column)
+        })
+        .collect();
+    let Some(table) = db
+        .db_table(WorkspaceDbTableName::DocProperties)
+        .filter(|_| !columns.is_empty())
+    else {
+        return columns;
+    };
+    let mut field = String::from("custom:");
+    table.for_each_row(|doc, read| {
+        for (id, column) in &mut columns {
+            field.truncate("custom:".len());
+            field.push_str(id);
+            if let Some(value) = read(&field) {
+                column.values.insert(doc.to_owned(), value);
+            }
+        }
+    });
+    columns
 }
 
 /// User-defined collection grouping documents by explicit IDs and filter rules.
@@ -664,6 +774,48 @@ mod tests {
         assert_eq!(svc.list_trash().unwrap().len(), 1);
         assert_eq!(svc.list_folders().unwrap().len(), 1);
         assert_eq!(svc.evaluate_collection("col-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn property_columns_read_text_values_of_remaining_properties_and_rows() {
+        let mut db = WorkspaceDb::new("ws", "u1", 1);
+        let info = WorkspaceDbTableName::DocCustomPropertyInfo;
+        let values = WorkspaceDbTableName::DocProperties;
+        for row in [
+            serde_json::json!({"id": "state", "type": "text"}),
+            serde_json::json!({"id": "gone", "type": "text", "isDeleted": true}),
+            serde_json::json!({"id": "rank", "type": "rating"}),
+        ] {
+            db.upsert_db_row(info, &row).unwrap();
+        }
+        for row in [
+            serde_json::json!({"id": "a", "custom:state": "ready", "custom:gone": "old"}),
+            serde_json::json!({"id": "b", "custom:state": 5, "custom:rank": "3"}),
+            serde_json::json!({"id": "c", "custom:state": "trashed row"}),
+        ] {
+            db.upsert_db_row(values, &row).unwrap();
+        }
+        db.soft_delete_db_row(values, "c").unwrap();
+        let columns = read_property_columns(&db);
+        let read: Vec<_> = columns
+            .iter()
+            .map(|(id, column)| (id.as_str(), column.kind, column.values.clone()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "rank",
+                    PropertyKind::Other,
+                    BTreeMap::from([("b".to_owned(), "3".to_owned())])
+                ),
+                (
+                    "state",
+                    PropertyKind::Text,
+                    BTreeMap::from([("a".to_owned(), "ready".to_owned())])
+                ),
+            ]
+        );
     }
 
     #[test]
