@@ -175,6 +175,12 @@ impl ToolbarLayout {
     }
 }
 
+/// The top edge of `chrome.edgeless_toolbar` in a viewport of this size. Popovers above the
+/// canvas stop there.
+pub(crate) fn edgeless_toolbar_top(viewport_width: f32, viewport_height: f32) -> f32 {
+    viewport_height - BAR_MARGIN - ToolbarLayout::for_viewport(viewport_width).height
+}
+
 fn active_pill_opacity(theme: PlaygroundTheme) -> f32 {
     if theme == PlaygroundTheme::Dark {
         0.22

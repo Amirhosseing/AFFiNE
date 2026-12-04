@@ -357,3 +357,382 @@ fn layout_cache_key_misses_new_rc_with_same_shape_and_duplicate_id_uses_first_ro
         });
     });
 }
+
+#[test]
+fn create_linked_doc_moves_whole_selected_blocks_after_the_title_dialog_and_undoes_in_one_step() {
+    use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
+    use y_octo::{TextAttributes, TextDeltaOp};
+
+    use super::OverlayEvent;
+    use crate::directory::EditorDocId;
+
+    fn children(snapshot: &PageSnapshot, id: &str) -> Vec<String> {
+        snapshot
+            .block(id)
+            .expect("block")
+            .children
+            .iter()
+            .map(|c| c.id.clone())
+            .collect()
+    }
+    fn texts(snapshot: &PageSnapshot) -> Vec<String> {
+        snapshot
+            .root
+            .iter()
+            .flat_map(|root| root.walk())
+            .filter_map(|block| match &block.content {
+                BlockContent::Paragraph { text, .. } => Some(text.plain.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn bold_runs(snapshot: &PageSnapshot) -> usize {
+        snapshot
+            .root
+            .iter()
+            .flat_map(|root| root.walk())
+            .filter_map(|block| match &block.content {
+                BlockContent::Paragraph { text, .. } => Some(text.delta.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|op| {
+                matches!(op, TextDeltaOp::Insert { format: Some(f), .. } if f.contains_key("bold"))
+            })
+            .count()
+    }
+
+    enum Pick {
+        Text(&'static str, u64, &'static str, u64),
+        Blocks(&'static [&'static str]),
+    }
+    // (selection, first block type, confirm, expected dialog text, title, moved text, kept ids)
+    let cases = [
+        (
+            Pick::Text("h", 0, "p", 3),
+            ParagraphType::H2,
+            true,
+            "Plan",
+            "Plan",
+            vec!["Plan", "ABCDEF"],
+            vec!["keep"],
+        ),
+        (
+            Pick::Text("p", 2, "p", 4),
+            ParagraphType::H2,
+            true,
+            "",
+            "Untitled",
+            vec!["ABCDEF"],
+            vec!["h", "keep"],
+        ),
+        (
+            Pick::Blocks(&["h", "p"]),
+            ParagraphType::Text,
+            true,
+            "",
+            "Untitled",
+            vec!["Plan", "ABCDEF"],
+            vec!["keep"],
+        ),
+        (
+            Pick::Blocks(&["h", "p"]),
+            ParagraphType::H1,
+            false,
+            "Plan",
+            "",
+            Vec::new(),
+            vec!["h", "p", "keep"],
+        ),
+    ];
+    for (pick, first_type, confirm, dialog, title, moved, kept) in cases {
+        with_view(Direction::Ltr, |app, window, headless_win| {
+            let mut doc = DocState::new("source", 93).expect("doc");
+            doc.workspace
+                .create_page("source", "Source", 1)
+                .expect("create page");
+            let page = doc.workspace.page_mut("source").expect("page");
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Source".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .expect("root");
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .expect("note");
+            for (id, kind, text) in [
+                ("h", first_type, "Plan"),
+                ("p", ParagraphType::Text, "ABCDEF"),
+                ("keep", ParagraphType::Text, "keep"),
+            ] {
+                page.add_block(
+                    id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: kind,
+                        text: text.into(),
+                    },
+                    Some("note"),
+                    None,
+                    3,
+                )
+                .expect("paragraph");
+            }
+            page.format_text(
+                "p",
+                "prop:text",
+                0,
+                2,
+                TextAttributes::from([("bold".to_string(), Any::True)]),
+                4,
+            )
+            .expect("bold");
+            app.update(|cx| {
+                window
+                    .update(cx, |view, w, cx| {
+                        view.set_document(doc, cx);
+                        match pick {
+                            Pick::Text(a, a_at, f, f_at) => view.change_selection(
+                                DocumentSelection {
+                                    anchor: DocPoint::new(a, a_at),
+                                    focus: DocPoint::new(f, f_at),
+                                },
+                                w,
+                                cx,
+                            ),
+                            Pick::Blocks(ids) => view.set_block_selection(
+                                ids.iter().map(|id| id.to_string()).collect(),
+                                false,
+                                w,
+                                cx,
+                            ),
+                        }
+                    })
+                    .expect("setup");
+            });
+            headless_win.request_frame();
+
+            app.update(|cx| {
+                window
+                    .update(cx, |view, w, cx| {
+                        view.run_create_linked_doc_from_selection(w, cx)
+                            .expect("open dialog");
+                        let shown = view
+                            .overlays
+                            .linked_doc_title_prompt()
+                            .map(|prompt| prompt.input.text());
+                        assert_eq!(shown.as_deref(), Some(dialog));
+                        let event = if confirm {
+                            OverlayEvent::BookmarkApply
+                        } else {
+                            OverlayEvent::CloseBookmarkPrompt
+                        };
+                        view.dispatch_overlay(event, w, cx);
+                        assert!(view.overlays.linked_doc_title_prompt().is_none());
+                        let source = view.page_snapshot().expect("source").clone();
+                        let after = children(&source, "note");
+                        if !confirm {
+                            assert_eq!(after, kept);
+                            assert_eq!(
+                                view.state.workspace.list_pages().map(|p| p.len()).ok(),
+                                Some(1)
+                            );
+                            return;
+                        }
+                        let rest: Vec<&str> = after
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|id| kept.contains(id))
+                            .collect();
+                        assert_eq!(rest, kept);
+                        assert_eq!(after.len(), kept.len() + 1);
+                        let page_id = after
+                            .iter()
+                            .find_map(|id| match source.block(id).map(|b| &b.content) {
+                                Some(BlockContent::EmbedLinkedDoc { page_id, .. }) => {
+                                    Some(page_id.clone())
+                                }
+                                _ => None,
+                            })
+                            .expect("card in place of the moved blocks");
+                        let seeded = view
+                            .doc_directory()
+                            .doc_snapshot(&EditorDocId::new(&page_id))
+                            .expect("seeded snapshot");
+                        assert_eq!(seeded.title(), title);
+                        assert_eq!(texts(&seeded), moved);
+                        assert_eq!(bold_runs(&seeded), 1);
+
+                        view.page_mut().expect("page").undo().expect("undo");
+                        view.refresh_document();
+                        let restored = view.page_snapshot().expect("restored");
+                        assert_eq!(children(restored, "note"), ["h", "p", "keep"]);
+                        assert_eq!(texts(restored), ["Plan", "ABCDEF", "keep"]);
+                        assert_eq!(bold_runs(restored), 1);
+                    })
+                    .expect("verify");
+            });
+        });
+    }
+}
+
+#[test]
+fn create_linked_doc_keeps_code_table_cell_and_reference_text_of_the_moved_blocks() {
+    use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
+    use y_octo::{AHashMap, TextAttributes, TextDeltaOp};
+
+    use super::OverlayEvent;
+    use crate::directory::EditorDocId;
+
+    fn contents(snapshot: &PageSnapshot) -> (String, Vec<String>, Vec<String>) {
+        let mut code = String::new();
+        let mut cells = Vec::new();
+        let mut references = Vec::new();
+        for block in snapshot.root.iter().flat_map(|root| root.walk()) {
+            match &block.content {
+                BlockContent::Code { text, .. } => code = text.clone(),
+                BlockContent::Table(table) => {
+                    cells.extend(table.cells.values().map(|cell| cell.text.plain.clone()))
+                }
+                BlockContent::Paragraph { text, .. } => {
+                    references.extend(text.delta.iter().filter_map(|op| match op {
+                        TextDeltaOp::Insert {
+                            format: Some(format),
+                            ..
+                        } => match format.get("reference") {
+                            Some(Any::Object(reference)) => match reference.get("pageId") {
+                                Some(Any::String(page_id)) => Some(page_id.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    }))
+                }
+                _ => {}
+            }
+        }
+        cells.sort();
+        (code, cells, references)
+    }
+
+    with_view(Direction::Ltr, |app, window, headless_win| {
+        let mut doc = DocState::new("source", 94).expect("doc");
+        doc.workspace
+            .create_page("source", "Source", 1)
+            .expect("create page");
+        let page = doc.workspace.page_mut("source").expect("page");
+        let blocks = [
+            (
+                "root",
+                BlockSpec::Page {
+                    title: "Source".into(),
+                },
+                None,
+            ),
+            ("note", BlockSpec::Note { xywh: None }, Some("root")),
+            (
+                "code",
+                BlockSpec::Code {
+                    text: "return 72".into(),
+                    language: Some("rust".into()),
+                    caption: String::new(),
+                },
+                Some("note"),
+            ),
+            (
+                "table",
+                BlockSpec::Table {
+                    rows: vec![
+                        vec!["Alpha".into(), "Beta".into()],
+                        vec!["7".into(), "9".into()],
+                    ],
+                },
+                Some("note"),
+            ),
+            (
+                "link",
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "see X".into(),
+                },
+                Some("note"),
+            ),
+        ];
+        for (id, spec, parent) in blocks {
+            page.add_block(id, spec, parent, None, 2).expect("block");
+        }
+        let mut reference = AHashMap::default();
+        reference.insert("type".to_string(), Any::String("LinkedPage".into()));
+        reference.insert("pageId".to_string(), Any::String("other".into()));
+        page.format_text(
+            "link",
+            "prop:text",
+            4,
+            1,
+            TextAttributes::from([("reference".to_string(), Any::Object(Box::new(reference)))]),
+            3,
+        )
+        .expect("reference");
+        let expected = (
+            "return 72".to_string(),
+            vec!["7", "9", "Alpha", "Beta"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            vec!["other".to_string()],
+        );
+        assert_eq!(
+            contents(&page.read_page_snapshot().expect("source")),
+            expected
+        );
+        app.update(|cx| {
+            window
+                .update(cx, |view, w, cx| {
+                    view.set_document(doc, cx);
+                    view.set_block_selection(
+                        vec!["code".into(), "table".into(), "link".into()],
+                        false,
+                        w,
+                        cx,
+                    );
+                })
+                .expect("setup");
+        });
+        headless_win.request_frame();
+        app.update(|cx| {
+            window
+                .update(cx, |view, w, cx| {
+                    view.run_create_linked_doc_from_selection(w, cx)
+                        .expect("open dialog");
+                    view.dispatch_overlay(OverlayEvent::BookmarkApply, w, cx);
+                    let source = view.page_snapshot().expect("source").clone();
+                    let page_id = source
+                        .block("note")
+                        .expect("note")
+                        .children
+                        .iter()
+                        .find_map(|block| match &block.content {
+                            BlockContent::EmbedLinkedDoc { page_id, .. } => Some(page_id.clone()),
+                            _ => None,
+                        })
+                        .expect("card in place of the moved blocks");
+                    let seeded = view
+                        .doc_directory()
+                        .doc_snapshot(&EditorDocId::new(&page_id))
+                        .expect("seeded snapshot");
+                    assert_eq!(contents(&seeded), expected);
+                })
+                .expect("verify");
+        });
+    });
+}

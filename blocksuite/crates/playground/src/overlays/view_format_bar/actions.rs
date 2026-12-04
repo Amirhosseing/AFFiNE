@@ -1,7 +1,7 @@
 //! `FormatToolbar` actions and trailing-canvas click handler.
 
+use super::{Any, BlockAlign, BlockMenuAction, BlockSpec, Context, DocPoint, DocResult};
 use super::{
-    Any, BlockAlign, BlockMenuAction, BlockSpec, Context, DocError, DocPoint, DocResult,
     DocumentSelection, EquationTarget, FlowKind, FormatMoreAction, OverlayEvent, PlaygroundView,
     SessionValue, TextAttributes, TextDeltaOp, TextInsert, Window, marks_in_range, slice_utf16,
     view_link_popup,
@@ -216,45 +216,6 @@ impl PlaygroundView {
             cx,
         );
         Ok(())
-    }
-
-    /// Create a linked document titled with the selected text and replace the selection with an
-    /// inline `@reference` (`LinkedPage`) chip in one atomic undo step.
-    pub(crate) fn run_create_linked_doc_from_selection(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> DocResult {
-        let Some(selection) = self.editor.selection.clone() else {
-            return Ok(());
-        };
-        if selection.empty() || selection.anchor.block_id != selection.focus.block_id {
-            return Ok(());
-        }
-        let block_id = selection.anchor.block_id.clone();
-        let from = selection.anchor.offset().min(selection.focus.offset());
-        let to = selection.anchor.offset().max(selection.focus.offset());
-        let title = self
-            .flow_layout()
-            .and_then(|layout| self.single_block_selected_text(&selection, &layout))
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Untitled".to_string());
-        let summary = self
-            .doc_directory_mut()
-            .create_linked_doc(&title, crate::directory::EditorDocMode::Page, None)
-            .map_err(|err| DocError::InvalidState(err.to_string()))?;
-        let now = self.now_ms(cx) as u64;
-        self.ensure_workspace_page_and_broadcast(&summary, now)
-            .map_err(|err| DocError::InvalidState(err.to_string()))?;
-        self.insert_inline_reference_chip(
-            &block_id,
-            from,
-            to - from,
-            summary.id.as_str(),
-            window,
-            cx,
-        )
     }
 
     /// Execute an action from the desktop format toolbar More menu.

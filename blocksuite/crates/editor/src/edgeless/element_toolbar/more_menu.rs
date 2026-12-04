@@ -3,12 +3,13 @@
 //! Copy / Duplicate / Reload / Info, and hover-only destructive red Delete).
 
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, canvas, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, ScrollEvent, SharedString,
+    canvas, div, prelude::*, px,
 };
 
 use crate::{
     block_flow::FlowRect,
+    edgeless::toolbar::edgeless_toolbar_top,
     overlays::{Placement, place_popover},
     theme::{IconPaint, Palette, PlaygroundTheme, TYPOGRAPHY},
 };
@@ -26,6 +27,13 @@ pub struct EdgelessMoreDocActions {
     pub split_view: bool,
     pub new_tab: bool,
     pub center_peek: bool,
+    /// One unlocked note is selected: `Turn into linked doc` moves it into a new document.
+    pub turn_into_linked_doc: bool,
+    /// The selection is not one note or one linked or synced document card: `Create linked doc`
+    /// moves it into a new Edgeless document.
+    pub create_linked_doc: bool,
+    /// How far the rows of a menu taller than its room are scrolled, in pixels.
+    pub scroll_y: f32,
 }
 
 const MENU_MIN_W: f32 = 220.0;
@@ -33,6 +41,8 @@ const ROW_H: f32 = 30.0;
 const MENU_PAD: f32 = 6.0;
 const ROW_GAP: f32 = 2.0;
 const SEP_H: f32 = 9.0;
+const MENU_GAP: f32 = 8.0;
+const MENU_EDGE: f32 = 10.0;
 
 #[cfg(target_os = "macos")]
 const COPY_SHORTCUT: &str = "⌘C";
@@ -186,6 +196,54 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         },
     ]);
 
+    if docs.can_open {
+        use EdgelessDocOpenMode::{ActiveView, CenterPeek, NewTab, SplitView};
+
+        sections.push(
+            [
+                (
+                    true,
+                    "open_this_doc",
+                    "Open this doc",
+                    "ExpandFullIcon",
+                    ActiveView,
+                ),
+                (
+                    docs.split_view,
+                    "open_split_view",
+                    "Open in split view",
+                    "SplitViewIcon",
+                    SplitView,
+                ),
+                (
+                    docs.new_tab,
+                    "open_new_tab",
+                    "Open in new tab",
+                    "OpenInNewIcon",
+                    NewTab,
+                ),
+                (
+                    docs.center_peek,
+                    "open_center_peek",
+                    "Open in center peek",
+                    "CenterPeekIcon",
+                    CenterPeek,
+                ),
+            ]
+            .into_iter()
+            .filter(|(show, ..)| *show)
+            .map(|(_, id, label, icon, mode)| MoreMenuItem {
+                id,
+                label,
+                icon,
+                shortcut: None,
+                action: EdgelessElementAction::OpenLinkedDoc(mode),
+                destructive: false,
+            })
+            .collect(),
+        );
+    }
+
     let mut clip_section = vec![
         MoreMenuItem {
             id: "copy",
@@ -250,52 +308,33 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
     }
     sections.push(clip_section);
 
-    if docs.can_open {
-        use EdgelessDocOpenMode::{ActiveView, CenterPeek, NewTab, SplitView};
-
-        sections.push(
-            [
-                (
-                    true,
-                    "open_this_doc",
-                    "Open this doc",
-                    "ExpandFullIcon",
-                    ActiveView,
-                ),
-                (
-                    docs.split_view,
-                    "open_split_view",
-                    "Open in split view",
-                    "SplitViewIcon",
-                    SplitView,
-                ),
-                (
-                    docs.new_tab,
-                    "open_new_tab",
-                    "Open in new tab",
-                    "OpenInNewIcon",
-                    NewTab,
-                ),
-                (
-                    docs.center_peek,
-                    "open_center_peek",
-                    "Open in center peek",
-                    "CenterPeekIcon",
-                    CenterPeek,
-                ),
-            ]
-            .into_iter()
-            .filter(|(show, ..)| *show)
-            .map(|(_, id, label, icon, mode)| MoreMenuItem {
-                id,
-                label,
-                icon,
-                shortcut: None,
-                action: EdgelessElementAction::OpenLinkedDoc(mode),
-                destructive: false,
-            })
-            .collect(),
-        );
+    let conversions: Vec<MoreMenuItem> = [
+        (
+            docs.turn_into_linked_doc,
+            "turn_into_linked_doc",
+            "Turn into linked doc",
+            EdgelessElementAction::TurnIntoLinkedDoc,
+        ),
+        (
+            docs.create_linked_doc,
+            "create_linked_doc",
+            "Create linked doc",
+            EdgelessElementAction::CreateLinkedDoc,
+        ),
+    ]
+    .into_iter()
+    .filter(|(show, ..)| *show)
+    .map(|(_, id, label, action)| MoreMenuItem {
+        id,
+        label,
+        icon: "LinkedPageIcon",
+        shortcut: None,
+        action,
+        destructive: false,
+    })
+    .collect();
+    if !conversions.is_empty() {
+        sections.push(conversions);
     }
 
     sections.push(vec![MoreMenuItem {
@@ -315,19 +354,51 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
         + 2.0 * MENU_PAD
         + 1.0;
 
-    let max_height = (viewport_height - 16.0).max(ROW_H);
-    let scroll = menu_h > max_height;
+    // The menu scrolls inside the larger free side of its button, so it never covers the toolbar
+    // or the creation toolbar at the bottom of the canvas.
+    let bottom = edgeless_toolbar_top(viewport_width, viewport_height);
+    let room_below = bottom - trigger_rect.bottom() - MENU_GAP - MENU_EDGE;
+    let room_above = trigger_rect.y - MENU_GAP - MENU_EDGE;
+    let max_height = room_below.max(room_above).max(ROW_H);
+    let max_scroll = (menu_h - max_height).max(0.0);
+    let scroll_y = docs.scroll_y.clamp(0.0, max_scroll);
     let menu_h = menu_h.min(max_height);
-    let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
+    let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, bottom);
     let placed = place_popover(
         trigger_rect,
         (MENU_MIN_W, menu_h),
         vp_rect,
         Placement::BelowStart,
-        8.0,
-        10.0,
+        MENU_GAP,
+        MENU_EDGE,
     );
 
+    // The rows move inside the clipped frame. The wheel over them sets the scroll offset of
+    // the host before the frame stops the event from panning the canvas.
+    let mut list = div()
+        .id("el-tb-more-menu-list")
+        .absolute()
+        .left(px(0.0))
+        .top(px(-scroll_y))
+        .w_full()
+        .p(px(MENU_PAD))
+        .flex()
+        .flex_col()
+        .gap(px(ROW_GAP));
+    if max_scroll > 0.0 {
+        list = list.on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+            cx.stop_propagation();
+            let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+            let next = (scroll_y - dy).clamp(0.0, max_scroll);
+            if next != scroll_y {
+                this.edgeless_element_action(
+                    EdgelessElementAction::ScrollMoreMenu(next),
+                    window,
+                    cx,
+                );
+            }
+        }));
+    }
     let mut menu = isolate_floating_chrome(
         div()
             .absolute()
@@ -335,20 +406,14 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             .top(px(placed.rect.y))
             .w(px(MENU_MIN_W))
             .h(px(menu_h))
-            .p(px(MENU_PAD))
             .rounded(px(8.0))
             .bg(panel_bg)
             .border(px(0.5))
             .border_color(border_col)
-            .flex()
-            .flex_col()
-            .gap(px(ROW_GAP)),
+            .overflow_hidden()
+            .occlude(),
     )
     .id("el-tb-more-menu")
-    .when(scroll, |mut menu| {
-        menu.style().overflow.y = Some(ui::Overflow::Scroll);
-        menu
-    })
     .snapshot(
         "chrome.edgeless_element_toolbar.more_menu",
         Some(EDGELESS_VIEWPORT_ID),
@@ -356,7 +421,7 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
 
     for (sec_idx, section) in sections.into_iter().enumerate() {
         if sec_idx > 0 {
-            menu = menu.child(menu_separator(border_col));
+            list = list.child(menu_separator(border_col));
         }
         for item in section {
             let icon_col = palette.icon;
@@ -421,10 +486,11 @@ pub(super) fn build_more_menu<V: EdgelessElementToolbarHost>(
             } else if enabled {
                 row = row.hover(move |s| s.bg(hover_bg));
             }
-            menu = menu.child(row);
+            list = list.child(row);
         }
     }
 
+    menu = menu.child(list);
     if !shadows.is_empty() {
         menu = menu.shadow(shadows.into());
     }

@@ -3,12 +3,11 @@
 
 mod actions;
 mod convert;
+mod linked_doc;
 #[cfg(test)]
 mod tests;
 
-use blocksuite_playground_doc::{
-    DocError, DocResult, read::TextAlign as BlockAlign, schema::BlockSpec,
-};
+use blocksuite_playground_doc::{DocResult, read::TextAlign as BlockAlign, schema::BlockSpec};
 use ui::{Context, Window};
 use y_octo::{Any, SessionValue, TextAttributes, TextDeltaOp, TextInsert};
 
@@ -20,7 +19,8 @@ use crate::{
 
 use super::{
     BlockFormatCache, BlockMenuAction, EquationTarget, FormatCache, FormatMoreAction,
-    LayoutCacheKey, MarkState, OverlayEvent, SelectionFormat, marks_in_range, view_link_popup,
+    LayoutCacheKey, LinkedDocSource, MarkState, OverlayEvent, SelectionFormat, marks_in_range,
+    view_link_popup,
 };
 
 fn slice_utf16(text: &str, start: usize, end: usize) -> String {

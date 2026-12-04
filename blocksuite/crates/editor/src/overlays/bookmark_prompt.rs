@@ -53,6 +53,10 @@ pub enum BookmarkPromptKind {
         page_id: String,
         initial: String,
     },
+    /// Title of the new document that `Create linked doc` moves `source` into.
+    LinkedDocTitle {
+        source: LinkedDocSource,
+    },
 }
 
 /// Floating single-line prompt for `Bookmark`/`Embed` URL insertion and `@reference` alias editing.
@@ -176,7 +180,7 @@ impl Overlays {
         );
     }
 
-    fn open_single_line_prompt(
+    pub(super) fn open_single_line_prompt(
         &mut self,
         block_id: String,
         kind: BookmarkPromptKind,
@@ -281,6 +285,17 @@ impl Overlays {
                     });
                 }
             }
+            BookmarkPromptKind::LinkedDocTitle { source } => {
+                let title = raw.trim();
+                effects.edits.push(DocEdit::CreateLinkedDoc {
+                    source: source.clone(),
+                    title: if title.is_empty() {
+                        UNTITLED_DOC_TITLE.to_owned()
+                    } else {
+                        title.to_owned()
+                    },
+                });
+            }
             BookmarkPromptKind::ReferenceAlias {
                 utf16_offset,
                 page_id,
@@ -311,6 +326,13 @@ impl Overlays {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Option<AnyElement> {
+        if self
+            .bookmark
+            .as_ref()
+            .is_some_and(|prompt| matches!(prompt.kind, BookmarkPromptKind::LinkedDocTitle { .. }))
+        {
+            return self.render_linked_doc_title_prompt(scene, palette, now_ms, window, cx);
+        }
         let prompt = self.bookmark.as_mut()?;
         prompt.rect = None;
         let progress = prompt.presence.progress(now_ms);
@@ -363,7 +385,9 @@ impl Overlays {
 
         let shown: ui::SharedString = prompt.input.text().into();
         let (placeholder, snap_root, snap_input, snap_apply, snap_cancel) = match &prompt.kind {
-            BookmarkPromptKind::BookmarkUrl { .. } | BookmarkPromptKind::BookmarkEdit { .. } => (
+            BookmarkPromptKind::BookmarkUrl { .. }
+            | BookmarkPromptKind::BookmarkEdit { .. }
+            | BookmarkPromptKind::LinkedDocTitle { .. } => (
                 BOOKMARK_LINK_PLACEHOLDER,
                 "overlay.bookmark_prompt",
                 "overlay.bookmark_prompt.input",

@@ -231,6 +231,11 @@ impl WorkspaceDirectory {
         self.db.drain_pending_updates()
     }
 
+    /// Queue `update` with the pending updates of the workspace database.
+    pub fn enqueue_pending_update(&mut self, update: PendingDocUpdate) {
+        self.db.enqueue_pending_update(update);
+    }
+
     /// Query workspace documents with Unicode case-insensitive filtering and cursor pagination.
     pub fn query_docs(
         &self,

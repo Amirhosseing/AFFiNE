@@ -197,6 +197,18 @@ pub trait WorkspaceDocDirectory {
         intent_id: Option<&str>,
     ) -> Result<EditorDocSummary, DirectoryError>;
 
+    /// Stores `update_v1`, the complete Yjs V1 state of the document `id` that
+    /// [`Self::create_linked_doc`] returned in the same editor update, as the initial content of
+    /// that document. Hosts persist it with the document so that a reload or a cold start opens
+    /// the same blocks. Hosts that keep no document content accept it without effect.
+    fn seed_created_doc(
+        &mut self,
+        _id: &EditorDocId,
+        _update_v1: Vec<u8>,
+    ) -> Result<(), DirectoryError> {
+        Ok(())
+    }
+
     /// Returns `true` if `intent_id` is already registered in the directory (linked or pending).
     fn has_create_intent(&self, intent_id: &str) -> bool;
 
@@ -668,6 +680,25 @@ impl WorkspaceDocDirectory for InMemoryDocDirectory {
         Ok(summary)
     }
 
+    fn seed_created_doc(
+        &mut self,
+        id: &EditorDocId,
+        update_v1: Vec<u8>,
+    ) -> Result<(), DirectoryError> {
+        if !self.docs.contains_key(id) {
+            return Err(DirectoryError::NotFound(id.clone()));
+        }
+        let mut page = blocksuite_playground_doc::session::PageDocSession::new(id.as_str(), 1)
+            .map_err(|err| DirectoryError::Other(err.to_string()))?;
+        page.apply_remote_update_v1(&update_v1)
+            .map_err(|err| DirectoryError::Other(err.to_string()))?;
+        let snapshot = page
+            .read_page_snapshot()
+            .map_err(|err| DirectoryError::Other(err.to_string()))?;
+        self.snapshots.insert(id.clone(), Arc::new(snapshot));
+        Ok(())
+    }
+
     fn has_create_intent(&self, intent_id: &str) -> bool {
         self.intents.contains_key(intent_id)
     }
@@ -1122,5 +1153,50 @@ mod tests {
             )
             .expect_err("deleted doc after mark_doc_root_registered must not revive");
         assert_eq!(err, DirectoryError::NotFound(immediate.id));
+    }
+
+    #[test]
+    fn seeded_created_doc_exposes_its_blocks_as_a_snapshot() {
+        use blocksuite_playground_doc::{
+            schema::{BlockSpec, ParagraphType},
+            session::PageDocSession,
+        };
+
+        let mut dir = InMemoryDocDirectory::new();
+        let created = dir
+            .create_linked_doc("Moved", EditorDocMode::Page, None)
+            .expect("create");
+        let mut page = PageDocSession::new(created.id.as_str(), 7).expect("page");
+        page.add_block(
+            "seed-root",
+            BlockSpec::Page {
+                title: "Moved".into(),
+            },
+            None,
+            None,
+            0,
+        )
+        .expect("root");
+        page.add_block(
+            "seed-p",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: "Body".into(),
+            },
+            Some("seed-root"),
+            None,
+            1,
+        )
+        .expect("paragraph");
+        let update = page.encode_update_v1().expect("update");
+
+        let missing = EditorDocId::new("doc:absent");
+        assert_eq!(
+            dir.seed_created_doc(&missing, update.clone()),
+            Err(DirectoryError::NotFound(missing))
+        );
+        dir.seed_created_doc(&created.id, update).expect("seed");
+        let snapshot = dir.doc_snapshot(&created.id).expect("snapshot");
+        assert!(snapshot.block("seed-p").is_some());
     }
 }

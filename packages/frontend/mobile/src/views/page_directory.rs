@@ -1,9 +1,14 @@
 //! Live [`WorkspaceDocDirectory`] adapter injected into the mobile shell's embedded
 //! `PlaygroundView` for `@` mention search, navigation, and inline linked-doc creation.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use affine_client::Origin;
+use affine_store::workspace_db::derive_page_id_for_op;
 use playground::directory::{
     DirectoryError, DocQueryPage, DocQueryRequest, EditorDocId, EditorDocMode, EditorDocPreview,
     EditorDocSummary, MatchedDocSummary, WorkspaceDocDirectory, match_exact_substring_utf16,
@@ -15,7 +20,12 @@ use crate::state::{MobileAppState, MobileDocRecord};
 #[derive(Clone, Debug)]
 pub(super) enum EditorShellEvent {
     OpenDoc(String),
-    CreateDoc { id: String, title: String },
+    CreateDoc {
+        id: String,
+        title: String,
+        mode: EditorDocMode,
+        update_v1: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Default)]
@@ -23,7 +33,11 @@ pub(super) struct MobileDirShared {
     docs: Vec<EditorDocSummary>,
     previews: HashMap<String, EditorDocPreview>,
     create_intents: HashMap<String, (EditorDocSummary, bool)>,
-    next_seq: u64,
+    /// Workspace of the snapshot, which scopes the IDs of new documents.
+    workspace_id: String,
+    /// IDs of every document of the workspace, trashed ones included, and of the documents
+    /// this directory created. A new document never takes one of them.
+    reserved_ids: HashSet<String>,
     pub(super) pending_events: Vec<EditorShellEvent>,
 }
 
@@ -101,13 +115,28 @@ impl WorkspaceDocDirectory for MobileShellDocDirectory {
         {
             return Ok(existing.clone());
         }
-        shared.next_seq += 1;
-        let id = format!("doc-linked-{}", shared.next_seq);
+        // Like the desktop directory, the ID derives from the intent, or from a random one, in
+        // the scope of the workspace, so that offline replicas do not collide.
+        let mut intent = intent_id
+            .filter(|intent| !intent.is_empty())
+            .map(str::to_owned);
+        let id = loop {
+            let op = match intent.take() {
+                Some(intent) => intent,
+                None => blocksuite_playground_doc::try_random_client_id()
+                    .map(|n| format!("linked-{n}"))
+                    .map_err(|err| DirectoryError::Other(err.to_string()))?,
+            };
+            let candidate = derive_page_id_for_op(&shared.workspace_id, &op);
+            if shared.reserved_ids.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
         let summary = EditorDocSummary {
             id: EditorDocId::new(id.clone()),
             title: title.to_string(),
             mode,
-            updated_at_ms: 1_764_002_000 + (shared.next_seq as i64),
+            updated_at_ms: 1_764_002_000,
         };
         shared.docs.push(summary.clone());
         if let Some(intent) = intent_id {
@@ -118,8 +147,34 @@ impl WorkspaceDocDirectory for MobileShellDocDirectory {
         shared.pending_events.push(EditorShellEvent::CreateDoc {
             id,
             title: title.to_string(),
+            mode,
+            update_v1: None,
         });
         Ok(summary)
+    }
+
+    fn seed_created_doc(
+        &mut self,
+        id: &EditorDocId,
+        update_v1: Vec<u8>,
+    ) -> Result<(), DirectoryError> {
+        let mut shared = self.shared.borrow_mut();
+        let seed = shared
+            .pending_events
+            .iter_mut()
+            .find_map(|event| match event {
+                EditorShellEvent::CreateDoc {
+                    id: created,
+                    update_v1,
+                    ..
+                } if created == id.as_str() => Some(update_v1),
+                _ => None,
+            });
+        let Some(seed) = seed else {
+            return Err(DirectoryError::NotFound(id.clone()));
+        };
+        *seed = Some(update_v1);
+        Ok(())
     }
 
     fn has_create_intent(&self, intent_id: &str) -> bool {
@@ -180,6 +235,10 @@ pub(super) fn sync_directory_snapshot(
     let locale = state.locale();
     let ws = state.active_workspace();
     let mut directory = shared.borrow_mut();
+    if directory.workspace_id != ws.summary.id {
+        directory.workspace_id = ws.summary.id.clone();
+        directory.reserved_ids.clear();
+    }
     if let Some(changed) = since.and_then(|(docs, bulk)| ws.doc_changes_since(docs, bulk)) {
         let changed: Vec<&str> = changed.collect();
         let in_place = changed.iter().all(|id| {
@@ -187,6 +246,8 @@ pub(super) fn sync_directory_snapshot(
             ws.doc(id).is_some_and(|d| !d.trashed) == listed
         });
         if in_place {
+            let ids = changed.iter().map(|id| (*id).to_owned());
+            directory.reserved_ids.extend(ids);
             let active = changed
                 .into_iter()
                 .filter_map(|id| ws.doc(id))
@@ -203,6 +264,8 @@ pub(super) fn sync_directory_snapshot(
     }
     directory.docs.clear();
     directory.previews.clear();
+    let ids = ws.docs().iter().map(|doc| doc.id.clone());
+    directory.reserved_ids.extend(ids);
     for doc in ws.docs().iter().filter(|d| !d.trashed) {
         let (summary, preview) = directory_entry(doc, locale);
         directory.docs.push(summary);
@@ -222,7 +285,12 @@ pub(super) fn drain_editor_events(
     };
     for ev in events {
         match ev {
-            EditorShellEvent::CreateDoc { id, title } => {
+            EditorShellEvent::CreateDoc {
+                id,
+                title,
+                mode,
+                update_v1,
+            } => {
                 let ws = state.active_workspace_mut();
                 if ws.doc(&id).is_none() {
                     ws.docs_mut().push(MobileDocRecord {
@@ -234,12 +302,18 @@ pub(super) fn drain_editor_events(
                         is_favorite: false,
                         trashed: false,
                         journal_date: None,
-                        primary_mode: crate::state::DocMode::Page,
+                        primary_mode: match mode {
+                            EditorDocMode::Page => crate::state::DocMode::Page,
+                            EditorDocMode::Edgeless => crate::state::DocMode::Edgeless,
+                        },
                         clock: 1,
                         outgoing_edges: Vec::new(),
                         blocks: Vec::new(),
                     });
                     ws.summary.doc_count = ws.active_doc_count();
+                    if let Some(update_v1) = update_v1 {
+                        ws.set_doc_crdt_update(&id, update_v1);
+                    }
                 }
             }
             EditorShellEvent::OpenDoc(target_id) => {
@@ -299,5 +373,68 @@ mod tests {
                 .filter(|d| !d.trashed)
                 .map(|d| d.id.as_str()))
         );
+    }
+
+    #[test]
+    fn seeded_linked_doc_lands_in_the_crdt_cache_with_its_mode() {
+        use playground::directory::{
+            DirectoryError, EditorDocId, EditorDocMode, WorkspaceDocDirectory,
+        };
+
+        use super::{MobileShellDocDirectory, drain_editor_events};
+
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-12-04");
+        let shared = Rc::new(RefCell::new(MobileDirShared::default()));
+        let mut directory = MobileShellDocDirectory::new(shared.clone());
+        let created = directory
+            .create_linked_doc("Board", EditorDocMode::Edgeless, None)
+            .expect("create");
+        let missing = EditorDocId::new("absent");
+        assert_eq!(
+            directory.seed_created_doc(&missing, vec![1]),
+            Err(DirectoryError::NotFound(missing))
+        );
+        directory
+            .seed_created_doc(&created.id, vec![7, 7])
+            .expect("seed");
+        drain_editor_events(&mut state, &shared, 2.0);
+        let ws = state.active_workspace();
+        let doc = ws.doc(created.id.as_str()).expect("doc");
+        assert_eq!(doc.primary_mode, crate::state::DocMode::Edgeless);
+        assert_eq!(
+            ws.doc_crdt_updates().get(created.id.as_str()),
+            Some(&vec![7, 7])
+        );
+    }
+
+    #[test]
+    fn rebuilt_directory_never_reuses_the_id_of_a_trashed_linked_doc() {
+        use playground::directory::{EditorDocMode, WorkspaceDocDirectory};
+
+        use super::{MobileShellDocDirectory, drain_editor_events};
+
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-12-04");
+        let mut ids = Vec::new();
+        for (title, seed) in [("First", vec![1]), ("Second", vec![2])] {
+            let shared = Rc::new(RefCell::new(MobileDirShared::default()));
+            sync_directory_snapshot(&state, &shared, None);
+            let mut directory = MobileShellDocDirectory::new(shared.clone());
+            let created = directory
+                .create_linked_doc(title, EditorDocMode::Page, None)
+                .expect("create");
+            directory.seed_created_doc(&created.id, seed).expect("seed");
+            drain_editor_events(&mut state, &shared, 3.0);
+            let id = created.id.as_str().to_owned();
+            if let Some(doc) = state.active_workspace_mut().doc_mut(&id) {
+                doc.trashed = true;
+            }
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+        let ws = state.active_workspace();
+        for (id, title, seed) in [(&ids[0], "First", vec![1]), (&ids[1], "Second", vec![2])] {
+            assert_eq!(ws.doc(id).map(|doc| doc.title.as_str()), Some(title));
+            assert_eq!(ws.doc_crdt_updates().get(id.as_str()), Some(&seed));
+        }
     }
 }

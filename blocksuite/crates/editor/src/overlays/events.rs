@@ -8,7 +8,7 @@ use super::{
     BookmarkToolbarAction, CalloutAction, CodeMoreActionKind, ContextMenuAction,
     EmbedToolbarAction, EquationTarget, FormatAction, FormatMoreAction, HighlightColor,
     ImageResizeSide, ImageToolbarAction, KeyboardToolbarAction, LinkEditField, LinkPopupAction,
-    PdfViewerEvent, SlashCommand, SlashEmbedKind, ToolbarTooltip,
+    LinkedDocSource, PdfViewerEvent, SlashCommand, SlashEmbedKind, ToolbarTooltip,
 };
 
 /// A document edit an overlay asks the view for. The view carries each out through the
@@ -59,8 +59,13 @@ pub enum DocEdit {
     },
     /// Convert the current text selection into an inline LaTeX equation and open `EquationEditor`.
     InlineEquationFromSelection,
-    /// Create a linked document from the current text selection and replace it with an `@reference`.
+    /// Ask for the title of a new linked document for the selected blocks.
     CreateLinkedDocFromSelection,
+    /// Move `source` into a new linked document titled `title` and put a card in its place.
+    CreateLinkedDoc {
+        source: LinkedDocSource,
+        title: String,
+    },
     /// Create a simple `affine:table` block from the current selection.
     CreateTableFromSelection,
     /// Execute a command from the desktop formatting toolbar's `More (...)` dropdown.

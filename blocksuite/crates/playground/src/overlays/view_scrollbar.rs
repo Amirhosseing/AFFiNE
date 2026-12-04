@@ -316,7 +316,8 @@ impl PlaygroundView {
                 out
             }
         } else if self.mode == PlaygroundMode::Edgeless
-            && self.overlays.image_lightbox().is_some()
+            && (self.overlays.image_lightbox().is_some()
+                || self.overlays.linked_doc_title_prompt_painted())
             && let Some(snapshot) = self.snapshot.clone()
         {
             let empty_layout = crate::block_flow::FlowLayout {
@@ -337,6 +338,10 @@ impl PlaygroundView {
             self.overlays
                 .render_lightbox(&scene, &self.images, palette, now_ms, cx)
                 .into_iter()
+                .chain(
+                    self.overlays
+                        .render_linked_doc_title_prompt(&scene, palette, now_ms, window, cx),
+                )
                 .collect()
         } else {
             Vec::new()

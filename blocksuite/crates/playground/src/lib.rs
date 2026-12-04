@@ -220,6 +220,8 @@ pub struct PlaygroundView {
     pub(crate) edgeless_presentation: edgeless::Presentation,
     pub(crate) edgeless_camera_transition: Option<edgeless::CameraTransition>,
     pub(crate) edgeless_shape_picker_presence: Option<edgeless::ShapePickerPresence>,
+    /// Scroll offset of the Edgeless element toolbar `More` menu rows.
+    pub(crate) edgeless_more_menu_scroll: f32,
     pub(crate) edgeless_element_color_picker:
         Option<(edgeless::ElementColorSlot, BTreeSet<String>)>,
     pub(crate) mindmap_drags: Vec<MindmapDrag>,
@@ -408,6 +410,7 @@ impl PlaygroundView {
             edgeless_presentation: edgeless::Presentation::default(),
             edgeless_camera_transition: None,
             edgeless_shape_picker_presence: None,
+            edgeless_more_menu_scroll: 0.0,
             edgeless_element_color_picker: None,
             mindmap_drags: Vec::new(),
             pointer_kind: options.pointer_kind,

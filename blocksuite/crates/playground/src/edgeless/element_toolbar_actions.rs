@@ -660,6 +660,16 @@ impl PlaygroundView {
                 cx.notify();
                 true
             }
+            EdgelessElementAction::TurnIntoLinkedDoc | EdgelessElementAction::CreateLinkedDoc => {
+                self.dismiss_edgeless_element_popovers();
+                if *action == EdgelessElementAction::TurnIntoLinkedDoc {
+                    self.edgeless_turn_note_into_linked_doc(cx);
+                } else {
+                    self.edgeless_create_linked_doc_from_selection(cx);
+                }
+                cx.notify();
+                true
+            }
             EdgelessElementAction::SetFontSize(_)
             | EdgelessElementAction::SetFontFamily(_)
             | EdgelessElementAction::SetFontWeight(_)
@@ -701,54 +711,6 @@ impl PlaygroundView {
                 true
             }
             _ => false,
-        }
-    }
-
-    pub(super) fn edgeless_linked_doc_target<'a>(
-        &self,
-        snapshot: &'a PageSnapshot,
-    ) -> Option<(&'a str, Option<&'a serde_json::Value>)> {
-        let node = snapshot.block(&self.edgeless.authoring.single_selected()?.id)?;
-        match &node.content {
-            BlockContent::EmbedLinkedDoc { page_id, .. }
-            | BlockContent::EmbedSyncedDoc { page_id, .. }
-                if !page_id.is_empty() =>
-            {
-                Some((page_id, node.props.get("prop:params")))
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn edgeless_more_doc_actions(
-        &self,
-        snapshot: &PageSnapshot,
-        window: &ui::Window,
-    ) -> super::EdgelessMoreDocActions {
-        use crate::block_flow::FlowLayout;
-
-        let Some((page_id, _)) = self.edgeless_linked_doc_target(snapshot) else {
-            return super::EdgelessMoreDocActions::default();
-        };
-        let layout = FlowLayout {
-            blocks: Vec::new(),
-            width: 0.0,
-            height: 0.0,
-            direction: ui::Direction::Ltr,
-            stats: Default::default(),
-        };
-        let collapsed = Default::default();
-        let mut scene = self.overlay_scene(snapshot, &layout, ui::Direction::Ltr, None, &collapsed);
-        let width = f32::from(window.viewport_size().width);
-        scene.pane_origin.x = ui::px(0.0);
-        scene.window.0 = width;
-        let (new_tab, split_view, center_peek) = self.overlays.open_doc_destinations(&scene);
-        super::EdgelessMoreDocActions {
-            can_open: true,
-            same_doc: self.active_doc_id() == Some(page_id),
-            split_view: split_view && width >= 640.0,
-            new_tab,
-            center_peek,
         }
     }
 

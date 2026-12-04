@@ -82,6 +82,15 @@ impl EdgelessElementToolbarHost for PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match action {
+            EdgelessElementAction::ScrollMoreMenu(offset) => {
+                self.edgeless_more_menu_scroll = offset;
+                cx.notify();
+                return;
+            }
+            EdgelessElementAction::ToggleSubMenu(_) => self.edgeless_more_menu_scroll = 0.0,
+            _ => {}
+        }
         if !matches!(action, EdgelessElementAction::MediaCaption) && self.caption_editor.is_some() {
             self.finish_inline_targets(
                 crate::overlays::InlineTargetEnd::CommitPreedit,

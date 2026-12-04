@@ -14,9 +14,59 @@ use y_octo::{Any, SessionValue};
 use crate::PlaygroundView;
 
 use super::{
-    EdgelessTool, SpatialItemInfo, SpatialItemKind, commands::min_spatial_index, max_spatial_index,
-    mindmap_ops::plan_mindmap_deletes, next_index_after, next_spatial_index, prev_index_before,
+    EdgelessTool, SpatialItemInfo, SpatialItemKind,
+    commands::min_spatial_index,
+    max_spatial_index,
+    mindmap_ops::{MindmapDeletePlan, plan_mindmap_deletes},
+    next_index_after, next_spatial_index, prev_index_before,
 };
+
+/// Blocks and surface elements that one Edgeless delete removes in one undo step.
+pub(super) struct EdgelessDeletePlan {
+    block_ids: Vec<String>,
+    surface_elements: Vec<(String, String)>,
+    protected_note_id: Option<String>,
+    mindmaps: MindmapDeletePlan,
+}
+
+impl EdgelessDeletePlan {
+    /// Delete the planned items. Inside a `structural_edit` this joins the enclosing undo step.
+    pub(super) fn apply(
+        &self,
+        page: &mut PageDocSession,
+        now_ms: u64,
+    ) -> DocResult<
+        Option<y_octo::SessionCommit<blocksuite_playground_doc::session::SelectionSnapshot>>,
+    > {
+        let blocks: Vec<&str> = self.block_ids.iter().map(String::as_str).collect();
+        let elements: Vec<(&str, &str)> = self
+            .surface_elements
+            .iter()
+            .map(|(s, e)| (s.as_str(), e.as_str()))
+            .collect();
+        if blocks.is_empty() && elements.is_empty() {
+            return Ok(None);
+        }
+        let protected: Vec<&str> = self.protected_note_id.iter().map(String::as_str).collect();
+        page.delete_blocks_and_elements_with_mindmap_updates(
+            &blocks,
+            &elements,
+            &protected,
+            &self.mindmaps.mindmap_removals,
+            &self.mindmaps.relayout_xywh,
+            now_ms,
+        )
+    }
+
+    /// Every block and surface element ID that the plan removes.
+    pub(super) fn removed_ids(&self) -> BTreeSet<String> {
+        self.block_ids
+            .iter()
+            .chain(self.surface_elements.iter().map(|(_, eid)| eid))
+            .cloned()
+            .collect()
+    }
+}
 
 /// Compute the next JS-compatible Group title (`"Group 1"`, `"Group 2"`, ...) matching
 /// BlockSuite `gfx/group/src/command/group-api.ts` (`Group ${groups.length + 1}`).
@@ -272,6 +322,33 @@ impl PlaygroundView {
         let Some(snapshot) = self.snapshot.clone() else {
             return;
         };
+        let plan = self.edgeless_delete_plan(&snapshot, targets, true);
+        let now_ms = self.now_ms(cx) as u64;
+        let commit = self
+            .page_mut()
+            .ok()
+            .and_then(|page| plan.apply(page, now_ms).ok().flatten());
+        let removed_all = plan.removed_ids();
+        self.edgeless
+            .authoring
+            .selection
+            .retain(|id| !removed_all.contains(id));
+        self.dismiss_edgeless_element_popovers();
+        if let Some(commit) = commit {
+            self.did_edgeless_doc_commit(commit, cx);
+        }
+        cx.notify();
+    }
+
+    /// Plan the deletion of `targets` with their frame and group members: locked items and the
+    /// root stay, the last page-visible note stays when `protect_last_note` is set, and mind map
+    /// nodes take their subtrees along.
+    pub(super) fn edgeless_delete_plan(
+        &self,
+        snapshot: &PageSnapshot,
+        targets: &BTreeSet<String>,
+        protect_last_note: bool,
+    ) -> EdgelessDeletePlan {
         let root_id = snapshot.root.as_ref().map(|r| r.id.clone());
         let page_visible_notes: Vec<String> = snapshot
             .root
@@ -296,7 +373,8 @@ impl PlaygroundView {
             .collect();
 
         let mut protected_note_id: Option<String> = None;
-        if !page_visible_notes.is_empty()
+        if protect_last_note
+            && !page_visible_notes.is_empty()
             && page_visible_notes
                 .iter()
                 .all(|nid| expanded_ids.contains(nid))
@@ -328,50 +406,21 @@ impl PlaygroundView {
             .iter()
             .map(|(_, eid)| eid.clone())
             .collect();
-        let mm_plan = plan_mindmap_deletes(&snapshot, &deleting_surface_ids);
-        if !mm_plan.refused_surface_elements.is_empty() {
-            surface_elements.retain(|(_, eid)| !mm_plan.refused_surface_elements.contains(eid));
+        let mindmaps = plan_mindmap_deletes(snapshot, &deleting_surface_ids);
+        if !mindmaps.refused_surface_elements.is_empty() {
+            surface_elements.retain(|(_, eid)| !mindmaps.refused_surface_elements.contains(eid));
         }
-        for extra in mm_plan.extra_surface_elements {
-            if !surface_elements.contains(&extra) {
-                surface_elements.push(extra);
+        for extra in &mindmaps.extra_surface_elements {
+            if !surface_elements.contains(extra) {
+                surface_elements.push(extra.clone());
             }
         }
-        let now_ms = self.now_ms(cx) as u64;
-        let commit = self.page_mut().ok().and_then(|page| {
-            let b_refs: Vec<&str> = block_ids.iter().map(String::as_str).collect();
-            let s_refs: Vec<(&str, &str)> = surface_elements
-                .iter()
-                .map(|(s, e)| (s.as_str(), e.as_str()))
-                .collect();
-            let p_refs: Vec<&str> = protected_note_id.iter().map(String::as_str).collect();
-            if b_refs.is_empty() && s_refs.is_empty() {
-                return None;
-            }
-            page.delete_blocks_and_elements_with_mindmap_updates(
-                &b_refs,
-                &s_refs,
-                &p_refs,
-                &mm_plan.mindmap_removals,
-                &mm_plan.relayout_xywh,
-                now_ms,
-            )
-            .ok()
-            .flatten()
-        });
-        let removed_all: BTreeSet<String> = block_ids
-            .into_iter()
-            .chain(surface_elements.into_iter().map(|(_, eid)| eid))
-            .collect();
-        self.edgeless
-            .authoring
-            .selection
-            .retain(|id| !removed_all.contains(id));
-        self.dismiss_edgeless_element_popovers();
-        if let Some(commit) = commit {
-            self.did_edgeless_doc_commit(commit, cx);
+        EdgelessDeletePlan {
+            block_ids,
+            surface_elements,
+            protected_note_id,
+            mindmaps,
         }
-        cx.notify();
     }
 
     pub(crate) fn edgeless_reorder_selection(

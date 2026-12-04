@@ -26,6 +26,7 @@ mod image_toolbar;
 mod input_field;
 mod keyboard_toolbar;
 mod link_popup;
+mod linked_doc_title_prompt;
 mod motion;
 mod paint_linked_doc;
 mod paint_page;
@@ -93,6 +94,7 @@ pub use keyboard_toolbar::{
 pub use link_popup::{
     LINK_HOVER_DELAY_MS, LinkPopupAction, LinkPopupState, LinkPopupTarget, domain_preview,
 };
+pub use linked_doc_title_prompt::{LinkedDocSource, UNTITLED_DOC_TITLE};
 pub use motion::{EaseOut, Presence, ease_out_cubic};
 pub use paint_linked_doc::{
     LinkedDocJournalItem, LinkedDocMenuState, LinkedDocRowKind, linked_doc_journal_entries,

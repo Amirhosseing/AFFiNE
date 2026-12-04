@@ -113,6 +113,12 @@ impl WorkspaceDb {
         std::mem::take(&mut self.pending_updates)
     }
 
+    /// Queue `update`, written outside this database (such as the first state of a new
+    /// document), with the pending updates for host persistence and sync.
+    pub fn enqueue_pending_update(&mut self, update: PendingDocUpdate) {
+        self.pending_updates.push(update);
+    }
+
     fn record_update(&mut self, doc_id: String, update: Vec<u8>) {
         if !update.is_empty() && update != [0, 0] {
             self.pending_updates

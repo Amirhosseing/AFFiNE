@@ -35,13 +35,18 @@ mod edgeless_toolbar_tests;
 mod element_toolbar;
 mod element_toolbar_actions;
 mod element_toolbar_color;
+mod element_toolbar_linked_doc;
 mod element_toolbar_media_actions;
 mod gestures;
 mod group_ops;
 mod inline_edit;
 mod label_hit;
+#[cfg(test)]
+mod linked_doc_conversion_tests;
 mod lock_ops;
 mod mindmap_ops;
+#[cfg(test)]
+mod more_menu_tests;
 mod note_slicer;
 mod paste;
 pub(crate) mod paste_convert;

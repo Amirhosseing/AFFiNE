@@ -479,6 +479,29 @@ impl WorkspaceDocDirectory for StoreBackedDocDirectory {
         })
     }
 
+    fn seed_created_doc(
+        &mut self,
+        id: &EditorDocId,
+        update_v1: Vec<u8>,
+    ) -> Result<(), DirectoryError> {
+        let doc_id = DocId::new(id.as_str()).map_err(|e| DirectoryError::Other(e.to_string()))?;
+        let exists = self
+            .lock_directory()
+            .get_doc(&doc_id)
+            .map_err(|e| DirectoryError::Other(e.to_string()))?
+            .is_some();
+        if !exists {
+            return Err(DirectoryError::NotFound(id.clone()));
+        }
+        self.load_doc_update_v1(id, &update_v1, 1)?;
+        self.lock_directory()
+            .enqueue_pending_update(PendingDocUpdate {
+                doc_id: id.as_str().to_string(),
+                update: update_v1,
+            });
+        Ok(())
+    }
+
     fn has_create_intent(&self, intent_id: &str) -> bool {
         self.ledger.intents.contains_key(intent_id)
     }
@@ -731,5 +754,43 @@ mod tests {
             .unwrap();
         assert!(dir.doc_preview(&created.id).is_none());
         assert!(dir.doc_snapshot(&created.id).is_none());
+    }
+
+    #[test]
+    fn seeded_created_doc_resolves_its_snapshot_and_queues_its_content() {
+        use blocksuite_playground_doc::schema::BlockSpec;
+
+        let mut dir = new_store_backed_directory();
+        let created = dir
+            .create_linked_doc("Moved", EditorDocMode::Page, Some("seed-1"))
+            .unwrap();
+        let _ = dir.drain_pending_updates();
+        let mut child = PageDocSession::new(created.id.as_str(), 9).unwrap();
+        child
+            .add_block(
+                "seed-root",
+                BlockSpec::Page {
+                    title: "Moved".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        let update = child.encode_update_v1().unwrap();
+
+        let missing = EditorDocId::new("absent");
+        assert_eq!(
+            dir.seed_created_doc(&missing, update.clone()),
+            Err(DirectoryError::NotFound(missing))
+        );
+        dir.seed_created_doc(&created.id, update.clone()).unwrap();
+        let snap = dir.doc_snapshot(&created.id).expect("seeded snapshot");
+        assert!(snap.block("seed-root").is_some());
+        let queued = dir.drain_pending_updates();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].doc_id, created.id.as_str());
+        assert_eq!(queued[0].update, update);
+        assert!(dir.drain_pending_updates().is_empty());
     }
 }

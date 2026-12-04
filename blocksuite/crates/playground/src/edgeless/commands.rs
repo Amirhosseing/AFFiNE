@@ -274,6 +274,10 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The `Create linked doc` title dialog takes the keys of the canvas while it is open.
+        if self.overlays.linked_doc_title_prompt().is_some() {
+            return self.overlay_key_down(e, window, cx);
+        }
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
         let key = e.keystroke.key.as_str();

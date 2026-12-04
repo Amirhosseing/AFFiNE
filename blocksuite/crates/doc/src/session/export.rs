@@ -105,6 +105,39 @@ impl PageDocSession {
             .map(|(anchor, focus)| ResolvedSelection { anchor, focus }))
     }
 
+    /// Encode a V1 update that replaces every block of this document with the blocks of
+    /// `seed_update_v1`, the complete state of the same document written by another replica.
+    /// A host that already wrote its own initial blocks applies the result to keep the blocks
+    /// of the seed only. Blocks with an ID that the seed also uses stay. `client_id` writes
+    /// the deletions and must be new to this document.
+    pub fn replace_blocks_update_v1(
+        &self,
+        seed_update_v1: &[u8],
+        client_id: u64,
+    ) -> DocResult<Vec<u8>> {
+        let block_ids = |page: &PageDocSession| -> DocResult<Vec<String>> {
+            Ok(page
+                .session
+                .read_map(&page.blocks_target)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect())
+        };
+        let mut seed = PageDocSession::new(self.guid(), client_id)?;
+        seed.apply_remote_update_v1(seed_update_v1)?;
+        let seed_ids = block_ids(&seed)?;
+        let mut replica = PageDocSession::new(self.guid(), client_id)?;
+        replica.apply_remote_update_v1(&self.encode_update_v1()?)?;
+        let blocks = replica.blocks_target.clone();
+        for id in block_ids(&replica)? {
+            if !seed_ids.contains(&id) {
+                replica.session.map_remove(&blocks, &id)?;
+            }
+        }
+        replica.apply_remote_update_v1(seed_update_v1)?;
+        replica.encode_diff_v1(&self.encode_state_vector_v1()?)
+    }
+
     pub fn set_undo_selection_snapshot(&self, snapshot: SelectionSnapshot) -> DocResult<bool> {
         Ok(self.session.set_stack_selection_meta(
             self.undo_stack_id,
@@ -224,18 +257,53 @@ impl PageDocSession {
             .read_map(&block_target(id))?
             .into_iter()
             .filter(|(key, _)| key.starts_with("prop:"))
-            .map(|(key, value)| Ok((key, self.export_slice_value(&value)?)))
+            .map(|(key, value)| Ok((key, self.export_snapshot_value(&value)?)))
             .collect()
     }
 
-    fn export_slice_value(&self, value: &SessionReadValue) -> DocResult<JsonValue> {
+    /// The BlockSuite snapshot of block `id` and its subtree (`id`, `flavour`, `version`,
+    /// `props`, `children`). Every property is kept, with shared text types as deltas that
+    /// keep their marks and embeds.
+    pub fn export_block_tree(&self, id: &str) -> DocResult<JsonValue> {
+        let mut flavour = JsonValue::Null;
+        let mut version = JsonValue::Null;
+        let mut props = JsonMap::new();
+        let mut children = Vec::new();
+        for (key, value) in self.session.read_map(&block_target(id))? {
+            match key.as_str() {
+                "sys:flavour" => flavour = self.export_y_value(&value)?,
+                "sys:version" => version = self.export_y_value(&value)?,
+                "sys:children" => {
+                    if let JsonValue::Array(ids) = self.export_y_value(&value)? {
+                        for child in ids.iter().filter_map(JsonValue::as_str) {
+                            children.push(self.export_block_tree(child)?);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(name) = key.strip_prefix("prop:") {
+                        props.insert(name.to_owned(), self.export_snapshot_value(&value)?);
+                    }
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "id": id,
+            "flavour": flavour,
+            "version": version,
+            "props": props,
+            "children": children,
+        }))
+    }
+
+    fn export_snapshot_value(&self, value: &SessionReadValue) -> DocResult<JsonValue> {
         match value {
             SessionReadValue::Map(id) => {
                 let entries = self.session.read_map(&TypeTarget::Identity(id.clone()))?;
                 Ok(JsonValue::Object(
                     entries
                         .into_iter()
-                        .map(|(k, v)| Ok((k, self.export_slice_value(&v)?)))
+                        .map(|(k, v)| Ok((k, self.export_snapshot_value(&v)?)))
                         .collect::<DocResult<_>>()?,
                 ))
             }
@@ -244,7 +312,7 @@ impl PageDocSession {
                 Ok(JsonValue::Array(
                     items
                         .iter()
-                        .map(|v| self.export_slice_value(v))
+                        .map(|v| self.export_snapshot_value(v))
                         .collect::<DocResult<_>>()?,
                 ))
             }

@@ -205,6 +205,10 @@ pub enum EdgelessElementAction {
     CopyElementLink,
     CopyAsMarkdown,
     OpenLinkedDoc(EdgelessDocOpenMode),
+    TurnIntoLinkedDoc,
+    CreateLinkedDoc,
+    /// Scroll the rows of the `More` menu to this offset in pixels.
+    ScrollMoreMenu(f32),
     GroupSection,
     Duplicate,
     Delete,

@@ -252,13 +252,19 @@ pub(super) fn build_edgeless_toolbar_test_doc() -> DocState {
     state
 }
 
-pub(super) fn start_edgeless_toolbar_view() -> (
+pub(super) type ToolbarView = (
     std::rc::Rc<HeadlessPlatform>,
     ui::ApplicationHandle,
     ui::WindowHandle<PlaygroundView>,
     ui::HeadlessWindow,
-) {
-    let platform = HeadlessPlatform::new(1280, 800, 1.0);
+);
+
+pub(super) fn start_edgeless_toolbar_view() -> ToolbarView {
+    start_edgeless_toolbar_view_sized(1280, 800)
+}
+
+pub(super) fn start_edgeless_toolbar_view_sized(width: u32, height: u32) -> ToolbarView {
+    let platform = HeadlessPlatform::new(width, height, 1.0);
     let app = ui::Application::with_platform(platform.clone()).run_embedded(|cx| {
         crate::register_bundled_fonts(cx).unwrap();
     });

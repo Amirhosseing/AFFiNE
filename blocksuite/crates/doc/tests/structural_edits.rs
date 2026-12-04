@@ -1043,3 +1043,61 @@ fn reparent_non_numbered_list_preserves_custom_start_and_splits_numbered_run() -
     assert_eq!(split_json["blocks"]["n_c"]["prop:order"], 2);
     Ok(())
 }
+
+#[test]
+fn replace_blocks_update_keeps_only_the_seed_blocks_of_a_new_document() -> DocResult {
+    let mut host = PageDocSession::new("child", 21)?;
+    host.add_block(
+        "root",
+        BlockSpec::Page {
+            title: "Host".into(),
+        },
+        None,
+        None,
+        0,
+    )?;
+    host.add_block(
+        "host-note",
+        BlockSpec::Note { xywh: None },
+        Some("root"),
+        None,
+        1,
+    )?;
+    host.add_block("host-p", paragraph(""), Some("host-note"), None, 2)?;
+
+    let mut seed = PageDocSession::new("child", 22)?;
+    seed.add_block(
+        "seed-root",
+        BlockSpec::Page {
+            title: "Moved".into(),
+        },
+        None,
+        None,
+        0,
+    )?;
+    seed.add_block(
+        "seed-note",
+        BlockSpec::Note { xywh: None },
+        Some("seed-root"),
+        None,
+        1,
+    )?;
+    seed.add_block("seed-p", paragraph("Body"), Some("seed-note"), None, 2)?;
+
+    let diff = host.replace_blocks_update_v1(&seed.encode_update_v1()?, 23)?;
+    host.apply_remote_update_v1(&diff)?;
+    let json = host.export_doc_json()?;
+    let mut ids: Vec<&str> = json["blocks"]
+        .as_object()
+        .map(|blocks| blocks.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    ids.sort_unstable();
+    assert_eq!(ids, ["seed-note", "seed-p", "seed-root"]);
+    let snapshot = host.read_page_snapshot()?;
+    assert_eq!(snapshot.root.map(|root| root.id), Some("seed-root".into()));
+
+    let mut reopened = PageDocSession::new("child", 24)?;
+    reopened.apply_remote_update_v1(&host.encode_update_v1()?)?;
+    assert_eq!(reopened.export_doc_json()?, json);
+    Ok(())
+}

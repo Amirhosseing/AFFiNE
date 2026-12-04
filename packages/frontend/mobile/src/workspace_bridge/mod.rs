@@ -191,6 +191,22 @@ impl MobileWorkspaceBridge {
                     continue;
                 }
                 self.merged_crdt_bytes += update_v1.len() as u64;
+                // A document that the shell created (such as a linked document with its first
+                // content) joins the workspace root before its content.
+                if let Some(doc) = ws.doc(doc_id).filter(|doc| !doc.trashed)
+                    && !self.session.is_permanently_deleted(doc_id)
+                {
+                    let id = affine_store::directory::DocId::new(doc_id)?;
+                    let mut directory = self.session.directory().lock_directory();
+                    if directory.get_doc(&id)?.is_none() {
+                        directory.create_doc(affine_store::directory::CreateDocRequest {
+                            id: affine_store::directory::CreateDocId::explicit(id),
+                            title: doc.title.clone(),
+                            mode: doc.primary_mode,
+                            now_ms,
+                        })?;
+                    }
+                }
                 if self
                     .session
                     .merge_local_doc_update(doc_id, update_v1, now_ms)?

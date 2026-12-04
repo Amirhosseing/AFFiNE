@@ -111,6 +111,9 @@ impl PlaygroundView {
             DocEdit::CreateLinkedDocFromSelection => {
                 self.run_create_linked_doc_from_selection(window, cx)
             }
+            DocEdit::CreateLinkedDoc { source, title } => {
+                self.run_create_linked_doc(source, &title, window, cx)
+            }
             DocEdit::CreateTableFromSelection => self.run_create_table_from_selection(window, cx),
             DocEdit::FormatMore(action) => self.run_format_more(action, window, cx),
             DocEdit::Equation { target, latex } => {

@@ -568,3 +568,148 @@ async fn mobile_shell_home_new_document_button_persists_to_sqlite_and_reopens() 
     reopened.close().await;
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn shell_created_linked_docs_stay_listed_with_their_content_across_trash_and_sqlite_reopens()
+{
+    use affine_client::{SqliteWorkspaceStore, WorkspaceSession};
+    use affine_mobile::MobileDocRecord;
+    use affine_store::directory::{DocId, DocMode};
+    use blocksuite_playground_doc::{
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+
+    // Two linked documents that the shell creates one after the other, the first one trashed
+    // before the second one exists.
+    const FIRST: &str = "doc-linked-first";
+    const SECOND: &str = "doc-linked-second";
+    let base_dir =
+        std::env::temp_dir().join(format!("affine_mobile_linked_seed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let ws_id = "ws-linked-seed";
+
+    async fn open(
+        base_dir: &std::path::Path,
+        ws_id: &str,
+        now_ms: i64,
+    ) -> (SqliteWorkspaceStore, WorkspaceSession) {
+        let store = SqliteWorkspaceStore::open(base_dir, "workspace", "local", ws_id)
+            .await
+            .expect("open sqlite store");
+        let session = store
+            .load_workspace_session(
+                "u-linked",
+                9402,
+                HostKind::Native,
+                "local",
+                "https://app.affine.pro",
+                now_ms,
+            )
+            .await
+            .expect("load session");
+        (store, session)
+    }
+    fn seed(doc_id: &str, title: &str, body: &str) -> Vec<u8> {
+        let mut page = PageDocSession::new(doc_id, 31).expect("page");
+        page.add_block(
+            "seed-root",
+            BlockSpec::Page {
+                title: title.into(),
+            },
+            None,
+            None,
+            1,
+        )
+        .expect("root");
+        page.add_block(
+            "seed-note",
+            BlockSpec::Note { xywh: None },
+            Some("seed-root"),
+            None,
+            2,
+        )
+        .expect("note");
+        page.add_block(
+            "seed-p",
+            BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: body.into(),
+            },
+            Some("seed-note"),
+            None,
+            3,
+        )
+        .expect("paragraph");
+        page.encode_update_v1().expect("update")
+    }
+
+    let mut now = 6_000;
+    for (doc, title, mode, trash_before) in [
+        (FIRST, "Board", DocMode::Edgeless, None),
+        (SECOND, "Notes", DocMode::Page, Some(FIRST)),
+    ] {
+        let (store, session) = open(&base_dir, ws_id, now).await;
+        let mut bridge = MobileWorkspaceBridge::new(session);
+        let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-12-04");
+        bridge.sync_into_state(&mut state, now + 10);
+        if let Some(trashed) = trash_before {
+            assert!(
+                bridge
+                    .session_mut()
+                    .trash_document(trashed, now + 15)
+                    .expect("trash")
+            );
+        }
+        let ws = state.active_workspace_mut();
+        ws.docs_mut().push(MobileDocRecord {
+            id: doc.into(),
+            title: title.into(),
+            body_preview: String::new(),
+            tags: Vec::new(),
+            updated_at_ms: now + 20,
+            is_favorite: false,
+            trashed: false,
+            journal_date: None,
+            primary_mode: mode,
+            clock: 1,
+            outgoing_edges: Vec::new(),
+            blocks: Vec::new(),
+        });
+        ws.set_doc_crdt_update(doc, seed(doc, title, &format!("{title} body")));
+        bridge
+            .flush_session_mutations(&state, &store, now + 30)
+            .await
+            .expect("flush");
+        drop(bridge);
+        store.close().await;
+        now += 100;
+    }
+
+    let (store, mut session) = open(&base_dir, ws_id, now).await;
+    for (doc, title, mode, trashed) in [
+        (FIRST, "Board", DocMode::Edgeless, true),
+        (SECOND, "Notes", DocMode::Page, false),
+    ] {
+        let listed = session
+            .directory()
+            .lock_directory()
+            .get_doc(&DocId::new(doc).expect("doc id"))
+            .expect("read directory")
+            .expect("linked doc listed in the workspace root");
+        assert_eq!(
+            (listed.title.as_str(), listed.mode, listed.trashed),
+            (title, mode, trashed)
+        );
+        store
+            .open_or_hydrate_document(&mut session, doc, now + 10)
+            .await
+            .expect("hydrate");
+        let snapshot = session.doc_snapshot(doc).expect("snapshot");
+        assert_eq!(snapshot.title(), title);
+        assert!(snapshot.block("seed-p").is_some(), "{doc} keeps its body");
+    }
+    store.close().await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
