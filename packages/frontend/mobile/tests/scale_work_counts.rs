@@ -119,6 +119,7 @@ fn scale_state(n: usize) -> MobileAppState {
         is_favorite: i % 50 == 0,
         trashed: false,
         journal_date: None,
+        primary_mode: affine_mobile::state::DocMode::Page,
         clock: 1,
         outgoing_edges: Vec::new(),
         blocks: Vec::new(),

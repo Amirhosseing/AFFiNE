@@ -4,7 +4,7 @@
 
 ## Scope and integration boundary
 
-- `affine-mobile` owns the interactive 4-TabBar product shell (`Home`, `Explorer`, `Journals`, `Search`), 10-group `Settings`, `WorkspaceDrawer`, `Page` header (`Breadcrumb`, `DocActions` / `Location & Trail` sheets, independent `Backlinks` pill/sheet), embedded live `Entity<playground::PlaygroundView>` (`hide_chrome = true`, `WorkspaceDocDirectory` injection, `page_readonly` for trashed docs), `MobileBackCoordinator`, and frame-1 `AccessibilityTree` publication.
+- `affine-mobile` owns the interactive 4-TabBar product shell (`Home`, `Explorer`, `Journals`, `Search`), 10-group `Settings`, `WorkspaceDrawer`, `Page` header (`Breadcrumb`, `Read-only` / `Editing` toggle, `DocActions` sheet with the `Page | Edgeless` view switch and `Default to Edgeless mode`, `Location & Trail`, `Table of contents`, and same-day journal conflict sheets, independent `Backlinks` pill/sheet), embedded live `Entity<playground::PlaygroundView>` (`hide_chrome = true`, `WorkspaceDocDirectory` injection, the document's primary mode or the session's view mode, `page_readonly` for trashed docs and the `Read-only` toggle), `MobileBackCoordinator`, and frame-1 `AccessibilityTree` publication.
 - Live `affine-store` / `affine-client` SQLite WAL persistence and `SpaceSync` bridge attach via `workspace_bridge/` (for Rust workspace sessions; native iOS and Android thin hosts currently mount `playground::PlaygroundView` + `SqliteWorkspaceStore` bridges directly); `showcase::seed_showcase_state` supplies deterministic in-memory workspaces for offline harness verification and preview galleries.
 
 ## Domain boundaries and invariants

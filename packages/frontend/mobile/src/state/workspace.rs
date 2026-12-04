@@ -11,7 +11,7 @@ use std::{
 use affine_client::{
     BlobUploadState, FolderForestCache, LinkGraph, NavHistory, Scope, WorkspaceSyncStatus,
 };
-use affine_store::workspace_db::FolderRow;
+use affine_store::{directory::DocMode, workspace_db::FolderRow};
 use blocksuite_playground_doc::refs::DocRefEdge;
 
 use super::derived::DerivedCache;
@@ -275,6 +275,7 @@ pub struct MobileDocRecord {
     pub is_favorite: bool,
     pub trashed: bool,
     pub journal_date: Option<String>,
+    pub primary_mode: DocMode,
     pub clock: u64,
     pub outgoing_edges: Vec<DocRefEdge>,
     pub blocks: Vec<MobileDocBlock>,

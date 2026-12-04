@@ -1,10 +1,11 @@
 //! Closed-form animated mobile bottom sheets (`Location & Trail`, `Backlinks`,
-//! and `WorkspaceSelector`) with closing-transition content retention and input release.
+//! `WorkspaceSelector`, `DocActions` and its `Table of contents` and journal conflict sheets)
+//! with closing-transition content retention and input release.
 
 use affine_client::{BreadcrumbAction, ContextState, LocationChoice, Origin};
 use ui::{
     Context, Direction, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, canvas, div, px,
 };
 use ui_kit::LogicalStyled;
 
@@ -55,6 +56,11 @@ pub(super) fn render_active_sheet(
         MobileSheet::LocationAndTrail => strings.location_trail_title,
         MobileSheet::Backlinks => strings.backlinks_label,
         MobileSheet::ConfirmDeleteDoc => strings.confirm_delete_title,
+        MobileSheet::ConfirmTrashDoc => strings.confirm_trash_title,
+        MobileSheet::Toc => strings.toc_title,
+        MobileSheet::JournalConflicts | MobileSheet::JournalConflictOps => {
+            strings.journal_conflicts
+        }
         MobileSheet::None => "",
     };
 
@@ -508,8 +514,30 @@ pub(super) fn render_active_sheet(
                 content = content.child(bl_box);
             }
         }
-        MobileSheet::ConfirmDeleteDoc => {
+        MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc => {
             content = content.child(super::sheet_actions::render_confirm_delete_content(
+                state,
+                sheet_kind == MobileSheet::ConfirmTrashDoc,
+                accepts_input,
+                palette,
+                dir,
+                strings,
+                a11y_bounds,
+                cx,
+            ));
+        }
+        MobileSheet::Toc => {
+            content = content.child(super::toc_sheet::render_toc_content(
+                state,
+                accepts_input,
+                palette,
+                dir,
+                a11y_bounds,
+                cx,
+            ));
+        }
+        MobileSheet::JournalConflicts => {
+            content = content.child(super::journal_conflicts::render_journal_conflicts_content(
                 state,
                 accepts_input,
                 palette,
@@ -518,6 +546,19 @@ pub(super) fn render_active_sheet(
                 a11y_bounds,
                 cx,
             ));
+        }
+        MobileSheet::JournalConflictOps => {
+            content = content.child(
+                super::journal_conflicts::render_journal_conflict_ops_content(
+                    state,
+                    accepts_input,
+                    palette,
+                    dir,
+                    strings,
+                    a11y_bounds,
+                    cx,
+                ),
+            );
         }
         MobileSheet::WorkspaceDrawer | MobileSheet::None => {}
     }
@@ -534,15 +575,21 @@ pub(super) fn render_active_sheet(
         .flex()
         .items_center()
         .justify_center()
+        .px(px(60.0))
         .child(
             div()
+                .min_w(px(0.0))
+                .truncate()
                 .text_size(px(16.0))
                 .font_weight(ui::FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
                 .child(title),
         );
 
-    if sheet_kind != MobileSheet::ConfirmDeleteDoc {
+    if !matches!(
+        sheet_kind,
+        MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc
+    ) {
         let mut done_btn = div()
             .id("mobile.sheet.done_btn")
             .snapshot("mobile.sheet.done_btn", Some("mobile.sheet.panel"))
@@ -572,11 +619,28 @@ pub(super) fn render_active_sheet(
         header_row = header_row.child(done_btn);
     }
 
-    let sheet_max_scroll = 360.0_f32;
-    state.sheet_scroll_y = state.sheet_scroll_y.clamp(0.0, sheet_max_scroll);
+    // The scroll range follows the measured content, so a long outline scrolls to its last row
+    // and a short sheet does not scroll at all.
+    state.sheet_scroll_y = state
+        .sheet_scroll_y
+        .clamp(0.0, state.sheet_extent.max_scroll());
     let sheet_scroll_y = state.sheet_scroll_y;
+    let shell = cx.entity().downgrade();
+    let measure = |set: fn(&mut crate::state::SheetScrollExtent, f32)| {
+        let view = shell.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), _, cx| {
+                let height: f32 = bounds.size.height.into();
+                let _ = view.update(cx, |this, _| set(&mut this.state.sheet_extent, height));
+            },
+        )
+        .absolute()
+        .inset_0()
+    };
     let scroll_content = div()
         .id("mobile.sheet.scroll_viewport")
+        .relative()
         .w_full()
         .flex_1()
         .min_h(px(0.0))
@@ -584,12 +648,20 @@ pub(super) fn render_active_sheet(
         .on_scroll(cx.listener(move |this, event: &ui::ScrollEvent, _, cx| {
             let dy: f32 = event.delta.pixel_delta(px(24.0)).y.into();
             if dy.abs() > 0.01 {
-                this.state.sheet_scroll_y =
-                    (this.state.sheet_scroll_y - dy).clamp(0.0, sheet_max_scroll);
+                let max_scroll = this.state.sheet_extent.max_scroll();
+                this.state.sheet_scroll_y = (this.state.sheet_scroll_y - dy).clamp(0.0, max_scroll);
                 cx.notify();
             }
         }))
-        .child(div().w_full().mt(px(-sheet_scroll_y)).child(content));
+        .child(measure(|extent, h| extent.viewport = h))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .mt(px(-sheet_scroll_y))
+                .child(content)
+                .child(measure(|extent, h| extent.content = h)),
+        );
 
     let mut panel = div()
         .id("mobile.sheet.panel")

@@ -74,6 +74,7 @@ async fn remote_permanent_delete_clears_projection_cache_and_open_page() {
             is_favorite: false,
             trashed: false,
             journal_date: None,
+            primary_mode: affine_mobile::state::DocMode::Page,
             clock: 1,
             outgoing_edges: Vec::new(),
             blocks: Vec::new(),

@@ -333,6 +333,15 @@ pub(crate) fn perform_a11y_action_with_layout(
             state.open_workspace_drawer(Some("mobile.page.drawer_btn"), now_ms);
             true
         }
+        "mobile.page.readonly_toggle" => state.toggle_page_readonly(),
+        "mobile.journals.conflicts_btn" => {
+            state.open_sheet_from(
+                MobileSheet::JournalConflicts,
+                Some("mobile.journals.conflicts_btn"),
+                now_ms,
+            );
+            true
+        }
         "mobile.page.more_btn" => {
             state.open_sheet_from(
                 MobileSheet::DocActions,

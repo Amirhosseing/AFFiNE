@@ -234,6 +234,7 @@ pub(super) fn drain_editor_events(
                         is_favorite: false,
                         trashed: false,
                         journal_date: None,
+                        primary_mode: crate::state::DocMode::Page,
                         clock: 1,
                         outgoing_edges: Vec::new(),
                         blocks: Vec::new(),

@@ -3,7 +3,7 @@
 
 use affine_client::{ClientResult, EditorDocSummary, Origin};
 
-use crate::state::MobileAppState;
+use crate::state::{DocMode, MobileAppState};
 
 use super::MobileWorkspaceBridge;
 
@@ -143,6 +143,45 @@ impl MobileWorkspaceBridge {
             doc.clock += 1;
         }
         Ok(changed)
+    }
+
+    /// Persist a primary mode in `db$docProperties` and mirror into `MobileAppState`.
+    pub fn set_doc_primary_mode(
+        &mut self,
+        state: &mut MobileAppState,
+        ws_id: &str,
+        doc_id: &str,
+        mode: DocMode,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        if ws_id != self.session.space_id() || !state.doc_by_id(doc_id).is_some_and(|d| !d.trashed)
+        {
+            return Ok(false);
+        }
+        self.session
+            .set_doc_primary_mode(doc_id, mode.as_str(), now_ms)?;
+        Ok(state.set_doc_primary_mode_scoped(ws_id, doc_id, mode))
+    }
+
+    /// Remove the journal date of `doc_id` from `db$docProperties` and mirror into
+    /// `MobileAppState`.
+    pub fn remove_journal_date(
+        &mut self,
+        state: &mut MobileAppState,
+        ws_id: &str,
+        doc_id: &str,
+        now_ms: i64,
+    ) -> ClientResult<bool> {
+        if ws_id != self.session.space_id()
+            || !state
+                .doc_by_id(doc_id)
+                .is_some_and(|d| d.journal_date.is_some())
+        {
+            return Ok(false);
+        }
+        self.session
+            .set_doc_journal_date(doc_id, None::<&str>, now_ms)?;
+        Ok(state.remove_journal_date_scoped(ws_id, doc_id))
     }
 
     /// Create a folder in `db$folders` with a fractional index and mirror into `MobileAppState`.

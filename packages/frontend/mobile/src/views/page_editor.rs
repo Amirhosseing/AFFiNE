@@ -24,7 +24,7 @@ use super::page_directory::{
     sync_directory_snapshot,
 };
 use crate::{
-    state::{MobileAppState, MobileDocBlock, MobileDocRecord},
+    state::{DocMode, MobileAppState, MobileDocBlock, MobileDocRecord, MobileSheet, TocEntry},
     workspace_bridge::blocks_from_snapshot,
 };
 
@@ -203,6 +203,7 @@ pub(super) fn load_doc_into_playground_state(
 pub(super) fn create_mobile_playground(
     theme: ThemeMode,
     viewport_w: f32,
+    mode: PlaygroundMode,
     readonly: bool,
     shared: Rc<RefCell<MobileDirShared>>,
     cx: &mut Context<super::MobileShellView>,
@@ -217,7 +218,7 @@ pub(super) fn create_mobile_playground(
         ThemeMode::Light => PlaygroundTheme::Light,
         ThemeMode::Dark => PlaygroundTheme::Dark,
     };
-    options.mode = PlaygroundMode::Page;
+    options.mode = mode;
     options.hide_chrome = true;
     options.page_readonly = readonly;
     options.edgeless_readonly = true;
@@ -287,6 +288,42 @@ pub(super) fn sync_playground_edits_back(
     crdt_rev.or_else(|| ws.doc_crdt_revision(doc_id))
 }
 
+/// Outline of the editor's page as `0.27.5` `MobileOutlineMenu` lists it: nothing in Edgeless
+/// mode or without headings, else the title (when not empty) and every H1–H6 heading.
+fn toc_entries(pv: &PlaygroundView) -> Vec<TocEntry> {
+    let Some(snapshot) = pv.page_snapshot() else {
+        return Vec::new();
+    };
+    let headings = playground::extract_toc_headings(snapshot);
+    if pv.mode() != PlaygroundMode::Page || headings.is_empty() {
+        return Vec::new();
+    }
+    let active = pv.active_outline_heading();
+    let title = snapshot
+        .root
+        .as_ref()
+        .and_then(|root| match &root.content {
+            BlockContent::Page { title } => Some(title.plain.clone()),
+            _ => None,
+        })
+        .filter(|title| !title.is_empty());
+    let title_entry = title.map(|text| TocEntry {
+        heading: None,
+        level: 0,
+        text,
+        active: active.is_none(),
+    });
+    title_entry
+        .into_iter()
+        .chain(headings.into_iter().map(|h| TocEntry {
+            active: active == Some(h.block_id.as_str()),
+            heading: Some(h.block_id),
+            level: h.level,
+            text: h.text,
+        }))
+        .collect()
+}
+
 /// Encapsulates `MobileShellView`'s embedded `PlaygroundView` entity and incremental CRDT sync
 /// bookkeeping (`encode_diff_v1` via state vector, zero whole-doc rebuild on remote updates).
 #[derive(Default)]
@@ -321,8 +358,13 @@ impl EmbeddedPageEditor {
         cx: &mut Context<super::MobileShellView>,
     ) -> Option<Entity<PlaygroundView>> {
         let resolved_theme = state.resolved_theme();
-        let in_trash = state.current_entry_in_trash();
         state.doc_by_id(doc_id)?;
+        let readonly = state.page_readonly(doc_id);
+        let mode = match state.page_view_mode(doc_id) {
+            DocMode::Page => PlaygroundMode::Page,
+            DocMode::Edgeless => PlaygroundMode::Edgeless,
+        };
+        let reveal = state.take_toc_reveal();
         let ws = state.active_workspace();
         let (ws_id, docs_rev, bulk_rev, locale) = (
             ws.scope.workspace_id.as_str(),
@@ -359,8 +401,14 @@ impl EmbeddedPageEditor {
         let entity = if let Some(existing) = self.entity.clone() {
             existing
         } else {
-            let created =
-                create_mobile_playground(resolved_theme, content_w, in_trash, self.dir.clone(), cx);
+            let created = create_mobile_playground(
+                resolved_theme,
+                content_w,
+                mode,
+                readonly,
+                self.dir.clone(),
+                cx,
+            );
             let syncing_obs = self.syncing.clone();
             let sub = cx.observe(
                 &created,
@@ -440,7 +488,8 @@ impl EmbeddedPageEditor {
         self.syncing.set(true);
         let (doc_rev, next_sv) = entity.update(cx, |pv, cx| {
             pv.set_theme(pg_theme, cx);
-            pv.set_page_readonly(in_trash, cx);
+            pv.set_mode_immediate(mode, cx);
+            pv.set_page_readonly(readonly, cx);
             let crdt_update = ws.doc_crdt_updates().get(doc_id).map(Vec::as_slice);
             if switched_doc && let Some(doc) = ws.doc(doc_id) {
                 pv.edit_document(cx, |doc_state| {
@@ -460,6 +509,9 @@ impl EmbeddedPageEditor {
                         let _ = page.apply_remote_update_v1(update);
                     }
                 });
+            }
+            if let Some(heading) = reveal {
+                pv.reveal_outline_heading(heading, cx);
             }
             let doc_rev = pv.doc_rev();
             // The state vector only changes together with the document revision.
@@ -486,6 +538,9 @@ impl EmbeddedPageEditor {
             self.last_doc_rev = doc_rev;
         }
         self.syncing.set(false);
+        if state.active_sheet == MobileSheet::Toc {
+            state.page_session.toc = toc_entries(entity.read(cx));
+        }
         Some(entity)
     }
 

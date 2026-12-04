@@ -2,7 +2,7 @@
 
 use affine_client::{BreadcrumbAction, ContextState, LocationChoice, Origin};
 
-use crate::state::{MobileAppState, MobileRoute, MobileSheet};
+use crate::state::{DocAction, MobileAppState, MobileRoute, MobileSheet, VIEW_MODE_SWITCH};
 
 pub(super) fn perform_sheet_a11y_action(
     state: &mut MobileAppState,
@@ -12,7 +12,10 @@ pub(super) fn perform_sheet_a11y_action(
     match node_id {
         "app.sheet.dialog" => return true,
         "mobile.sheet.done_btn" => {
-            if state.active_sheet == MobileSheet::ConfirmDeleteDoc {
+            if matches!(
+                state.active_sheet,
+                MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc
+            ) {
                 return false;
             }
             state.close_sheet(now_ms);
@@ -144,57 +147,123 @@ pub(super) fn perform_sheet_a11y_action(
         }
         MobileSheet::DocActions => {
             let ws_id = state.active_workspace_id().to_string();
-            let doc_id = match &state.route {
-                MobileRoute::Page(id) => id.clone(),
-                _ => return false,
+            let Some(doc_id) = state.page_doc_id().map(str::to_string) else {
+                return false;
             };
-            match node_id {
-                "mobile.sheet.doc_action.favorite" => {
+            if let Some((mode, _, _)) = VIEW_MODE_SWITCH.iter().find(|(_, _, id)| *id == node_id) {
+                state.set_page_view_mode(&doc_id, *mode, now_ms);
+                return true;
+            }
+            let Some(action) = state
+                .doc_actions(&doc_id)
+                .into_iter()
+                .find(|a| a.a11y_id() == node_id)
+            else {
+                return false;
+            };
+            match action {
+                DocAction::DefaultMode(mode) => {
+                    state.close_sheet(now_ms);
+                    state.set_doc_primary_mode_scoped(&ws_id, &doc_id, mode)
+                }
+                DocAction::Favorite { .. } => {
                     let ok = state.toggle_favorite_scoped(&ws_id, &doc_id);
                     state.close_sheet(now_ms);
                     ok
                 }
-                "mobile.sheet.doc_action.location_trail" => {
-                    state.open_sheet_from(
-                        MobileSheet::LocationAndTrail,
-                        Some("mobile.page.more_btn"),
-                        now_ms,
-                    );
+                DocAction::LocationTrail | DocAction::Toc | DocAction::JournalConflicts => {
+                    let sheet = match action {
+                        DocAction::LocationTrail => MobileSheet::LocationAndTrail,
+                        DocAction::Toc => MobileSheet::Toc,
+                        _ => MobileSheet::JournalConflicts,
+                    };
+                    state.open_sheet_from(sheet, Some("mobile.page.more_btn"), now_ms);
                     true
                 }
-                "mobile.sheet.doc_action.trash" => {
-                    state.move_doc_to_trash_scoped(&ws_id, &doc_id, now_ms)
+                DocAction::Trash => state.move_doc_to_trash_scoped(&ws_id, &doc_id, now_ms),
+            }
+        }
+        MobileSheet::Toc => {
+            let Some(entry) = node_id
+                .strip_prefix("mobile.sheet.toc.")
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| state.page_session.toc.get(i))
+            else {
+                return false;
+            };
+            let heading = entry.heading.clone();
+            state.reveal_toc_entry(heading, now_ms);
+            true
+        }
+        MobileSheet::JournalConflicts => {
+            let listed = |id: &str| state.listed_journal_conflicts().iter().any(|d| d.id == id);
+            if let Some(id) = node_id.strip_prefix("mobile.sheet.journal_conflict.doc.")
+                && listed(id)
+            {
+                let id = id.to_string();
+                state.close_sheet(now_ms);
+                state.open_document(&id, now_ms);
+                return true;
+            }
+            if let Some(id) = node_id.strip_prefix("mobile.sheet.journal_conflict.edit.")
+                && listed(id)
+            {
+                let id = id.to_string();
+                state.open_journal_conflict_ops(&id, now_ms);
+                return true;
+            }
+            false
+        }
+        MobileSheet::JournalConflictOps => {
+            let ws_id = state.active_workspace_id().to_string();
+            let Some(doc_id) = state.journal_conflict_target().map(str::to_string) else {
+                return false;
+            };
+            match node_id {
+                "mobile.sheet.journal_conflict.remove_mark" => {
+                    state.close_sheet(now_ms);
+                    state.remove_journal_date_scoped(&ws_id, &doc_id)
                 }
+                "mobile.sheet.journal_conflict.trash" => state.request_trash_doc_scoped(
+                    &ws_id,
+                    &doc_id,
+                    Some("mobile.sheet.journal_conflict.trash"),
+                    now_ms,
+                ),
                 _ => false,
             }
         }
-        MobileSheet::ConfirmDeleteDoc => {
-            if let Some(rest) = node_id.strip_prefix("app.sheet.delete_cancel.") {
-                let Some((ws_id, doc_id)) = crate::decode_scoped_doc_target(rest) else {
-                    return false;
-                };
-                if state
-                    .pending_delete_target
-                    .as_ref()
-                    .is_some_and(|(w, d)| w == ws_id && d == doc_id)
-                {
+        MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc => {
+            let kind = if state.active_sheet == MobileSheet::ConfirmTrashDoc {
+                "trash"
+            } else {
+                "delete"
+            };
+            let pending = |rest: &str| {
+                crate::decode_scoped_doc_target(rest)
+                    .filter(|(w, d)| {
+                        state
+                            .pending_delete_target
+                            .as_ref()
+                            .is_some_and(|(pw, pd)| pw == w && pd == d)
+                    })
+                    .map(|(w, d)| (w.to_string(), d.to_string()))
+            };
+            if let Some(rest) = node_id.strip_prefix(&format!("app.sheet.{kind}_cancel.")) {
+                if pending(rest).is_some() {
                     state.close_sheet(now_ms);
                     return true;
                 }
                 return false;
             }
-            if let Some(rest) = node_id.strip_prefix("app.sheet.delete_confirm.") {
-                let Some((ws_id, doc_id)) = crate::decode_scoped_doc_target(rest) else {
-                    return false;
+            if let Some(rest) = node_id.strip_prefix(&format!("app.sheet.{kind}_confirm."))
+                && let Some((ws_id, doc_id)) = pending(rest)
+            {
+                return if kind == "trash" {
+                    state.move_doc_to_trash_scoped(&ws_id, &doc_id, now_ms)
+                } else {
+                    state.delete_doc_permanently_scoped(&ws_id, &doc_id, now_ms)
                 };
-                if state
-                    .pending_delete_target
-                    .as_ref()
-                    .is_some_and(|(w, d)| w == ws_id && d == doc_id)
-                {
-                    return state.delete_doc_permanently_scoped(ws_id, doc_id, now_ms);
-                }
-                return false;
             }
             false
         }

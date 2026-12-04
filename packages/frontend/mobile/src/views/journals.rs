@@ -8,7 +8,10 @@ use ui::{
 use ui_kit::LogicalStyled;
 use ui_tokens::icons;
 
-use crate::{state::MobileAppState, strings::MobileStrings};
+use crate::{
+    state::{MobileAppState, MobileSheet},
+    strings::MobileStrings,
+};
 
 use super::{
     A11yBoundsMap, MobileFlexExt, MobilePalette, MobileShellView, a11y_bounds_probe,
@@ -279,6 +282,7 @@ pub(super) fn render_journals(
         strings.create_journal
     };
     let card_date = selected_date.clone();
+    let btn_conflict_date = selected_date.clone();
     let btn_date = selected_date;
 
     let today_card = div()
@@ -348,6 +352,53 @@ pub(super) fn render_journals(
         ))
         .child(cta_label);
 
+    // Same-day duplicates: a danger row that opens the conflict list of the selected date.
+    let conflicts_row = (!state.journal_conflicts_on(&btn_conflict_date).is_empty()).then(|| {
+        row_dir(dir)
+            .id("mobile.journals.conflicts_btn")
+            .snapshot("mobile.journals.conflicts_btn", Some("mobile.shell.root"))
+            .relative()
+            .w_full()
+            .h(px(46.0))
+            .flex_shrink(0.0)
+            .ps(px(14.0), dir)
+            .pe(px(14.0), dir)
+            .gap(px(10.0))
+            .rounded(px(12.0))
+            .bg(palette.danger_soft)
+            .on_click(cx.listener(|this, _, _, cx| {
+                let t = this.now_ms(cx);
+                this.state.open_sheet_from(
+                    MobileSheet::JournalConflicts,
+                    Some("mobile.journals.conflicts_btn"),
+                    t,
+                );
+                cx.notify();
+            }))
+            .child(a11y_bounds_probe(
+                "mobile.journals.conflicts_btn",
+                a11y_bounds.clone(),
+            ))
+            .child(
+                svg()
+                    .data(icons::TODAY.svg.as_bytes())
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_shrink(0.0)
+                    .text_color(palette.danger),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(14.0))
+                    .text_color(palette.danger)
+                    .align_start_for(dir)
+                    .child(strings.journal_conflicts),
+            )
+    });
+
     let mut content = div()
         .flex_1()
         .min_h(px(0.0))
@@ -368,6 +419,9 @@ pub(super) fn render_journals(
         );
     } else {
         content = content.child(today_card).child(create_btn);
+    }
+    if let Some(row) = conflicts_row {
+        content = content.child(row);
     }
 
     div()

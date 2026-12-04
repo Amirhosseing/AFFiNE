@@ -4,6 +4,7 @@
 mod drawer;
 mod explorer;
 mod explorer_rows;
+mod journal_conflicts;
 mod journals;
 mod page;
 mod page_directory;
@@ -14,6 +15,7 @@ mod settings;
 mod sheet;
 mod sheet_actions;
 mod tabs;
+mod toc_sheet;
 
 pub(crate) use journals::{shift_iso_date, week_days_for_date};
 pub(super) use palette::{MobilePalette, palette_for};

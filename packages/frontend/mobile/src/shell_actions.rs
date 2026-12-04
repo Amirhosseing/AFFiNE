@@ -341,6 +341,55 @@ impl MobileShellView {
             .delete_doc_permanently_scoped(ws_id, doc_id, now_ms)
     }
 
+    /// Single authoritative UI entry point for changing a document's primary mode.
+    pub fn set_doc_primary_mode_action(
+        &mut self,
+        ws_id: &str,
+        doc_id: &str,
+        mode: crate::state::DocMode,
+        now_ms: f64,
+    ) -> bool {
+        if let Some(shared) = &self.workspace_bridge {
+            let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
+            return match bridge.set_doc_primary_mode(
+                &mut self.state,
+                ws_id,
+                doc_id,
+                mode,
+                now_ms.max(1.0) as i64,
+            ) {
+                Ok(changed) => changed,
+                Err(_) => {
+                    self.state
+                        .set_sync_status(affine_client::WorkspaceSyncStatus::Offline);
+                    false
+                }
+            };
+        }
+        self.state.set_doc_primary_mode_scoped(ws_id, doc_id, mode)
+    }
+
+    /// Single authoritative UI entry point for removing a document's journal date.
+    pub fn remove_journal_date_action(&mut self, ws_id: &str, doc_id: &str, now_ms: f64) -> bool {
+        if let Some(shared) = &self.workspace_bridge {
+            let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
+            return match bridge.remove_journal_date(
+                &mut self.state,
+                ws_id,
+                doc_id,
+                now_ms.max(1.0) as i64,
+            ) {
+                Ok(changed) => changed,
+                Err(_) => {
+                    self.state
+                        .set_sync_status(affine_client::WorkspaceSyncStatus::Offline);
+                    false
+                }
+            };
+        }
+        self.state.remove_journal_date_scoped(ws_id, doc_id)
+    }
+
     /// Route accessibility actions that mutate workspace documents through `workspace_bridge`
     /// whenever one is mounted so screen-reader triggers share the exact same authoritative path.
     pub(crate) fn perform_bridged_a11y_action(
@@ -386,6 +435,39 @@ impl MobileShellView {
                 let crate::state::MobileRoute::Page(doc_id) = self.state.route.clone() else {
                     return Some(false);
                 };
+                Some(self.move_doc_to_trash_action(&ws_id, &doc_id, now_ms))
+            }
+            "mobile.sheet.doc_action.default_mode"
+                if self.state.active_sheet == crate::state::MobileSheet::DocActions =>
+            {
+                let ws_id = self.state.active_workspace_id().to_string();
+                let doc_id = self.state.page_doc_id()?.to_string();
+                let Some(crate::state::DocAction::DefaultMode(mode)) =
+                    self.state.doc_actions(&doc_id).first().copied()
+                else {
+                    return Some(false);
+                };
+                self.state.close_sheet(now_ms);
+                Some(self.set_doc_primary_mode_action(&ws_id, &doc_id, mode, now_ms))
+            }
+            "mobile.sheet.journal_conflict.remove_mark"
+                if self.state.active_sheet == crate::state::MobileSheet::JournalConflictOps =>
+            {
+                let ws_id = self.state.active_workspace_id().to_string();
+                let doc_id = self.state.journal_conflict_target()?.to_string();
+                self.state.close_sheet(now_ms);
+                Some(self.remove_journal_date_action(&ws_id, &doc_id, now_ms))
+            }
+            _ if node_id.starts_with("app.sheet.trash_confirm.")
+                && self.state.active_sheet == crate::state::MobileSheet::ConfirmTrashDoc =>
+            {
+                let rest = node_id.strip_prefix("app.sheet.trash_confirm.")?;
+                let (ws_id, doc_id) = crate::decode_scoped_doc_target(rest)?;
+                let pending = self.state.pending_delete_target.as_ref();
+                if !pending.is_some_and(|(w, d)| w == ws_id && d == doc_id) {
+                    return Some(false);
+                }
+                let (ws_id, doc_id) = (ws_id.to_string(), doc_id.to_string());
                 Some(self.move_doc_to_trash_action(&ws_id, &doc_id, now_ms))
             }
             _ if node_id.starts_with("mobile.page.trash_restore_btn.") => {

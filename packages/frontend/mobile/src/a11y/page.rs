@@ -33,6 +33,8 @@ pub(super) fn insert_page_a11y_nodes(
     let strings = locale.strings();
     let safe_top = safe.top;
     let derivation = state.derive_breadcrumb();
+    let toggles_readonly = !derivation.in_trash && state.page_toggles_readonly(doc_id);
+    let toggle_w = if toggles_readonly { 48.0 } else { 0.0 };
 
     if !derivation.should_hide_bar_on_mobile && !derivation.crumbs.is_empty() {
         let nav_bc_id = "app.nav.breadcrumb".to_string();
@@ -181,9 +183,9 @@ pub(super) fn insert_page_a11y_nodes(
             focused: false,
             bounds: AccessibilityBounds {
                 x: if is_rtl {
-                    content_left + 56.0
+                    content_left + 56.0 + toggle_w
                 } else {
-                    content_left + (content_w - 100.0).max(0.0)
+                    content_left + (content_w - 100.0 - toggle_w).max(0.0)
                 },
                 y: safe_top + 4.0,
                 width: 44.0,
@@ -224,9 +226,9 @@ pub(super) fn insert_page_a11y_nodes(
                 focused: false,
                 bounds: AccessibilityBounds {
                     x: if is_rtl {
-                        content_left + 104.0
+                        content_left + 104.0 + toggle_w
                     } else {
-                        content_left + (content_w - 168.0).max(0.0)
+                        content_left + (content_w - 168.0 - toggle_w).max(0.0)
                     },
                     y: safe_top + 14.0,
                     width: 64.0,
@@ -236,6 +238,42 @@ pub(super) fn insert_page_a11y_nodes(
             },
         );
         main_children.push(sync_id);
+    }
+
+    if toggles_readonly {
+        let toggle_id = "mobile.page.readonly_toggle".to_string();
+        let readonly = state.page_readonly(doc_id);
+        nodes.insert(
+            toggle_id.clone(),
+            AccessibilityNode {
+                id: toggle_id.clone(),
+                role: AccessibilityRole::Button,
+                name: if readonly {
+                    strings.readonly_toggle_read_only
+                } else {
+                    strings.readonly_toggle_editing
+                }
+                .to_string(),
+                value: None,
+                state: AccessibilityState {
+                    checked: Some(readonly),
+                    ..AccessibilityState::default()
+                },
+                focused: false,
+                bounds: AccessibilityBounds {
+                    x: if is_rtl {
+                        content_left + 56.0
+                    } else {
+                        content_left + (content_w - 100.0).max(0.0)
+                    },
+                    y: safe_top + 4.0,
+                    width: 44.0,
+                    height: 44.0,
+                },
+                children: Vec::new(),
+            },
+        );
+        main_children.push(toggle_id);
     }
 
     if !derivation.in_trash {

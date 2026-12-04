@@ -6,7 +6,10 @@ use affine_client::{
     AccessibilityBounds, AccessibilityNode, AccessibilityRole, AccessibilityState,
 };
 
-use crate::{state::MobileAppState, views::week_days_for_date};
+use crate::{
+    state::{MobileAppState, MobileSheet},
+    views::week_days_for_date,
+};
 
 /// Publish the Journals header buttons, week strip, and journal call-to-action.
 pub(super) fn insert_journals_a11y_nodes(
@@ -127,6 +130,35 @@ pub(super) fn insert_journals_a11y_nodes(
         },
     );
     main_children.push(cta_id);
+
+    if !state
+        .journal_conflicts_on(&state.selected_journal_date)
+        .is_empty()
+    {
+        let conflicts_id = "mobile.journals.conflicts_btn".to_string();
+        nodes.insert(
+            conflicts_id.clone(),
+            AccessibilityNode {
+                id: conflicts_id.clone(),
+                role: AccessibilityRole::Button,
+                name: strings.journal_conflicts.to_string(),
+                value: None,
+                state: AccessibilityState {
+                    expanded: Some(state.active_sheet == MobileSheet::JournalConflicts),
+                    ..AccessibilityState::default()
+                },
+                focused: false,
+                bounds: AccessibilityBounds {
+                    x: content_left + 16.0,
+                    y: safe_top + 310.0,
+                    width: strip_w,
+                    height: 46.0,
+                },
+                children: Vec::new(),
+            },
+        );
+        main_children.push(conflicts_id);
+    }
 }
 
 /// Publish the Search field, clear button, and the shared ordered search hits.

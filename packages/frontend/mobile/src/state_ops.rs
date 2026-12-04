@@ -91,6 +91,7 @@ impl MobileAppState {
                     is_favorite: false,
                     trashed: false,
                     journal_date: None,
+                    primary_mode: crate::state::DocMode::Page,
                     clock: 1,
                     outgoing_edges: Vec::new(),
                     blocks: Vec::new(),
@@ -177,6 +178,7 @@ impl MobileAppState {
                     is_favorite: false,
                     trashed: false,
                     journal_date: Some(date.to_string()),
+                    primary_mode: crate::state::DocMode::Page,
                     clock: 1,
                     outgoing_edges: Vec::new(),
                     blocks: Vec::new(),
@@ -291,7 +293,10 @@ impl MobileAppState {
         }
         if pending_hit {
             self.pending_delete_target = None;
-            if self.active_sheet == MobileSheet::ConfirmDeleteDoc {
+            if matches!(
+                self.active_sheet,
+                MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc
+            ) {
                 self.close_sheet(now_ms);
             }
         }

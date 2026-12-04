@@ -142,6 +142,40 @@ pub(super) fn render_page(
                             .text_color(palette.text_secondary),
                     ),
             );
+            if !derivation.in_trash && state.page_toggles_readonly(doc_id) {
+                // `readonly-toggle-button`: shows the mode the page is in, a tap flips it.
+                let icon = if state.page_readonly(doc_id) {
+                    icons::LOCK
+                } else {
+                    icons::EDIT
+                };
+                trailing = trailing.child(
+                    div()
+                        .id("mobile.page.readonly_toggle")
+                        .snapshot("mobile.page.readonly_toggle", Some("mobile.shell.root"))
+                        .relative()
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.toggle_page_readonly();
+                            cx.notify();
+                        }))
+                        .child(a11y_bounds_probe(
+                            "mobile.page.readonly_toggle",
+                            a11y_bounds.clone(),
+                        ))
+                        .child(
+                            svg()
+                                .data(icon.svg.as_bytes())
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .text_color(palette.text_secondary),
+                        ),
+                );
+            }
             if !derivation.in_trash {
                 trailing = trailing.child(
                     div()

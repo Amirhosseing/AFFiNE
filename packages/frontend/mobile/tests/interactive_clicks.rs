@@ -32,6 +32,14 @@ struct TestApp {
 
 impl TestApp {
     fn launch(width: u32, height: u32, locale: MobileLocale) -> Self {
+        Self::launch_with_state(
+            width,
+            height,
+            seed_showcase_state(locale, ThemeMode::Light, "2026-11-25"),
+        )
+    }
+
+    fn launch_with_state(width: u32, height: u32, state: affine_mobile::MobileAppState) -> Self {
         let platform = HeadlessPlatform::new(width, height, 1.0);
         let handle_cell: Rc<RefCell<Option<WindowHandle<MobileShellView>>>> =
             Rc::new(RefCell::new(None));
@@ -39,7 +47,6 @@ impl TestApp {
 
         let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
             register_mobile_fonts(cx).expect("register mobile fonts");
-            let state = seed_showcase_state(locale, ThemeMode::Light, "2026-11-25");
             let win = cx
                 .open_window(
                     WindowOptions {
@@ -71,6 +78,23 @@ impl TestApp {
             window_handle,
             headless_win,
         }
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&MobileShellView, &ui::App) -> R) -> R {
+        self.app
+            .update(|cx| self.window_handle.update(cx, |v, _, cx| f(v, cx)))
+            .expect("read shell")
+    }
+
+    fn has_element(&self, id: &str) -> bool {
+        self.headless_win.request_frame();
+        self.app
+            .update(|cx| {
+                self.window_handle.update(cx, |_, window, _| {
+                    window.frame_snapshot().elements.contains_key(id)
+                })
+            })
+            .expect("read snapshot")
     }
 
     fn click_id(&self, id_or_prefix: &str) {
@@ -1204,6 +1228,7 @@ fn explorer_scrolls_30_docs_keeps_tabbar_fixed_and_opens_30th_doc() {
                             is_favorite: false,
                             trashed: false,
                             journal_date: None,
+                            primary_mode: affine_mobile::state::DocMode::Page,
                             clock: 1,
                             outgoing_edges: Vec::new(),
                             blocks: Vec::new(),
@@ -1297,6 +1322,7 @@ fn touch_swipe_scrolls_30_docs_without_accidental_click_and_back_restores_scroll
                             is_favorite: false,
                             trashed: false,
                             journal_date: None,
+                            primary_mode: affine_mobile::state::DocMode::Page,
                             clock: 1,
                             outgoing_edges: Vec::new(),
                             blocks: Vec::new(),
@@ -1450,6 +1476,7 @@ fn mouse_drag_off_list_and_hover_does_not_scroll_or_open_doc() {
                             is_favorite: false,
                             trashed: false,
                             journal_date: None,
+                            primary_mode: affine_mobile::state::DocMode::Page,
                             clock: 1,
                             outgoing_edges: Vec::new(),
                             blocks: Vec::new(),
@@ -1509,5 +1536,366 @@ fn mouse_drag_off_list_and_hover_does_not_scroll_or_open_doc() {
     assert_eq!(
         scroll_y, 0.0,
         "mouse drag off-list and subsequent unpressed hover must not scroll Explorer"
+    );
+}
+
+#[test]
+fn doc_actions_view_switch_default_mode_and_header_readonly_toggle_drive_the_editor() {
+    use affine_mobile::state::DocMode;
+    use playground::PlaygroundMode;
+
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    let editor = |t: &TestApp| {
+        t.read(|v, cx| {
+            let pv = v.page_editor().expect("editor").read(cx);
+            (pv.mode(), pv.page_readonly())
+        })
+    };
+    assert_eq!(editor(&t), (PlaygroundMode::Page, false));
+    assert!(t.has_element("mobile.page.readonly_toggle"));
+
+    // Header toggle: Editing -> Read-only -> Editing.
+    for readonly in [true, false] {
+        t.click_id("mobile.page.readonly_toggle");
+        assert_eq!(editor(&t), (PlaygroundMode::Page, readonly));
+    }
+
+    // `EditorModeSwitch` changes the view only and closes the menu.
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.mode.edgeless");
+    assert_eq!(editor(&t).0, PlaygroundMode::Edgeless);
+    let (sheet, primary) = t.read(|v, _| {
+        (
+            v.state.active_sheet,
+            v.state.doc_by_id("doc-arch").unwrap().primary_mode,
+        )
+    });
+    assert_eq!((sheet, primary), (MobileSheet::None, DocMode::Page));
+    assert!(
+        !t.has_element("mobile.page.readonly_toggle"),
+        "Edgeless stays read-only on mobile"
+    );
+
+    // `Default to Edgeless mode` then `Default to Page mode` set the primary and view modes.
+    for (mode, view) in [
+        (DocMode::Edgeless, PlaygroundMode::Edgeless),
+        (DocMode::Page, PlaygroundMode::Page),
+    ] {
+        t.click_id("mobile.page.more_btn");
+        t.click_id("mobile.sheet.doc_action.default_mode");
+        let primary = t.read(|v, _| v.state.doc_by_id("doc-arch").unwrap().primary_mode);
+        assert_eq!((primary, editor(&t).0), (mode, view));
+    }
+}
+
+#[test]
+fn toc_sheet_lists_title_and_headings_and_reveals_the_tapped_heading() {
+    use blocksuite_playground_doc::schema::ParagraphType;
+
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    add_headings(
+        &t,
+        [
+            (
+                "toc-h1".to_string(),
+                ParagraphType::H1,
+                "Overview".to_string(),
+            ),
+            (
+                "toc-h2".to_string(),
+                ParagraphType::H2,
+                "Gestures".to_string(),
+            ),
+        ],
+    );
+
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.toc");
+    let toc = t.read(|v, _| {
+        v.state
+            .page_session
+            .toc
+            .iter()
+            .map(|e| (e.level, e.text.clone()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        toc,
+        [
+            (0, "Mobile Shell & Breadcrumb Spec".to_string()),
+            (1, "Overview".to_string()),
+            (2, "Gestures".to_string()),
+        ]
+    );
+    assert!(t.has_element("mobile.sheet.toc.2"));
+
+    t.click_id("mobile.sheet.toc.2");
+    let (sheet, active) = t.read(|v, cx| {
+        let pv = v.page_editor().expect("editor").read(cx);
+        (
+            v.state.active_sheet,
+            pv.active_outline_heading().map(str::to_string),
+        )
+    });
+    assert_eq!(sheet, MobileSheet::None);
+    assert_eq!(active.as_deref(), Some("toc-h2"));
+}
+
+#[test]
+fn journal_conflicts_open_a_same_day_journal_and_remove_its_journal_mark() {
+    let t = launch_on_journal_with_twin();
+
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.journal_conflicts");
+    for id in ["doc-journal", "doc-journal-twin"] {
+        assert!(t.has_element(&format!("mobile.sheet.journal_conflict.doc.{id}")));
+    }
+    t.click_id("mobile.sheet.journal_conflict.doc.doc-journal-twin");
+    let route = t.read(|v, _| v.state.route.clone());
+    assert_eq!(route, MobileRoute::Page("doc-journal-twin".into()));
+
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.journal_conflicts");
+    t.click_id("mobile.sheet.journal_conflict.edit.doc-journal");
+    t.click_id("mobile.sheet.journal_conflict.remove_mark");
+    let (journal, twin, sheet) = t.read(|v, _| {
+        (
+            v.state
+                .doc_by_id("doc-journal")
+                .unwrap()
+                .journal_date
+                .clone(),
+            v.state
+                .doc_by_id("doc-journal-twin")
+                .unwrap()
+                .journal_date
+                .clone(),
+            v.state.active_sheet,
+        )
+    });
+    assert_eq!(journal, None);
+    assert_eq!(twin.as_deref(), Some("2026-11-25"));
+    assert_eq!(sheet, MobileSheet::None);
+    t.click_id("mobile.page.more_btn");
+    assert!(
+        !t.has_element("mobile.sheet.doc_action.journal_conflicts"),
+        "one journal left for the day"
+    );
+}
+
+/// Append headings `(block id, level, text)` to `doc-arch` in the embedded editor.
+fn add_headings(
+    t: &TestApp,
+    headings: impl IntoIterator<
+        Item = (
+            String,
+            blocksuite_playground_doc::schema::ParagraphType,
+            String,
+        ),
+    >,
+) {
+    use blocksuite_playground_doc::schema::BlockSpec;
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                let editor = v.page_editor().expect("editor").clone();
+                editor.update(cx, |pv, cx| {
+                    pv.edit_document(cx, |doc| {
+                        let page = doc.workspace.page_mut("doc-arch").expect("page");
+                        for (id, kind, text) in headings {
+                            let spec = BlockSpec::Paragraph {
+                                paragraph_type: kind,
+                                text,
+                            };
+                            page.add_block(id, spec, Some("note-root"), None, 1)
+                                .expect("add heading");
+                        }
+                    });
+                });
+            })
+        })
+        .unwrap();
+}
+
+/// The shell on `doc-journal` with a second untrashed journal of the same date.
+fn launch_on_journal_with_twin() -> TestApp {
+    let mut state = seed_showcase_state(MobileLocale::En, ThemeMode::Light, "2026-11-25");
+    let ws = state.active_workspace_mut();
+    let mut twin = ws.doc("doc-journal").expect("journal").clone();
+    twin.id = "doc-journal-twin".into();
+    twin.title = "Journal twin".into();
+    ws.docs_mut().push(twin);
+    let t = TestApp::launch_with_state(390, 844, state);
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                v.state
+                    .open_doc("doc-journal", Origin::Direct(DirectKind::AllDocs));
+                cx.notify();
+            })
+        })
+        .unwrap();
+    t
+}
+
+#[test]
+fn toc_sheet_scrolls_32_headings_to_the_last_one_and_reveals_it() {
+    use blocksuite_playground_doc::schema::ParagraphType;
+
+    let t = TestApp::launch(390, 844, MobileLocale::En);
+    t.click_id("mobile.home.doc.doc-arch");
+    add_headings(
+        &t,
+        (1..=32).map(|i| {
+            (
+                format!("toc-{i}"),
+                ParagraphType::H2,
+                format!("Section {i}"),
+            )
+        }),
+    );
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.toc");
+    let last = "mobile.sheet.toc.32";
+    let visible = |t: &TestApp| {
+        t.headless_win.request_frame();
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |_, window, _| {
+                    let snap = window.frame_snapshot();
+                    let panel = snap.elements["mobile.sheet.panel"].bounds;
+                    snap.elements.get(last).is_some_and(|row| {
+                        row.bounds.y >= panel.y
+                            && row.bounds.y + row.bounds.height <= panel.y + panel.height
+                    })
+                })
+            })
+            .unwrap()
+    };
+    assert!(!visible(&t), "33 rows overflow the sheet");
+
+    let mut scrolls = Vec::new();
+    for _ in 0..12 {
+        t.headless_win
+            .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+                position: point(px(195.0), px(700.0)),
+                delta: ui::ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+                modifiers: ui::Modifiers::default(),
+                touch_phase: ui::TouchPhase::Moved,
+                ..Default::default()
+            }));
+        t.platform.run_until_parked();
+        t.headless_win.request_frame();
+        scrolls.push(t.read(|v, _| v.state.sheet_scroll_y));
+    }
+    let max = t.read(|v, _| v.state.sheet_extent.max_scroll());
+    assert!(max > 360.0, "the scroll range follows the content: {max}");
+    assert_eq!(scrolls.last().copied(), Some(max), "{scrolls:?}");
+    assert!(visible(&t), "the last heading scrolls into the sheet");
+
+    t.click_id(last);
+    let (sheet, active) = t.read(|v, cx| {
+        let pv = v.page_editor().expect("editor").read(cx);
+        (
+            v.state.active_sheet,
+            pv.active_outline_heading().map(str::to_string),
+        )
+    });
+    assert_eq!(sheet, MobileSheet::None);
+    assert_eq!(active.as_deref(), Some("toc-32"));
+}
+
+#[test]
+fn journal_conflict_move_to_trash_writes_only_after_confirmation() {
+    let t = launch_on_journal_with_twin();
+    let trashed =
+        |t: &TestApp| t.read(|v, _| v.state.doc_by_id("doc-journal-twin").unwrap().trashed);
+    let open_confirm = |t: &TestApp| {
+        t.click_id("mobile.page.more_btn");
+        t.click_id("mobile.sheet.doc_action.journal_conflicts");
+        t.click_id("mobile.sheet.journal_conflict.edit.doc-journal-twin");
+        t.click_id("mobile.sheet.journal_conflict.trash");
+        assert_eq!(
+            t.read(|v, _| v.state.active_sheet),
+            MobileSheet::ConfirmTrashDoc
+        );
+        assert!(!trashed(t), "opening the confirmation writes nothing");
+    };
+
+    open_confirm(&t);
+    t.click_id("app.sheet.trash_cancel.");
+    assert_eq!(t.read(|v, _| v.state.active_sheet), MobileSheet::None);
+    assert!(!trashed(&t), "Cancel writes nothing");
+
+    // The accessibility action shares the confirmation: it writes nothing until confirmed.
+    t.click_id("mobile.page.more_btn");
+    t.click_id("mobile.sheet.doc_action.journal_conflicts");
+    t.click_id("mobile.sheet.journal_conflict.edit.doc-journal-twin");
+    let a11y = |t: &TestApp, id: &str| {
+        t.app
+            .update(|cx| {
+                t.window_handle.update(cx, |v, _, cx| {
+                    v.perform_a11y_action(id, MobileA11yAction::Activate, cx)
+                })
+            })
+            .unwrap()
+    };
+    assert!(a11y(&t, "mobile.sheet.journal_conflict.trash"));
+    assert_eq!(
+        t.read(|v, _| v.state.active_sheet),
+        MobileSheet::ConfirmTrashDoc
+    );
+    assert!(
+        !trashed(&t),
+        "the accessibility action opens the confirmation only"
+    );
+    t.headless_win.request_frame();
+    let confirm_id = format!(
+        "app.sheet.trash_confirm.{}",
+        affine_mobile::encode_scoped_doc_target("ws-mobile-rust", "doc-journal-twin")
+    );
+    assert!(a11y(&t, &confirm_id));
+    let (twin, journal, route) = t.read(|v, _| {
+        (
+            v.state.doc_by_id("doc-journal-twin").unwrap().trashed,
+            v.state.doc_by_id("doc-journal").unwrap().trashed,
+            v.state.route.clone(),
+        )
+    });
+    assert!(twin && !journal, "only the target journal moves to trash");
+    assert_eq!(route, MobileRoute::Page("doc-journal".into()));
+}
+
+#[test]
+fn journals_tab_conflict_row_lists_same_day_journals_and_opens_one() {
+    let t = launch_on_journal_with_twin();
+    t.app
+        .update(|cx| {
+            t.window_handle.update(cx, |v, _, cx| {
+                v.state.switch_tab(affine_mobile::MobileTab::Journals, 0.0);
+                cx.notify();
+            })
+        })
+        .unwrap();
+    assert!(t.has_element("mobile.journals.conflicts_btn"));
+    t.click_id("mobile.journals.conflicts_btn");
+    assert_eq!(
+        t.read(|v, _| v.state.active_sheet),
+        MobileSheet::JournalConflicts
+    );
+    for id in ["doc-journal", "doc-journal-twin"] {
+        assert!(t.has_element(&format!("mobile.sheet.journal_conflict.doc.{id}")));
+    }
+    t.click_id("mobile.sheet.journal_conflict.doc.doc-journal-twin");
+    let route = t.read(|v, _| v.state.route.clone());
+    assert_eq!(route, MobileRoute::Page("doc-journal-twin".into()));
+
+    t.click_id("mobile.page.back_btn");
+    t.click_id("mobile.journals.day.2026-11-24");
+    assert!(
+        !t.has_element("mobile.journals.conflicts_btn"),
+        "a date with one journal or none has no conflict row"
     );
 }

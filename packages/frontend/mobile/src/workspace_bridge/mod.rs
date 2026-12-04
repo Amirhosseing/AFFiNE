@@ -17,7 +17,7 @@ use affine_store::workspace_db::{
 };
 use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
 
-use crate::state::{MobileAppState, MobileDocBlock, MobileDocRecord};
+use crate::state::{DocMode, MobileAppState, MobileDocBlock, MobileDocRecord};
 
 fn body_preview_from_blocks(blocks: &[MobileDocBlock]) -> String {
     blocks
@@ -357,7 +357,7 @@ impl MobileWorkspaceBridge {
         {
             return;
         }
-        let (persisted_pages, journals, favorites) = {
+        let (persisted_pages, journals, favorites, edgeless) = {
             let dir = self.session.directory().lock_directory();
             let db = dir.db();
             let pages = db.root().list_pages().unwrap_or_default();
@@ -367,7 +367,11 @@ impl MobileWorkspaceBridge {
                 .unwrap_or_default();
             let mut journals = BTreeMap::new();
             let mut favorites = HashSet::new();
+            let mut edgeless = HashSet::new();
             for row in prop_rows {
+                if DocMode::from_wire(row.primary_mode.as_deref()) == DocMode::Edgeless {
+                    edgeless.insert(row.id.clone());
+                }
                 if let Some(date) = row.journal {
                     journals.insert(row.id.clone(), date);
                 }
@@ -380,7 +384,7 @@ impl MobileWorkspaceBridge {
                     favorites.insert(row.id);
                 }
             }
-            (pages, journals, favorites)
+            (pages, journals, favorites, edgeless)
         };
         let persisted_ids: HashSet<String> = persisted_pages.iter().map(|p| p.id.clone()).collect();
         let ws_id = state.active_workspace_id().to_string();
@@ -421,6 +425,11 @@ impl MobileWorkspaceBridge {
             let updated_at_ms = page.updated_date_ms.unwrap_or(page.create_date_ms);
             let journal_date = journals.get(&page.id).cloned();
             let is_favorite = favorites.contains(&page.id);
+            let primary_mode = if edgeless.contains(&page.id) {
+                DocMode::Edgeless
+            } else {
+                DocMode::Page
+            };
             if let Some(existing) = ws.doc(&page.id) {
                 let title = if page.title.is_empty() {
                     existing.title.clone()
@@ -432,7 +441,8 @@ impl MobileWorkspaceBridge {
                     && existing.updated_at_ms == updated_at_ms
                     && existing.is_favorite == is_favorite
                     && existing.trashed == page.trashed
-                    && existing.journal_date == journal_date;
+                    && existing.journal_date == journal_date
+                    && existing.primary_mode == primary_mode;
                 if !unchanged && let Some(doc) = ws.doc_mut(&page.id) {
                     doc.title = title.clone();
                     doc.tags = page.tags;
@@ -440,6 +450,7 @@ impl MobileWorkspaceBridge {
                     doc.is_favorite = is_favorite;
                     doc.trashed = page.trashed;
                     doc.journal_date = journal_date;
+                    doc.primary_mode = primary_mode;
                 }
                 self.synced_state_title.insert(page.id, title);
             } else {
@@ -455,6 +466,7 @@ impl MobileWorkspaceBridge {
                     is_favorite,
                     trashed: page.trashed,
                     journal_date,
+                    primary_mode,
                     clock: 1,
                     outgoing_edges: Vec::new(),
                     blocks: Vec::new(),
@@ -597,6 +609,7 @@ impl MobileWorkspaceBridge {
                     is_favorite: false,
                     trashed: false,
                     journal_date: None,
+                    primary_mode: DocMode::Page,
                     clock: 1,
                     outgoing_edges: Vec::new(),
                     blocks: Vec::new(),

@@ -6,7 +6,7 @@ use affine_client::{
     AccessibilityBounds, AccessibilityNode, AccessibilityRole, AccessibilityState, ContextState,
 };
 
-use crate::state::{MobileAppState, MobileRoute, MobileSheet};
+use crate::state::{DocAction, MobileAppState, MobileRoute, MobileSheet, VIEW_MODE_SWITCH};
 
 use super::SafeAreaMetrics;
 
@@ -137,7 +137,9 @@ pub(super) fn insert_sheet_a11y_nodes(
                     .collect(),
             );
         }
-        MobileSheet::ConfirmDeleteDoc => {
+        MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc => {
+            let trash = state.active_sheet == MobileSheet::ConfirmTrashDoc;
+            let kind = if trash { "trash" } else { "delete" };
             let (ws_id, doc_id) = state
                 .pending_delete_target
                 .clone()
@@ -145,45 +147,92 @@ pub(super) fn insert_sheet_a11y_nodes(
             let scoped = crate::encode_scoped_doc_target(&ws_id, &doc_id);
             cols.push(vec![
                 (
-                    format!("app.sheet.delete_cancel.{scoped}"),
+                    format!("app.sheet.{kind}_cancel.{scoped}"),
                     strings.cancel_label.to_string(),
                     false,
                     44.0,
                 ),
                 (
-                    format!("app.sheet.delete_confirm.{scoped}"),
-                    strings.delete_permanently_label.to_string(),
+                    format!("app.sheet.{kind}_confirm.{scoped}"),
+                    if trash {
+                        strings.confirm_trash_action
+                    } else {
+                        strings.delete_permanently_label
+                    }
+                    .to_string(),
                     false,
                     44.0,
                 ),
             ]);
         }
         MobileSheet::DocActions => {
-            let doc_id = match &state.route {
-                MobileRoute::Page(id) => id.clone(),
-                _ => String::new(),
-            };
-            let is_fav = state.doc_by_id(&doc_id).is_some_and(|d| d.is_favorite);
-            let fav_label = if is_fav {
-                strings.remove_from_favorites
-            } else {
-                strings.add_to_favorites
-            };
+            let doc_id = state.page_doc_id().unwrap_or_default().to_string();
+            let view_mode = state.page_view_mode(&doc_id);
+            let mut col: Vec<(String, String, bool, f32)> = VIEW_MODE_SWITCH
+                .iter()
+                .map(|(mode, label, id)| {
+                    (id.to_string(), label.to_string(), *mode == view_mode, 22.0)
+                })
+                .collect();
+            col.extend(state.doc_actions(&doc_id).into_iter().map(|action| {
+                (
+                    action.a11y_id().to_string(),
+                    action.label(strings).to_string(),
+                    action == (DocAction::Favorite { favorited: true }),
+                    48.0,
+                )
+            }));
+            cols.push(col);
+        }
+        MobileSheet::Toc => {
+            cols.push(
+                state
+                    .page_session
+                    .toc
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        (
+                            format!("mobile.sheet.toc.{i}"),
+                            e.text.clone(),
+                            e.active,
+                            44.0,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        MobileSheet::JournalConflicts => {
+            let locale = state.locale();
+            let doc_id = state.page_doc_id().unwrap_or_default();
+            let mut col = Vec::new();
+            for doc in state.listed_journal_conflicts() {
+                let title = doc.display_title(locale);
+                col.push((
+                    format!("mobile.sheet.journal_conflict.doc.{}", doc.id),
+                    format!("{title}, {}", strings.journal_duplicated),
+                    doc.id == doc_id,
+                    48.0,
+                ));
+                col.push((
+                    format!("mobile.sheet.journal_conflict.edit.{}", doc.id),
+                    format!("{title}, {}", strings.doc_actions_title),
+                    false,
+                    0.0,
+                ));
+            }
+            cols.push(col);
+        }
+        MobileSheet::JournalConflictOps => {
             cols.push(vec![
                 (
-                    "mobile.sheet.doc_action.favorite".to_string(),
-                    fav_label.to_string(),
-                    is_fav,
-                    48.0,
-                ),
-                (
-                    "mobile.sheet.doc_action.location_trail".to_string(),
-                    strings.location_trail_title.to_string(),
+                    "mobile.sheet.journal_conflict.remove_mark".to_string(),
+                    strings.journal_remove_mark.to_string(),
                     false,
                     48.0,
                 ),
                 (
-                    "mobile.sheet.doc_action.trash".to_string(),
+                    "mobile.sheet.journal_conflict.trash".to_string(),
                     strings.move_to_trash.to_string(),
                     false,
                     48.0,
@@ -266,7 +315,7 @@ pub(super) fn insert_sheet_a11y_nodes(
     let mut sheet_children = Vec::new();
     if !matches!(
         state.active_sheet,
-        MobileSheet::ConfirmDeleteDoc | MobileSheet::WorkspaceDrawer
+        MobileSheet::ConfirmDeleteDoc | MobileSheet::ConfirmTrashDoc | MobileSheet::WorkspaceDrawer
     ) {
         let done_w = 56.0_f32;
         let done_x = if is_rtl {
@@ -347,6 +396,11 @@ pub(super) fn insert_sheet_a11y_nodes(
         MobileSheet::LocationAndTrail => strings.location_trail_title,
         MobileSheet::Backlinks => strings.backlinks_label,
         MobileSheet::ConfirmDeleteDoc => strings.confirm_delete_title,
+        MobileSheet::ConfirmTrashDoc => strings.confirm_trash_title,
+        MobileSheet::Toc => strings.toc_title,
+        MobileSheet::JournalConflicts | MobileSheet::JournalConflictOps => {
+            strings.journal_conflicts
+        }
         MobileSheet::None => "",
     };
     nodes.insert(

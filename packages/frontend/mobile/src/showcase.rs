@@ -99,6 +99,7 @@ fn build_primary_workspace(locale: MobileLocale, today_date: &str) -> WorkspaceD
             is_favorite: true,
             trashed: false,
             journal_date: None,
+            primary_mode: crate::state::DocMode::Page,
             clock: 3,
             outgoing_edges: Vec::new(),
             blocks: vec![MobileDocBlock::Paragraph {
@@ -127,6 +128,7 @@ fn build_primary_workspace(locale: MobileLocale, today_date: &str) -> WorkspaceD
             is_favorite: true,
             trashed: false,
             journal_date: None,
+            primary_mode: crate::state::DocMode::Page,
             clock: 2,
             outgoing_edges: vec![DocRefEdge {
                 source_doc_id: "doc-sync".into(),
@@ -156,6 +158,7 @@ fn build_primary_workspace(locale: MobileLocale, today_date: &str) -> WorkspaceD
             is_favorite: false,
             trashed: false,
             journal_date: Some(today_date.to_string()),
+            primary_mode: crate::state::DocMode::Page,
             clock: 1,
             outgoing_edges: vec![DocRefEdge {
                 source_doc_id: "doc-journal".into(),
@@ -178,6 +181,7 @@ fn build_primary_workspace(locale: MobileLocale, today_date: &str) -> WorkspaceD
             is_favorite: false,
             trashed: true,
             journal_date: None,
+            primary_mode: crate::state::DocMode::Page,
             clock: 1,
             outgoing_edges: Vec::new(),
             blocks: Vec::new(),
@@ -287,6 +291,7 @@ fn build_personal_workspace(locale: MobileLocale) -> WorkspaceData {
             is_favorite: true,
             trashed: false,
             journal_date: None,
+            primary_mode: crate::state::DocMode::Page,
             clock: 1,
             outgoing_edges: Vec::new(),
             blocks: Vec::new(),
@@ -304,6 +309,7 @@ fn build_personal_workspace(locale: MobileLocale) -> WorkspaceData {
             is_favorite: false,
             trashed: false,
             journal_date: None,
+            primary_mode: crate::state::DocMode::Page,
             clock: 1,
             outgoing_edges: vec![DocRefEdge {
                 source_doc_id: "doc-personal-2".into(),
@@ -416,5 +422,7 @@ pub fn seed_showcase_state(
         system_dark: matches!(theme, ThemeMode::Dark),
         font_scale: 1.0,
         drawer_filter: String::new(),
+        page_session: Default::default(),
+        sheet_extent: Default::default(),
     }
 }

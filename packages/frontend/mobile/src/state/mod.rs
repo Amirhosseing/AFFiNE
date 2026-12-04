@@ -2,6 +2,7 @@
 //! 10-group settings, and `MobileBackCoordinator`.
 
 mod derived;
+mod page_session;
 mod workspace;
 
 use std::ops::Range;
@@ -15,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use ui_kit::{MicroIconKind, Sheet};
 use ui_tokens::ThemeMode;
 
+pub use affine_store::directory::DocMode;
 pub use derived::WorkStats;
 pub(crate) use derived::cached;
+pub use page_session::{DocAction, PageSession, TocEntry, VIEW_MODE_SWITCH};
 pub use workspace::{
     MobileCollection, MobileDocBlock, MobileDocRecord, WorkspaceData, WorkspaceSummary,
 };
@@ -78,6 +81,23 @@ pub enum MobileSheet {
     LocationAndTrail,
     Backlinks,
     ConfirmDeleteDoc,
+    ConfirmTrashDoc,
+    Toc,
+    JournalConflicts,
+    JournalConflictOps,
+}
+
+/// Heights of the open sheet's scroll viewport and content, measured at paint time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SheetScrollExtent {
+    pub viewport: f32,
+    pub content: f32,
+}
+
+impl SheetScrollExtent {
+    pub fn max_scroll(self) -> f32 {
+        (self.content - self.viewport).max(0.0)
+    }
 }
 
 /// Appearance mode preference in Settings.
@@ -246,7 +266,8 @@ pub struct MobileAppState {
     pub active_sheet: MobileSheet,
     /// Retains the sheet kind while its closing transition finishes so content never flashes empty.
     pub closing_sheet: Option<MobileSheet>,
-    /// Scoped `(workspace_id, doc_id)` awaiting confirmation in `MobileSheet::ConfirmDeleteDoc`.
+    /// Scoped `(workspace_id, doc_id)` awaiting confirmation in `MobileSheet::ConfirmDeleteDoc`
+    /// or `MobileSheet::ConfirmTrashDoc`.
     pub pending_delete_target: Option<(String, String)>,
     /// Accessibility node ID of the control that opened the active sheet (restored on close).
     pub sheet_trigger_a11y_id: Option<String>,
@@ -262,6 +283,8 @@ pub struct MobileAppState {
     pub settings_scroll_y: f32,
     pub page_scroll_y: f32,
     pub sheet_scroll_y: f32,
+    /// Measured scroll viewport and content heights of the open sheet.
+    pub sheet_extent: SheetScrollExtent,
     pub today_date: String,
     pub selected_journal_date: String,
     pub search_query: String,
@@ -272,6 +295,7 @@ pub struct MobileAppState {
     pub system_dark: bool,
     pub font_scale: f32,
     pub drawer_filter: String,
+    pub page_session: PageSession,
 }
 
 impl MobileAppState {
@@ -300,6 +324,7 @@ impl MobileAppState {
             return;
         }
         self.active_workspace_idx = idx;
+        self.page_session = PageSession::default();
         self.selected_journal_date = self.today_date.clone();
         self.search_query.clear();
         self.search_selection = 0..0;
@@ -460,6 +485,7 @@ impl MobileAppState {
         self.active_sheet = sheet;
         self.closing_sheet = None;
         self.sheet_scroll_y = 0.0;
+        self.sheet_extent = SheetScrollExtent::default();
         self.sheet_trigger_a11y_id = trigger_a11y_id.map(str::to_string);
         self.focused_a11y_id = Some("app.sheet.dialog".to_string());
         self.sheet_motion.open(now_ms);
@@ -608,16 +634,6 @@ impl MobileAppState {
 
     pub fn doc_by_id(&self, id: &str) -> Option<&MobileDocRecord> {
         self.active_workspace().doc(id)
-    }
-
-    /// Whether the current history entry shows a trashed document (or Trash itself), matching
-    /// `BreadcrumbDerivation::in_trash` without deriving the breadcrumb.
-    pub fn current_entry_in_trash(&self) -> bool {
-        match self.active_workspace().history.current().map(|e| &e.target) {
-            Some(NavTarget::Doc(id)) => self.doc_by_id(id).is_some_and(|d| d.trashed),
-            Some(NavTarget::Trash) => true,
-            _ => false,
-        }
     }
 
     pub fn forest_state(&mut self) -> FolderForestState {

@@ -417,6 +417,7 @@ pub(super) fn run_gallery(args: GalleryArgs) -> Result<()> {
                         is_favorite: false,
                         trashed: false,
                         journal_date: None,
+                        primary_mode: affine_mobile::state::DocMode::Page,
                         clock: 1,
                         outgoing_edges: Vec::new(),
                         blocks: Vec::new(),
