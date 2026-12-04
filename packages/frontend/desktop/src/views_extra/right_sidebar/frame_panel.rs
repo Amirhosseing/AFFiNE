@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -25,12 +25,15 @@ use ui_tokens::ThemeMode;
 
 use crate::{
     DesktopFlexExt, DesktopPalette, DocViewMode, playground_theme_for, split_view::PaneId,
-    workbench::DesktopShellView,
+    views_extra::vertical_scroll, workbench::DesktopShellView,
 };
 
 const PRESENT_ID: &str = "desktop.inspector.frame.present";
 const EMPTY_ID: &str = "desktop.inspector.frame.empty";
 const LIST_ID: &str = "desktop.inspector.frame.list";
+const EMPTY_TEXT: &str = "Add frames to organize and present your Edgeless";
+/// `var(--light-brand-color, #1e96eb)`: no theme sets the variable, so both themes use the fallback.
+const SELECTED_BORDER: u32 = 0x1e96eb;
 const PREVIEW_HEIGHT: f32 = 170.0;
 const ROW_HEIGHT: f32 = 198.0;
 const ROW_STRIDE: f32 = ROW_HEIGHT + 16.0;
@@ -284,19 +287,25 @@ impl RenderOnce for FramePanel {
             div()
                 .id(EMPTY_ID)
                 .snapshot(EMPTY_ID, Some("desktop.inspector"))
-                .snapshot_text("No frames in this document.")
+                .snapshot_text(EMPTY_TEXT)
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .items_center()
-                .justify_center()
-                .gap(px(4.0))
-                .px(px(8.0))
-                .text_size(px(15.0))
-                .text_color(palette.text_secondary)
-                .child("Empty")
-                .child("No frames in this document.")
+                .child(vertical_scroll(
+                    "frame-empty-scroll",
+                    div().flex().flex_col().items_center().pt(px(12.0)).child(
+                        div()
+                            .mt(px(240.0))
+                            .w(px(230.0))
+                            .h(px(48.0))
+                            .text_align(ui::TextAlign::Center)
+                            .text_size(px(15.0))
+                            .line_height(px(24.0))
+                            .text_color(palette.text_secondary)
+                            .child(EMPTY_TEXT),
+                    ),
+                ))
                 .into_any_element()
         } else {
             frame_list(&state, &target, &self.shell, palette, window, app).into_any_element()
@@ -321,10 +330,9 @@ fn frame_list(
 ) -> impl IntoElement {
     let data = state.read(app);
     let editor = target.active_editor(shell.read(app), app);
-    let selection = editor.as_ref().and_then(|editor| {
-        let editor = editor.read(app);
-        (editor.mode() == PlaygroundMode::Edgeless).then(|| editor.edgeless_selection())
-    });
+    let selection = editor
+        .as_ref()
+        .map(|editor| editor.read(app).edgeless_selection());
     let measured_height = data.viewport_height;
     let viewport = measured_height.unwrap_or_else(|| f32::from(window.viewport_size().height));
     let list = VirtualList::fixed(data.frames.len(), ROW_STRIDE);
@@ -353,6 +361,7 @@ fn frame_list(
     let measure_state = state.clone();
     let scroll_state = state.clone();
     let total_height = list.total_height();
+    let (target, shell) = (target.clone(), shell.clone());
     div()
         .id(LIST_ID)
         .snapshot(LIST_ID, Some("desktop.inspector"))
@@ -361,6 +370,21 @@ fn frame_list(
         .flex_1()
         .min_h_0()
         .overflow_hidden()
+        // A click outside the cards clears a frame selection.
+        .on_click(move |_, window, app| {
+            shell.update(app, |shell, cx| {
+                let Some(editor) = target.active_editor(shell, cx) else {
+                    return;
+                };
+                if selected_frames(editor.read(cx)).is_empty() {
+                    return;
+                }
+                editor.update(cx, |editor, cx| {
+                    editor.edgeless_commit_inline_edit(window, cx);
+                    editor.edgeless_set_selection([], cx);
+                });
+            });
+        })
         .on_scroll(move |event, _, app| {
             scroll_state.update(app, |data, cx| {
                 let (_, dy) = wheel_delta(event, 0.0);
@@ -418,8 +442,7 @@ fn frame_card(
         .id(SharedString::from(format!("frame-item-{id}")))
         .snapshot(key, Some(LIST_ID))
         .snapshot_text(title.clone())
-        .tab_stop(true)
-        .cursor_pointer()
+        .on_click(|_, _, app| app.stop_propagation())
         .w_full()
         .h(px(ROW_HEIGHT))
         .flex()
@@ -452,6 +475,9 @@ fn frame_card(
         )
         .child(
             div()
+                .id(("desktop.inspector.frame.preview", ui::hash(&id)))
+                .tab_stop(true)
+                .cursor_pointer()
                 .h(px(PREVIEW_HEIGHT))
                 .w_full()
                 .flex_shrink(0.0)
@@ -461,7 +487,7 @@ fn frame_card(
                 .bg(palette.bg_surface)
                 .border(px(if selected { 2.0 } else { 1.0 }))
                 .border_color(if selected {
-                    palette.accent
+                    ui::rgb(SELECTED_BORDER).into()
                 } else {
                     palette.border
                 })
@@ -470,34 +496,84 @@ fn frame_card(
                         .bounds
                         .zip(preview)
                         .map(|(frame, scene)| thumbnail(frame, scene, palette)),
-                ),
+                )
+                // A double click also opens the canvas on the frame.
+                .on_click(move |event, window, app| {
+                    app.stop_propagation();
+                    let fit = event.click_count() >= 2;
+                    shell.update(app, |shell, cx| {
+                        let Some(editor) = target.active_editor(shell, cx) else {
+                            return;
+                        };
+                        let view = editor.read(cx);
+                        let Some(BlockContent::Frame { xywh, .. }) = view
+                            .page_snapshot()
+                            .and_then(|snapshot| snapshot.block(&id))
+                            .map(|block| &block.content)
+                        else {
+                            return;
+                        };
+                        let bounds = parse_xywh(xywh).filter(|_| fit);
+                        let selection = if fit {
+                            BTreeSet::from([id.clone()])
+                        } else {
+                            click_selection(selected_frames(view), &id, event.modifiers().shift)
+                        };
+                        if fit {
+                            Target::switch_mode(shell, &editor, cx);
+                        }
+                        editor.update(cx, |editor, cx| {
+                            editor.edgeless_commit_inline_edit(window, cx);
+                            editor.edgeless_set_selection(selection, cx);
+                            if let Some(camera) = bounds
+                                .and_then(|frame| fit_frame(frame, editor.canvas_rect(window).1))
+                            {
+                                editor.set_edgeless_camera(
+                                    camera.pan_x,
+                                    camera.pan_y,
+                                    camera.zoom,
+                                    cx,
+                                );
+                            }
+                        });
+                    });
+                }),
         )
-        .on_click(move |_, window, app| {
-            shell.update(app, |shell, cx| {
-                let Some(editor) = target.active_editor(shell, cx) else {
-                    return;
-                };
-                let Some(BlockContent::Frame { xywh, .. }) = editor
-                    .read(cx)
-                    .page_snapshot()
-                    .and_then(|snapshot| snapshot.block(&id))
-                    .map(|block| &block.content)
-                else {
-                    return;
-                };
-                let bounds = parse_xywh(xywh);
-                Target::switch_mode(shell, &editor, cx);
-                editor.update(cx, |editor, cx| {
-                    editor.edgeless_commit_inline_edit(window, cx);
-                    editor.edgeless_set_selection([id.clone()], cx);
-                    if let Some(camera) =
-                        bounds.and_then(|frame| fit_frame(frame, editor.canvas_rect(window).1))
-                    {
-                        editor.set_edgeless_camera(camera.pan_x, camera.pan_y, camera.zoom, cx);
-                    }
-                });
-            });
+}
+
+/// The frames in the canvas selection of `editor`. The cards show this selection.
+fn selected_frames(editor: &PlaygroundView) -> BTreeSet<String> {
+    let Some(snapshot) = editor.page_snapshot() else {
+        return BTreeSet::new();
+    };
+    editor
+        .edgeless_selection()
+        .iter()
+        .filter(|id| {
+            matches!(
+                snapshot.block(id).map(|block| &block.content),
+                Some(BlockContent::Frame { .. })
+            )
         })
+        .cloned()
+        .collect()
+}
+
+/// The frame selection after a click on the card of `id`, as in Web `0.27.5`: a click on a
+/// selected card removes its frame, a `Shift` click adds the frame, and a plain click selects
+/// only the frame.
+fn click_selection(
+    mut selection: BTreeSet<String>,
+    id: &str,
+    multiselect: bool,
+) -> BTreeSet<String> {
+    if !selection.remove(id) {
+        if !multiselect {
+            selection.clear();
+        }
+        selection.insert(id.to_owned());
+    }
+    selection
 }
 
 fn thumbnail(
@@ -616,6 +692,25 @@ mod tests {
                 .unwrap();
             window.update(cx, |_, window, cx| f(window, cx)).unwrap()
         })
+    }
+
+    #[test]
+    fn card_clicks_toggle_add_and_replace_the_frame_selection() {
+        let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<BTreeSet<_>>();
+        for (selection, id, multiselect, expected) in [
+            (&[][..], "a", false, &["a"][..]),
+            (&["b"], "a", false, &["a"]),
+            (&["b"], "a", true, &["a", "b"]),
+            (&["a", "b"], "a", false, &["b"]),
+            (&["a", "b"], "a", true, &["b"]),
+            (&["a"], "a", false, &[]),
+        ] {
+            assert_eq!(
+                click_selection(set(selection), id, multiselect),
+                set(expected),
+                "{selection:?} {id} shift={multiselect}"
+            );
+        }
     }
 
     #[test]

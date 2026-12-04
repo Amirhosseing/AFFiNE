@@ -594,8 +594,12 @@ struct FramePanelTest {
 
 impl FramePanelTest {
     fn open(state: DesktopAppState, width: u32) -> Self {
+        Self::open_at_size(state, width, 800)
+    }
+
+    fn open_at_size(state: DesktopAppState, width: u32, height: u32) -> Self {
         let (platform, app, handle, window) =
-            crate::editor_host::tests::open_test_shell(state, width, 800);
+            crate::editor_host::tests::open_test_shell(state, width, height);
         let test = Self {
             platform,
             app,
@@ -632,75 +636,6 @@ impl FramePanelTest {
 }
 
 #[test]
-fn frame_panel_orders_frames_fits_the_canvas_and_tracks_selection() {
-    use crate::DocViewMode;
-
-    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
-    state.open_doc_in_active_pane("doc-board");
-    state.split.active_mut().set_mode(DocViewMode::Page);
-    state.inspector_tab = Some(DocInspectorTab::Outline);
-    let test = FramePanelTest::open(state, 1280);
-    test.click(FRAME_TAB);
-    assert!(test.center(FRAME_NOTES).y < test.center(FRAME_WORKBENCH).y);
-    test.click(FRAME_WORKBENCH);
-    test.inspect(|shell, window, cx| {
-        let pane = shell.state.split.active();
-        assert_eq!(pane.active_mode(), DocViewMode::Edgeless);
-        let editor = shell.editor_host().pane_entity(pane.id).unwrap();
-        let editor = editor.read(cx);
-        assert_eq!(editor.mode(), playground::PlaygroundMode::Edgeless);
-        assert_eq!(
-            editor
-                .edgeless_selection()
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["frame-workbench"]
-        );
-        let (origin, viewport) = editor.canvas_rect(window);
-        let camera = editor.edgeless_camera();
-        let top_left = camera.world_to_screen(point(px(580.0), px(55.0)), origin);
-        let bottom_right = camera.world_to_screen(point(px(880.0), px(390.0)), origin);
-        let margins = [
-            f32::from(top_left.x - origin.x),
-            f32::from(top_left.y - origin.y),
-            f32::from(origin.x + viewport.width - bottom_right.x),
-            f32::from(origin.y + viewport.height - bottom_right.y),
-        ];
-        assert!(margins.iter().all(|margin| *margin >= 19.99), "{margins:?}");
-        assert!((margins[0] - margins[2]).abs() < 0.01, "{margins:?}");
-        assert!((margins[1] - margins[3]).abs() < 0.01, "{margins:?}");
-        assert!((margins.into_iter().reduce(f32::min).unwrap() - 20.0).abs() < 0.01);
-    });
-
-    let card_edge = || {
-        test.inspect(|_, window, _| {
-            let card = window.frame_snapshot().elements[FRAME_WORKBENCH].bounds;
-            window
-                .render_to_image()
-                .unwrap()
-                .get_pixel((card.x + card.width / 2.0) as u32, (card.y + 29.0) as u32)
-                .0
-        })
-    };
-    let selected_color = card_edge();
-    let blank = test.inspect(|_, window, _| {
-        let viewport = window.frame_snapshot().elements["edgeless.viewport"].bounds;
-        point(px(viewport.x + 10.0), px(viewport.y + 8.0))
-    });
-    test.window.simulate_click(blank);
-    test.frame();
-    assert_ne!(card_edge(), selected_color);
-    test.inspect(|shell, _, cx| {
-        let editor = shell
-            .editor_host()
-            .pane_entity(shell.state.split.active().id)
-            .unwrap();
-        assert!(editor.read(cx).edgeless_selection().is_empty());
-    });
-}
-
-#[test]
 fn frame_panel_presentation_switches_page_mode_and_reports_empty_docs() {
     use crate::DocViewMode;
     const EMPTY: &str = "desktop.inspector.frame.empty";
@@ -718,7 +653,9 @@ fn frame_panel_presentation_switches_page_mode_and_reports_empty_docs() {
                     .elements
                     .get(EMPTY)
                     .and_then(|node| node.text.as_deref()),
-                progress.is_none().then_some("No frames in this document.")
+                progress
+                    .is_none()
+                    .then_some("Add frames to organize and present your Edgeless")
             );
         });
         test.click("desktop.inspector.frame.present");
@@ -802,6 +739,258 @@ mod frame_regressions {
 
     const PRESENT: &str = "desktop.inspector.frame.present";
     const TEXT_DOC: &str = "doc-sync";
+    const EMPTY: &str = "desktop.inspector.frame.empty";
+
+    impl FramePanelTest {
+        fn press(&self, position: ui::Point<ui::Pixels>, shift: bool, click_count: usize) {
+            let modifiers = ui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            let button = ui::MouseButton::Left;
+            for input in [
+                PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }),
+                PlatformInput::MouseDown(ui::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                }),
+                PlatformInput::MouseUp(ui::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers,
+                    click_count,
+                }),
+            ] {
+                self.window.dispatch_input(input);
+            }
+            self.frame();
+        }
+
+        fn preview_center(&self, id: &str) -> ui::Point<ui::Pixels> {
+            self.inspect(|_, window, _| {
+                let card = window.frame_snapshot().elements[id].bounds;
+                point(px(card.x + card.width / 2.0), px(card.y + 28.0 + 85.0))
+            })
+        }
+
+        fn double_click_preview(&self, id: &str) {
+            let position = self.preview_center(id);
+            self.press(position, false, 1);
+            self.press(position, false, 2);
+        }
+    }
+
+    #[test]
+    fn frame_panel_only_previews_select_and_fit_and_blank_clicks_clear_selection() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.open_doc_in_active_pane("doc-board");
+        state.split.active_mut().set_mode(DocViewMode::Page);
+        state.inspector_tab = Some(DocInspectorTab::Outline);
+        let test = FramePanelTest::open(state, 1280);
+        test.click(FRAME_TAB);
+        assert!(test.center(FRAME_NOTES).y < test.center(FRAME_WORKBENCH).y);
+        let observe = || {
+            test.inspect(|shell, _, cx| {
+                let pane = shell.state.split.active();
+                let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+                let editor = editor.read(cx);
+                let camera = editor.edgeless_camera();
+                let selection = editor.edgeless_selection().iter().cloned();
+                (
+                    pane.active_mode(),
+                    selection.collect::<Vec<_>>(),
+                    (camera.pan_x, camera.pan_y, camera.zoom),
+                )
+            })
+        };
+
+        let chrome = test.inspect(|_, window, _| {
+            let card = window.frame_snapshot().elements[FRAME_WORKBENCH].bounds;
+            [
+                ("number", 8.0, 9.0),
+                ("title", 40.0, 9.0),
+                ("gap", 40.0, 24.0),
+            ]
+            .map(|(region, x, y)| (region, point(px(card.x + x), px(card.y + y))))
+        });
+        let (_, _, page_camera) = observe();
+        assert_eq!(observe(), (DocViewMode::Page, Vec::new(), page_camera));
+        for (region, position) in chrome {
+            for count in [1, 2] {
+                test.press(position, false, count);
+                assert_eq!(
+                    observe(),
+                    (DocViewMode::Page, Vec::new(), page_camera),
+                    "{region} click count={count}"
+                );
+            }
+        }
+
+        test.press(test.preview_center(FRAME_WORKBENCH), false, 1);
+        assert_eq!(
+            observe(),
+            (
+                DocViewMode::Page,
+                vec!["frame-workbench".into()],
+                page_camera
+            )
+        );
+
+        for (region, position) in chrome {
+            for count in [1, 2] {
+                test.press(position, false, count);
+                assert_eq!(
+                    observe(),
+                    (
+                        DocViewMode::Page,
+                        vec!["frame-workbench".into()],
+                        page_camera
+                    ),
+                    "{region} click count={count} with selection"
+                );
+            }
+        }
+
+        test.press(test.preview_center(FRAME_WORKBENCH), false, 1);
+        assert_eq!(observe(), (DocViewMode::Page, Vec::new(), page_camera));
+        test.double_click_preview(FRAME_WORKBENCH);
+        let (mode, selection, fitted) = observe();
+        assert_eq!(
+            (mode, selection),
+            (DocViewMode::Edgeless, vec!["frame-workbench".into()])
+        );
+        test.inspect(|shell, window, cx| {
+            let pane = shell.state.split.active();
+            let editor = shell.editor_host().pane_entity(pane.id).unwrap();
+            let editor = editor.read(cx);
+            assert_eq!(editor.mode(), playground::PlaygroundMode::Edgeless);
+            let (origin, viewport) = editor.canvas_rect(window);
+            let camera = editor.edgeless_camera();
+            let top_left = camera.world_to_screen(point(px(580.0), px(55.0)), origin);
+            let bottom_right = camera.world_to_screen(point(px(880.0), px(390.0)), origin);
+            let margins = [
+                f32::from(top_left.x - origin.x),
+                f32::from(top_left.y - origin.y),
+                f32::from(origin.x + viewport.width - bottom_right.x),
+                f32::from(origin.y + viewport.height - bottom_right.y),
+            ];
+            assert!(margins.iter().all(|margin| *margin >= 19.99), "{margins:?}");
+            assert!((margins[0] - margins[2]).abs() < 0.01, "{margins:?}");
+            assert!((margins[1] - margins[3]).abs() < 0.01, "{margins:?}");
+            assert!((margins.into_iter().reduce(f32::min).unwrap() - 20.0).abs() < 0.01);
+        });
+
+        let both = ["frame-notes", "frame-workbench"];
+        for (card, shift, expected) in [
+            (FRAME_NOTES, false, &both[..1]),
+            (FRAME_WORKBENCH, true, &both[..]),
+            (FRAME_NOTES, true, &both[1..]),
+            (FRAME_WORKBENCH, false, &[][..]),
+            (FRAME_NOTES, false, &both[..1]),
+        ] {
+            test.press(test.preview_center(card), shift, 1);
+            let expected = expected.iter().map(|id| id.to_string()).collect();
+            assert_eq!(
+                observe(),
+                (DocViewMode::Edgeless, expected, fitted),
+                "{card} shift={shift}"
+            );
+        }
+
+        let card_edge = |id: &str| {
+            test.inspect(|_, window, _| {
+                let card = window.frame_snapshot().elements[id].bounds;
+                let pixel = window
+                    .render_to_image()
+                    .unwrap()
+                    .get_pixel((card.x + card.width / 2.0) as u32, (card.y + 29.0) as u32)
+                    .0;
+                pixel[..3].to_vec()
+            })
+        };
+        let brand = vec![0x1e, 0x96, 0xeb];
+        assert_eq!(card_edge(FRAME_NOTES), brand);
+        assert_ne!(card_edge(FRAME_WORKBENCH), brand);
+
+        // A click on the list outside the cards clears the selection.
+        let list = test.inspect(|_, window, _| {
+            let list = window.frame_snapshot().elements["desktop.inspector.frame.list"].bounds;
+            point(
+                px(list.x + list.width / 2.0),
+                px(list.y + list.height - 8.0),
+            )
+        });
+        test.press(list, false, 1);
+        assert_eq!(observe(), (DocViewMode::Edgeless, Vec::new(), fitted));
+        assert_ne!(card_edge(FRAME_NOTES), brand);
+
+        // The cards follow a selection change on the canvas.
+        test.press(test.preview_center(FRAME_WORKBENCH), false, 1);
+        assert_eq!(card_edge(FRAME_WORKBENCH), brand);
+        let blank = test.inspect(|_, window, _| {
+            let viewport = window.frame_snapshot().elements["edgeless.viewport"].bounds;
+            point(px(viewport.x + 10.0), px(viewport.y + 8.0))
+        });
+        test.window.simulate_click(blank);
+        test.frame();
+        assert_ne!(card_edge(FRAME_WORKBENCH), brand);
+        assert!(observe().1.is_empty());
+    }
+
+    #[test]
+    fn frame_panel_empty_message_scrolls_into_view_in_a_short_window() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let empty_panel = |height| {
+                let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+                state.open_doc_in_active_pane(TEXT_DOC);
+                state.inspector_tab = Some(DocInspectorTab::Frame);
+                FramePanelTest::open_at_size(state, 1280, height)
+            };
+            let normal = empty_panel(800);
+            let short = empty_panel(204);
+            let message_crop = |test: &FramePanelTest, at_bottom| {
+                test.inspect(|_, window, _| {
+                    let body = window.frame_snapshot().elements[EMPTY].bounds;
+                    let x = (body.x + (body.width - 230.0) / 2.0) as u32;
+                    let y = if at_bottom {
+                        body.y + body.height - 48.0
+                    } else {
+                        body.y + 252.0
+                    };
+                    crop_imm(&window.render_to_image().unwrap(), x, y as u32, 230, 48).to_image()
+                })
+            };
+            let expected = message_crop(&normal, false);
+            let before = message_crop(&short, true);
+            assert!(
+                before != expected,
+                "{theme:?}: message visible before scroll"
+            );
+
+            short
+                .window
+                .dispatch_input(PlatformInput::Scroll(ScrollEvent {
+                    position: short.center(EMPTY),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-260.0))),
+                    ..Default::default()
+                }));
+            short.frame();
+
+            let after = message_crop(&short, true);
+            assert!(after != before, "{theme:?}: scroll kept the same pixels");
+            assert!(
+                after == expected,
+                "{theme:?}: complete message must enter view"
+            );
+        }
+    }
 
     #[test]
     fn frame_panel_thumbnails_paint_edgeless_text_and_refresh_after_edits() {
@@ -996,7 +1185,7 @@ mod frame_regressions {
                 entry.snapshot = page.read_page_snapshot().unwrap();
 
                 let test = FramePanelTest::open(state, 1280);
-                test.click(CARD);
+                test.double_click_preview(CARD);
                 test.inspect(|shell, window, cx| {
                     let editor = shell
                         .editor_host()
