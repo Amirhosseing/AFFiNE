@@ -1,3 +1,5 @@
+mod export_menu;
+mod import_dialog;
 mod trash_confirm;
 
 use affine_store::directory::DocMode;
@@ -14,7 +16,7 @@ use crate::{
 use ui_tokens::icons;
 
 use super::{
-    DesktopPalette, DesktopShellView, DocTarget, SPLIT_BREAKPOINT, backdrop, button,
+    ControlId, DesktopPalette, DesktopShellView, DocTarget, SPLIT_BREAKPOINT, backdrop, button,
     doc_link::{ShareUrlBase, build_share_doc_url},
     glyph, icon_button,
 };
@@ -32,9 +34,12 @@ enum OverlayKind {
         top: f32,
         show_share: bool,
         scroll: OverlayScroll,
+        export: Option<export_menu::ExportSubmenu>,
     },
     Trash(TrashConfirm),
     Info,
+    Import(import_dialog::ImportDialog),
+    ShareExport(OverlayScroll),
     Share {
         choices: bool,
         copied: bool,
@@ -50,6 +55,7 @@ impl HeaderOverlay {
                 top,
                 show_share,
                 scroll: OverlayScroll::default(),
+                export: None,
             },
         }
     }
@@ -67,7 +73,10 @@ impl HeaderOverlay {
                 shell.state.store.active_workspace().id == self.target.workspace
                     && shell.state.is_openable_doc(&self.target.doc)
             }
-            OverlayKind::Menu { .. } | OverlayKind::Share { .. } => {
+            OverlayKind::Import(_) => {
+                shell.state.store.active_workspace().id == self.target.workspace
+            }
+            OverlayKind::Menu { .. } | OverlayKind::Share { .. } | OverlayKind::ShareExport(_) => {
                 self.target.pane_index(shell).is_some()
             }
         }
@@ -163,6 +172,8 @@ enum MenuAction {
     Info,
     Split,
     Duplicate,
+    Import,
+    Export,
     Trash,
     Share,
 }
@@ -171,7 +182,12 @@ impl MenuAction {
     fn edits_doc(self) -> bool {
         matches!(
             self,
-            Self::Rename | Self::SwitchMode(..) | Self::Favorite | Self::Duplicate | Self::Trash
+            Self::Rename
+                | Self::SwitchMode(..)
+                | Self::Favorite
+                | Self::Duplicate
+                | Self::Import
+                | Self::Trash
         )
     }
 }
@@ -226,6 +242,11 @@ fn run_menu_action(
             }
             shell.state.open_header_doc_in_new_tab(&target.doc);
         }
+        MenuAction::Import => {
+            shell.show_doc_import(window, cx);
+            return;
+        }
+        MenuAction::Export => return,
         MenuAction::Outline => {
             shell.state.inspector_tab = Some(DocInspectorTab::Outline);
         }
@@ -275,6 +296,9 @@ pub(in crate::workbench) fn render_header_overlay(
     if !overlay.is_current(shell) {
         return None;
     }
+    if let OverlayKind::Import(ref state) = overlay.kind {
+        return Some(import_dialog::render(state, shell, size, palette, cx));
+    }
     let target = &overlay.target;
     let entry = shell.state.store.get_doc(&target.doc)?;
     let locked = shell.state.store.is_readonly_sqlite() || entry.meta.trashed;
@@ -284,6 +308,7 @@ pub(in crate::workbench) fn render_header_overlay(
         top,
         show_share,
         ref scroll,
+        ref export,
     } = overlay.kind
     {
         if entry.meta.trashed {
@@ -338,7 +363,11 @@ pub(in crate::workbench) fn render_header_overlay(
                     row(Frames, "frames", "View all frames", icons::FRAME)
                 },
             ],
-            &[(!is_journal).then_some((Duplicate, "duplicate", "Duplicate", icons::DUPLICATE))],
+            &[
+                (!is_journal).then_some((Duplicate, "duplicate", "Duplicate", icons::DUPLICATE)),
+                row(Import, "import", "Import", icons::ARROW_DOWN_BIG_BOTTOM),
+                row(Export, "export", "Export", icons::ARROW_UP_BIG_TOP),
+            ],
             &[row(Trash, "trash", "Move to Trash", icons::DELETE)],
         ];
         let groups = groups
@@ -352,14 +381,13 @@ pub(in crate::workbench) fn render_header_overlay(
                 .map(|group| 9.0 + 32.0 * group.iter().flatten().count() as f32)
                 .sum::<f32>();
         let top = top.min((height - menu_height - 8.0).max(8.0));
+        let left = (right - menu_width).clamp(8.0, (width - menu_width - 8.0).max(8.0));
         let mut menu = div()
             .id("desktop.header.menu")
             .snapshot("desktop.header.menu", Some("desktop.shell.root"))
             .track_focus(&shell.header_focus)
             .absolute()
-            .left(px(
-                (right - menu_width).clamp(8.0, (width - menu_width - 8.0).max(8.0))
-            ))
+            .left(px(left))
             .top(px(top))
             .w(px(menu_width))
             .flex()
@@ -394,30 +422,43 @@ pub(in crate::workbench) fn render_header_overlay(
                 } else {
                     palette.text_primary
                 };
+                if matches!(action, Export) {
+                    rows = rows.child(export_menu::trigger(palette, cx));
+                    continue;
+                }
                 let target = target.clone();
-                rows = rows.child(
-                    button(
-                        super::ControlId::new(id, ui::snap_id!("desktop.header.menu.{id}")),
-                        disabled,
-                        palette,
-                        cx.listener(move |shell, _, window, cx| {
-                            run_menu_action(action, &target, shell, palette, window, cx);
-                        }),
-                    )
-                    .snapshot_text(label)
-                    .px(px(8.0))
-                    .text_size(px(14.0))
-                    .text_color(color)
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(glyph(icon.svg.as_bytes(), color))
-                            .child(label),
-                    ),
+                let mut row = button(
+                    ControlId::new(id, ui::snap_id!("desktop.header.menu.{id}")),
+                    disabled,
+                    palette,
+                    cx.listener(move |shell, _, window, cx| {
+                        run_menu_action(action, &target, shell, palette, window, cx);
+                    }),
+                )
+                .snapshot_text(label)
+                .px(px(8.0))
+                .text_size(px(14.0))
+                .text_color(color)
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(glyph(icon.svg.as_bytes(), color))
+                        .child(label),
                 );
+                row.interactivity()
+                    .on_hover(cx.listener(|shell, hovered, _, cx| {
+                        if *hovered
+                            && let Some(overlay) = &mut shell.header_overlay
+                            && let OverlayKind::Menu { export, .. } = &mut overlay.kind
+                            && export.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }));
+                rows = rows.child(row);
             }
         }
         return Some(
@@ -435,6 +476,17 @@ pub(in crate::workbench) fn render_header_overlay(
                         })),
                 )
                 .child(menu.child(scroll.viewport(rows, cx.entity_id())))
+                .children(export.as_ref().map(|anchor| {
+                    export_menu::submenu(
+                        target,
+                        (left, menu_width, anchor),
+                        size,
+                        is_page,
+                        palette,
+                        shell.state.theme,
+                        cx,
+                    )
+                }))
                 .into_any_element(),
         );
     }
@@ -445,8 +497,8 @@ pub(in crate::workbench) fn render_header_overlay(
     }
     let (title, max_width) = match overlay.kind {
         OverlayKind::Info => ("Page information", 504.0),
-        OverlayKind::Share { .. } => ("Share", 480.0),
-        OverlayKind::Menu { .. } | OverlayKind::Trash(_) => return None,
+        OverlayKind::Share { .. } | OverlayKind::ShareExport(_) => ("Share", 480.0),
+        OverlayKind::Menu { .. } | OverlayKind::Trash(_) | OverlayKind::Import(_) => return None,
     };
     let heading = div()
         .flex()
@@ -493,6 +545,16 @@ pub(in crate::workbench) fn render_header_overlay(
                 palette,
             ));
         }
+        OverlayKind::ShareExport(ref scroll) => {
+            let is_page = shell.state.split.panes[target.pane_index(shell)?].active_mode()
+                == DocViewMode::Page;
+            card = card
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(export_menu::share_tabs(true, palette, cx))
+                .child(export_menu::share_panel(
+                    target, scroll, is_page, palette, cx,
+                ));
+        }
         OverlayKind::Share { choices, copied } => {
             let mode = shell.state.split.panes[target.pane_index(shell)?].active_mode();
             let default = (mode == DocViewMode::Edgeless).then_some(mode);
@@ -536,6 +598,7 @@ pub(in crate::workbench) fn render_header_overlay(
                 .state
                 .route_title(&crate::split_view::DesktopRoute::Doc(target.doc.clone()));
             card = card
+                .child(export_menu::share_tabs(false, palette, cx))
                 .child(div().truncate().child(name))
                 .child(
                     div()
@@ -584,7 +647,7 @@ pub(in crate::workbench) fn render_header_overlay(
                     )
                 }));
         }
-        OverlayKind::Menu { .. } | OverlayKind::Trash(_) => return None,
+        OverlayKind::Menu { .. } | OverlayKind::Trash(_) | OverlayKind::Import(_) => return None,
     }
     Some(center_dialog(card, palette, cx))
 }
@@ -680,6 +743,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn share_export_scrolls_print_into_view_in_a_short_window() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        state.split.active_mut().set_mode(DocViewMode::Page);
+        let (_, app, handle, window) = open_test_shell(state, 1280, 300);
+        app.update(|app| {
+            handle
+                .update(app, |shell, window, cx| {
+                    let pane = shell.state.split.active();
+                    let target = DocTarget {
+                        doc: pane.active_route().doc_id().unwrap().to_owned(),
+                        workspace: shell.state.store.active_workspace().id.clone(),
+                        pane: pane.id,
+                        tab: pane.active_tab().id,
+                    };
+                    shell.show_header_overlay(HeaderOverlay::share(target), window, cx);
+                })
+                .unwrap();
+        });
+        window.request_frame();
+        let bounds = |id: &str| {
+            app.update(|app| {
+                handle
+                    .update(app, |_, window, _| {
+                        window
+                            .frame_snapshot()
+                            .elements
+                            .get(id)
+                            .map(|element| element.bounds)
+                    })
+                    .unwrap()
+            })
+        };
+        let center = |bounds: ui::SnapshotRect| {
+            ui::point(
+                px(bounds.x + bounds.width / 2.0),
+                px(bounds.y + bounds.height / 2.0),
+            )
+        };
+        window.simulate_click(center(bounds("desktop.header.share.tab_export").unwrap()));
+        window.request_frame();
+
+        let viewport = bounds("desktop.header.share.export_scroll").unwrap();
+        let print_id = "desktop.header.export.print";
+        let bottom = viewport.y + viewport.height;
+        assert!(bounds(print_id).is_none_or(|row| row.y + row.height > bottom));
+        let position = center(viewport);
+        window.dispatch_input(ui::PlatformInput::MouseMove(ui::MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: ui::Modifiers::default(),
+        }));
+        window.dispatch_input(ui::PlatformInput::Scroll(ui::ScrollEvent {
+            position,
+            delta: ui::ScrollDelta::Pixels(ui::point(px(0.0), px(-240.0))),
+            modifiers: ui::Modifiers::default(),
+            touch_phase: ui::TouchPhase::Moved,
+            source: ui::ScrollSource::Pointer,
+        }));
+        window.request_frame();
+
+        let print = bounds(print_id).expect("Print row after scrolling");
+        assert!(
+            print.y >= viewport.y && print.bottom() <= bottom + 1.0,
+            "Print {print:?} must fit inside {viewport:?} after scrolling"
+        );
+        window.simulate_click(center(print));
+        app.update(|app| {
+            handle
+                .update(app, |shell, _, _| {
+                    assert!(shell.header_overlay.is_none());
+                })
+                .unwrap();
+        });
     }
 
     #[test]

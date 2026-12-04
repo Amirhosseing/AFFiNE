@@ -11,6 +11,7 @@ mod confirm_modal;
 pub mod doc_store;
 pub use affine_client::draft_store;
 pub mod editor_host;
+mod import_export;
 pub mod pane_render;
 pub mod peek_view;
 pub mod quick_search;

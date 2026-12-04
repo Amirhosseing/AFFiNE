@@ -274,33 +274,46 @@ fn new_doc_menu(
         hover_overlay: palette.hover_color,
         ..palette
     };
-    popup_panel(id, 164.0, palette, trigger_bounds, cx).children(
-        [
-            (
-                "desktop.sidebar.menu_new_page",
-                DOC_ICON_SVG,
-                "New Page",
-                DocMode::Page,
-            ),
-            (
-                "desktop.sidebar.new_edgeless",
-                EDGELESS_ICON_SVG,
-                "New Edgeless",
-                DocMode::Edgeless,
-            ),
-        ]
-        .into_iter()
-        .map(|(action, icon, label, mode)| {
-            nav_row(action, icon, label, false, menu_palette)
-                .snapshot(action, Some(id))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.state.sidebar.dismiss_popups();
-                    this.state.create_new_doc(mode);
-                    close_drawer(&mut this.state.sidebar, window);
-                    cx.notify();
-                }))
-        }),
-    )
+    popup_panel(id, 164.0, palette, trigger_bounds, cx)
+        .children(
+            [
+                (
+                    "desktop.sidebar.menu_new_page",
+                    DOC_ICON_SVG,
+                    "New Page",
+                    DocMode::Page,
+                ),
+                (
+                    "desktop.sidebar.new_edgeless",
+                    EDGELESS_ICON_SVG,
+                    "New Edgeless",
+                    DocMode::Edgeless,
+                ),
+            ]
+            .into_iter()
+            .map(|(action, icon, label, mode)| {
+                nav_row(action, icon, label, false, menu_palette)
+                    .snapshot(action, Some(id))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.state.sidebar.dismiss_popups();
+                        this.state.create_new_doc(mode);
+                        close_drawer(&mut this.state.sidebar, window);
+                        cx.notify();
+                    }))
+            }),
+        )
+        .child(div().h(px(1.0)).my(px(4.0)).bg(palette.border))
+        .child(
+            nav_row(
+                "desktop.sidebar.menu_import",
+                ui_tokens::icons::ARROW_DOWN_BIG_BOTTOM.svg.as_bytes(),
+                "Import",
+                false,
+                menu_palette,
+            )
+            .snapshot("desktop.sidebar.menu_import", Some(id))
+            .on_click(cx.listener(|this, _, window, cx| this.show_doc_import(window, cx))),
+        )
 }
 
 fn dropdown(panel: impl IntoElement) -> impl IntoElement {
