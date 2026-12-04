@@ -4,12 +4,15 @@
 //! top-level items, `moreToolPanel` 8-group layout, `textSubToolbarConfig`,
 //! `textToolPanel` (`Turn into`), and `showWhen` schema gating.
 
-use super::{
-    KeyboardToolbarAction, KeyboardToolbarDateKind, KeyboardToolbarPanel, SlashSurfaceRef,
-    slash_item_const,
-};
+use std::rc::Rc;
 
+use blocksuite_playground_doc::read::{BlockContent, PageSnapshot, SurfaceElementKind};
 use ui::SharedString;
+
+use super::{
+    KeyboardToolbarAction, KeyboardToolbarDateKind, KeyboardToolbarPanel, SlashCommand,
+    slash_item_const, surface_ref_key,
+};
 
 /// Whether the current native Page editor registers and supports creating `flavour`.
 /// Mirrors `std.store.schema.flavourSchemaMap.has(flavour)` in `0.27.5` `config.ts`.
@@ -418,6 +421,78 @@ pub const MORE_TOOL_PANEL_GROUPS: [ToolPanelGroupSpec; 8] = [
     },
 ];
 
+/// Geometry of every docked tool panel, from `0.27.5` `keyboardToolPanelStyles`
+/// (`keyboard-toolbar/src/styles.ts`). Scroll limits and painting both read it.
+pub(super) mod panel_layout {
+    /// Panel container padding (`padding: 16px 4px 8px 8px`).
+    pub const PAD_TOP: f32 = 16.0;
+    pub const PAD_RIGHT: f32 = 4.0;
+    pub const PAD_BOTTOM: f32 = 8.0;
+    pub const PAD_LEFT: f32 = 8.0;
+    /// Space between groups (`gap: 24px`).
+    pub const GROUP_GAP: f32 = 24.0;
+    /// Space between a group header and its first row (`gap: 12px`).
+    pub const HEADER_GAP: f32 = 12.0;
+    /// Header font size and line height (`13px` / `18px`).
+    pub const HEADER_FONT: f32 = 13.0;
+    pub const HEADER_HEIGHT: f32 = 18.0;
+    /// `grid-template-columns: repeat(4, minmax(0, 1fr))`.
+    pub const COLUMNS: usize = 4;
+    pub const COLUMN_GAP: f32 = 12.0;
+    pub const ROW_GAP: f32 = 12.0;
+    /// Button: `16px` padding around a `32px` icon, `4px` radius.
+    pub const BUTTON_HEIGHT: f32 = 64.0;
+    pub const BUTTON_RADIUS: f32 = 4.0;
+    pub const ICON_SIZE: f32 = 32.0;
+    /// Space between the button and its label (`gap: 4px`).
+    pub const LABEL_GAP: f32 = 4.0;
+    /// Label font size and line height (`13px` / `18px`).
+    pub const LABEL_FONT: f32 = 13.0;
+    pub const LABEL_HEIGHT: f32 = 18.0;
+    /// One grid item: button, gap and label.
+    pub const ITEM_HEIGHT: f32 = BUTTON_HEIGHT + LABEL_GAP + LABEL_HEIGHT;
+    /// Border of the panel on each side.
+    const BORDER: f32 = 1.0;
+
+    /// Inner size of the scrolling list of a `panel_w` x `panel_h` panel.
+    pub fn list_size(panel_w: f32, panel_h: f32) -> (f32, f32) {
+        (
+            (panel_w - PAD_LEFT - PAD_RIGHT - BORDER * 2.0).max(120.0),
+            (panel_h - PAD_TOP - PAD_BOTTOM - BORDER * 2.0).max(80.0),
+        )
+    }
+
+    /// Width of one grid column in a list `inner_w` wide.
+    pub fn tile_width(inner_w: f32) -> f32 {
+        ((inner_w - COLUMN_GAP * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor()
+    }
+
+    /// Offset of grid item `index` from the top-left corner of its group's first row.
+    pub fn item_offset(index: usize, tile_w: f32) -> (f32, f32) {
+        let (row, col) = (index / COLUMNS, index % COLUMNS);
+        (
+            col as f32 * (tile_w + COLUMN_GAP),
+            row as f32 * (ITEM_HEIGHT + ROW_GAP),
+        )
+    }
+
+    /// Height of one group with `count` items: header, header gap and rows.
+    pub fn group_height(count: usize) -> f32 {
+        let rows = count.div_ceil(COLUMNS) as f32;
+        HEADER_HEIGHT + HEADER_GAP + rows * ITEM_HEIGHT + (rows - 1.0).max(0.0) * ROW_GAP
+    }
+
+    /// Height of a list of non-empty groups with the given item counts.
+    pub fn content_height(counts: impl IntoIterator<Item = usize>) -> f32 {
+        counts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, count)| group_height(count) + if idx > 0 { GROUP_GAP } else { 0.0 })
+            .sum()
+    }
+}
+
+/// One grid item of a docked tool panel.
 pub(super) struct ToolPanelTile<'a> {
     pub id: &'a str,
     pub name: SharedString,
@@ -436,40 +511,107 @@ impl<'a> From<&'a ToolbarActionSpec> for ToolPanelTile<'a> {
     }
 }
 
-impl<'a> From<&'a SlashSurfaceRef> for ToolPanelTile<'a> {
-    fn from(target: &'a SlashSurfaceRef) -> Self {
+/// A `Frame: <title>` or `Group: <title>` item of `Document Group&Frame`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocTargetTile {
+    /// Item id (`frame_<id>` or `group_<id>`), as in the slash menu.
+    pub row_id: String,
+    pub name: SharedString,
+    pub icon: &'static str,
+    pub action: KeyboardToolbarAction,
+}
+
+impl<'a> From<&'a DocTargetTile> for ToolPanelTile<'a> {
+    fn from(target: &'a DocTargetTile) -> Self {
         Self {
             id: &target.row_id,
-            name: target.title.clone().into(),
+            name: target.name.clone(),
             icon: target.icon,
-            action: KeyboardToolbarAction::Slash(target.command()),
+            action: target.action,
         }
     }
 }
 
-pub(super) fn more_tool_tiles<'a>(
-    targets: &'a [SlashSurfaceRef],
+fn doc_target(prefix: &str, id: &str, title: &str, icon: &'static str) -> DocTargetTile {
+    let kind = if prefix == "frame" { "Frame" } else { "Group" };
+    DocTargetTile {
+        row_id: format!("{prefix}_{id}"),
+        name: format!("{kind}: {title}").into(),
+        icon,
+        action: KeyboardToolbarAction::Slash(SlashCommand::SurfaceRef(surface_ref_key(id))),
+    }
+}
+
+/// `documentGroupFrameToolGroup` (`config.ts:697-750`): the frames in document order
+/// (`store.getBlocksByFlavour('affine:frame')`), then the groups in surface order
+/// (`getElementsByType('group')`). One walk of the snapshot, no canvas geometry.
+pub fn document_group_frame_tiles(snapshot: &PageSnapshot) -> Rc<[DocTargetTile]> {
+    let mut frames = Vec::new();
+    let mut groups = Vec::new();
+    let reachable = snapshot.root.iter().map(|node| (node, true));
+    let detached = snapshot.detached.iter().map(|node| (node, false));
+    for (tree, is_root) in reachable.chain(detached) {
+        for node in tree.walk() {
+            match &node.content {
+                BlockContent::Frame { title, .. } => {
+                    frames.push(doc_target("frame", &node.id, &title.plain, "FrameIcon"));
+                }
+                BlockContent::Surface { elements, .. } if is_root => {
+                    groups.extend(elements.iter().filter_map(|element| {
+                        let SurfaceElementKind::Group { title, .. } = &element.kind else {
+                            return None;
+                        };
+                        Some(doc_target(
+                            "group",
+                            &element.id,
+                            &title.plain,
+                            "GroupingIcon",
+                        ))
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    frames.extend(groups);
+    frames.into()
+}
+
+/// The non-empty `moreToolPanel` groups with their visible items, borrowing the static
+/// tables and the cached `targets` without copying them.
+pub(super) fn more_tool_groups<'a>(
+    targets: &'a [DocTargetTile],
     can_pick_images: bool,
     can_pick_attachments: bool,
     database_readonly: bool,
-) -> impl Iterator<Item = (ToolPanelGroupSpec, Vec<ToolPanelTile<'a>>)> {
-    MORE_TOOL_PANEL_GROUPS.into_iter().filter_map(move |group| {
-        let tiles: Vec<_> = match group.id {
-            "doc_group_frame" => targets.iter().map(ToolPanelTile::from).collect(),
-            "database" if database_readonly => return None,
-            _ => group
+) -> impl Iterator<
+    Item = (
+        ToolPanelGroupSpec,
+        impl Iterator<Item = ToolPanelTile<'a>> + Clone,
+    ),
+> {
+    MORE_TOOL_PANEL_GROUPS
+        .into_iter()
+        .filter(move |group| !(database_readonly && group.id == "database"))
+        .map(move |group| {
+            let dynamic = if group.id == "doc_group_frame" {
+                targets
+            } else {
+                &[]
+            };
+            let tiles = group
                 .items
                 .iter()
-                .filter(|item| {
+                .filter(move |item| {
                     item.is_visible_for(can_pick_images)
                         && (item.action != KeyboardToolbarAction::Attachment
                             || can_pick_attachments)
                 })
                 .map(ToolPanelTile::from)
-                .collect(),
-        };
-        (!tiles.is_empty()).then_some((group, tiles))
-    })
+                .chain(dynamic.iter().map(ToolPanelTile::from));
+            (group, tiles)
+        })
+        .filter(|(_, tiles)| tiles.clone().next().is_some())
 }
 
 /// `textSubToolbarConfig.items` (`config.ts:1056-1071`).

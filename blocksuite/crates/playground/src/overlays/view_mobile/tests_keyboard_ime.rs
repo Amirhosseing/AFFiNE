@@ -4,7 +4,7 @@ use blocksuite_playground_doc::{
     read::{BlockContent, DatabaseViewMode},
     schema::{BlockSpec, ParagraphType, SurfaceElementSpec},
 };
-use ui::{EntityInputHandler, FrameSnapshot, point, px};
+use ui::{EntityInputHandler, point, px};
 
 use crate::{
     PlaygroundMode, PlaygroundTheme,
@@ -24,21 +24,6 @@ fn more_panel(session: &MobileSession) {
     select_body(session);
     let frame = session.frame();
     session.click_id(&frame, "overlay.keyboard_toolbar.more_panel");
-}
-
-fn scroll_to_tile(session: &MobileSession, id: &str) -> FrameSnapshot {
-    for _ in 0..18 {
-        let frame = session.frame();
-        let panel = frame.elements["overlay.keyboard_toolbar.panel"].bounds;
-        if frame.elements.get(id).is_some_and(|tile| {
-            tile.bounds.y >= panel.y + 8.0
-                && tile.bounds.y + tile.bounds.height <= panel.y + panel.height - 8.0
-        }) {
-            return frame;
-        }
-        session.overlay(OverlayEvent::KeyboardToolbarPanelScroll(-44.0));
-    }
-    panic!("could not scroll to {id}");
 }
 
 #[test]
@@ -61,7 +46,7 @@ fn mobile_more_panel_inserts_database_and_canvas_refs_in_one_undo() {
         let before = session.block_count("showcase-note");
         more_panel(&session);
         let id = format!("overlay.keyboard_toolbar.panel.{tile}");
-        let frame = scroll_to_tile(&session, &id);
+        let frame = session.scroll_panel_to(&id);
         session.click_id(&frame, &id);
         assert_eq!(session.block_count("showcase-note"), before + 1, "{tile}");
         session.view(|view| {
@@ -115,7 +100,7 @@ fn mobile_embed_inserts_empty_iframe_and_updates_the_same_block() {
     let frame = session.frame();
     session.click_id(&frame, "overlay.keyboard_toolbar.more_panel");
     let id = "overlay.keyboard_toolbar.panel.embeds.embed_iframe";
-    session.click_id(&scroll_to_tile(&session, id), id);
+    session.click_id(&session.scroll_panel_to(id), id);
 
     let iframe_id = session.view(|view| {
         let snapshot = view.page_snapshot().unwrap();
@@ -168,7 +153,7 @@ fn mobile_empty_iframe_reopens_after_cancel_and_undo() {
         let count = session.view(|view| view.page_snapshot().unwrap().block_count());
         more_panel(&session);
         let tile = "overlay.keyboard_toolbar.panel.embeds.embed_iframe";
-        session.click_id(&scroll_to_tile(&session, tile), tile);
+        session.click_id(&session.scroll_panel_to(tile), tile);
         let iframe_id =
             session.view(|view| view.overlays().bookmark_prompt().unwrap().block_id.clone());
         let assert_iframe = |expected_url| {
@@ -264,7 +249,7 @@ fn mobile_embed_cards_use_submitted_url_and_undo_in_one_step() {
         let before = session.block_count("showcase-note");
         more_panel(&session);
         let id = format!("overlay.keyboard_toolbar.panel.embeds.{entry}");
-        session.click_id(&scroll_to_tile(&session, &id), &id);
+        session.click_id(&session.scroll_panel_to(&id), &id);
         assert_eq!(
             session.block_count("showcase-note"),
             before,
@@ -509,7 +494,7 @@ fn render_mobile_embed_evidence() {
         let session = MobileSession::open(390, 844, PlaygroundTheme::Light);
         more_panel(&session);
         let id = format!("overlay.keyboard_toolbar.panel.embeds.{entry}");
-        session.click_id(&scroll_to_tile(&session, &id), &id);
+        session.click_id(&session.scroll_panel_to(&id), &id);
         if let Some(url) = url {
             session.type_into_field(url);
             session.overlay(OverlayEvent::BookmarkApply);

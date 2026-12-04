@@ -1,5 +1,4 @@
-//! Painting for `KeyboardToolbar` strip and its docked bottom tool panels
-//! (`+` 8-group insert panel, `Turn into` panel, and 9-color `Highlight` panel).
+//! Painting for the `KeyboardToolbar` strip and the shell that docks its tool panel.
 
 use ui::{
     AnyElement, ClickEvent, Context, FontWeight, Hsla, ScrollEvent, SharedString, div, prelude::*,
@@ -17,13 +16,13 @@ use crate::{
 };
 
 use super::{
-    DEFAULT_KEYBOARD_TOOLBAR_ITEMS, HighlightColor, KEYBOARD_TOOL_PANEL_HEIGHT,
-    KEYBOARD_TOOLBAR_BUTTON, KEYBOARD_TOOLBAR_HEIGHT, KeyboardToolbarAction, KeyboardToolbarLevel,
-    KeyboardToolbarPanel, TEXT_SUB_TOOLBAR_ITEMS, TURN_INTO_PANEL_ITEMS, ToolbarItemSpec,
-    config::ToolPanelTile, more_tool_tiles, slash_surface_refs,
+    DEFAULT_KEYBOARD_TOOLBAR_ITEMS, KEYBOARD_TOOLBAR_BUTTON, KEYBOARD_TOOLBAR_HEIGHT,
+    KeyboardToolbarAction, KeyboardToolbarLevel, KeyboardToolbarPanel, TEXT_SUB_TOOLBAR_ITEMS,
+    ToolbarItemSpec, tool_panel_height,
 };
 
-fn image_icon_glyph(color: Hsla) -> AnyElement {
+/// The `Image` glyph (frame, ridge and sun), `size` px square.
+pub(super) fn image_icon_glyph(color: Hsla, size: f32) -> AnyElement {
     ui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -66,8 +65,8 @@ fn image_icon_glyph(color: Hsla) -> AnyElement {
             }
         },
     )
-    .w(px(20.0))
-    .h(px(20.0))
+    .w(px(size))
+    .h(px(size))
     .into_any_element()
 }
 
@@ -91,8 +90,7 @@ impl Overlays {
             self.keyboard_toolbar.active_panel
         };
         let panel_height = if active_panel.is_some() {
-            let max_panel = (win_h - TOPBAR_HEIGHT - KEYBOARD_TOOLBAR_HEIGHT - 16.0).max(120.0);
-            KEYBOARD_TOOL_PANEL_HEIGHT.min(max_panel).floor()
+            tool_panel_height(win_h)
         } else {
             0.0
         };
@@ -120,7 +118,10 @@ impl Overlays {
 
         if let Some(panel_kind) = active_panel {
             let panel_rect = FlowRect::new(0.0, top + KEYBOARD_TOOLBAR_HEIGHT, width, panel_height);
-            let panel = self.render_tool_panel(panel_kind, panel_rect, scene, palette, cx);
+            let targets = (panel_kind == KeyboardToolbarPanel::More)
+                .then(|| self.keyboard_doc_targets(scene.snapshot))
+                .unwrap_or_default();
+            let panel = self.render_tool_panel(panel_kind, panel_rect, &targets, palette, cx);
             let container = place(FlowRect::new(0.0, top, width, total_height))
                 .id("keyboard-toolbar-shell")
                 .flex()
@@ -395,7 +396,7 @@ impl Overlays {
             KeyboardToolbarAction::BackToMainToolbar => {
                 button.child(div().text_size(px(18.0)).child("\u{2190}"))
             }
-            KeyboardToolbarAction::Image => button.child(image_icon_glyph(ink)),
+            KeyboardToolbarAction::Image => button.child(image_icon_glyph(ink, 20.0)),
             KeyboardToolbarAction::ToggleHighlightPanel => button.child(
                 div()
                     .flex()
@@ -414,386 +415,5 @@ impl Overlays {
             _ if !icon_name.is_empty() => button.child(icon(icon_name, 20.0, ink)),
             _ => button.child(label),
         }
-    }
-
-    fn render_tool_panel<V: OverlayHost>(
-        &self,
-        panel: KeyboardToolbarPanel,
-        rect: FlowRect,
-        scene: &OverlayScene<'_>,
-        palette: &Palette,
-        cx: &mut Context<V>,
-    ) -> ui::Stateful<ui::Div> {
-        let pad_x = if rect.w <= 340.0 { 8.0 } else { 12.0 };
-        let pad_y = 8.0;
-        let col_gap = 6.0;
-        let inner_w = (rect.w - pad_x * 2.0 - 2.0).max(120.0);
-        let list_h = (rect.h - pad_y * 2.0 - 2.0).max(80.0);
-        let cols: usize = ((inner_w + col_gap) / (KEYBOARD_TOOLBAR_BUTTON + col_gap))
-            .floor()
-            .clamp(3.0, 5.0) as usize;
-        let tile_w = ((inner_w - col_gap * (cols as f32 - 1.0)) / cols as f32)
-            .floor()
-            .max(KEYBOARD_TOOLBAR_BUTTON);
-
-        let header_h = 18.0;
-        let tile_row_h = KEYBOARD_TOOLBAR_BUTTON + 14.0;
-        let row_gap = 4.0;
-        let group_gap = 8.0;
-        let mut list = div()
-            .relative()
-            .flex_none()
-            .w(px(inner_w))
-            .h(px(list_h))
-            .overflow_hidden();
-        let scroll = self.keyboard_toolbar.panel_scroll.max(0.0);
-        let mut cursor_y = 0.0_f32;
-        let push_header = |list: ui::Div, group_id: &'static str, title: &'static str, y: f32| {
-            let top = y - scroll;
-            if top + header_h <= 0.0 || top >= list_h {
-                return list;
-            }
-            list.child(
-                div()
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(top))
-                    .w(px(inner_w))
-                    .h(px(header_h))
-                    .flex()
-                    .items_center()
-                    .text_size(px(TYPOGRAPHY.font_xs_px))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.text_secondary)
-                    .when(top >= 0.0 && top + header_h <= list_h, |header| {
-                        header
-                            .snapshot(
-                                format_args!("overlay.keyboard_toolbar.group.{group_id}"),
-                                Some("overlay.keyboard_toolbar.panel"),
-                            )
-                            .snapshot_text(title)
-                    })
-                    .child(title),
-            )
-        };
-        let can_pick_images = self.keyboard_toolbar.capabilities.can_pick_images;
-        match panel {
-            KeyboardToolbarPanel::More => {
-                let mut first = true;
-                let targets = slash_surface_refs(scene.snapshot);
-                for (group, visible) in more_tool_tiles(
-                    &targets,
-                    can_pick_images,
-                    self.keyboard_toolbar.capabilities.can_pick_attachments,
-                    self.database_readonly,
-                ) {
-                    if !first {
-                        cursor_y += group_gap;
-                    }
-                    first = false;
-                    list = push_header(list, group.id, group.name, cursor_y);
-                    cursor_y += header_h + row_gap;
-                    for chunk in visible.chunks(cols) {
-                        let top = cursor_y - scroll;
-                        if top + tile_row_h > 0.0 && top < list_h {
-                            list = list.child(self.render_action_row(
-                                group.id,
-                                chunk,
-                                FlowRect::new(0.0, top, inner_w, tile_row_h),
-                                tile_w,
-                                col_gap,
-                                top >= 0.0 && top + tile_row_h <= list_h,
-                                palette,
-                                cx,
-                            ));
-                        }
-                        cursor_y += tile_row_h + row_gap;
-                    }
-                }
-            }
-            KeyboardToolbarPanel::TurnInto => {
-                let visible: Vec<_> = TURN_INTO_PANEL_ITEMS
-                    .iter()
-                    .filter(|i| i.is_visible_for(can_pick_images))
-                    .map(ToolPanelTile::from)
-                    .collect();
-                list = push_header(list, "turn_into", "Turn into", cursor_y);
-                cursor_y += header_h + row_gap;
-                for chunk in visible.chunks(cols) {
-                    let top = cursor_y - scroll;
-                    if top + tile_row_h > 0.0 && top < list_h {
-                        list = list.child(self.render_action_row(
-                            "turn_into",
-                            chunk,
-                            FlowRect::new(0.0, top, inner_w, tile_row_h),
-                            tile_w,
-                            col_gap,
-                            top >= 0.0 && top + tile_row_h <= list_h,
-                            palette,
-                            cx,
-                        ));
-                    }
-                    cursor_y += tile_row_h + row_gap;
-                }
-            }
-            KeyboardToolbarPanel::Highlight => {
-                for (idx, (group_id, title, is_bg)) in [
-                    ("color", "Color", false),
-                    ("background", "Background", true),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if idx > 0 {
-                        cursor_y += group_gap;
-                    }
-                    list = push_header(list, group_id, title, cursor_y);
-                    cursor_y += header_h + row_gap;
-                    for chunk in HighlightColor::ALL.chunks(cols) {
-                        let top = cursor_y - scroll;
-                        if top + tile_row_h > 0.0 && top < list_h {
-                            list = list.child(self.render_highlight_row(
-                                group_id,
-                                is_bg,
-                                chunk,
-                                FlowRect::new(0.0, top, inner_w, tile_row_h),
-                                tile_w,
-                                col_gap,
-                                top >= 0.0 && top + tile_row_h <= list_h,
-                                palette,
-                                cx,
-                            ));
-                        }
-                        cursor_y += tile_row_h + row_gap;
-                    }
-                }
-            }
-        }
-        if cursor_y > list_h {
-            let thumb_h = (list_h * list_h / cursor_y).max(24.0).round();
-            let max_scroll = (cursor_y - list_h).max(1.0);
-            let thumb_top = ((list_h - thumb_h) * (scroll / max_scroll).clamp(0.0, 1.0)).round();
-            list = list.child(
-                div()
-                    .absolute()
-                    .left(px(inner_w - 3.0))
-                    .top(px(thumb_top))
-                    .w(px(3.0))
-                    .h(px(thumb_h))
-                    .rounded(px(1.5))
-                    .bg(palette.text_secondary.opacity(0.35)),
-            );
-        }
-
-        div()
-            .id("keyboard-tool-panel")
-            .flex_none()
-            .w(px(rect.w))
-            .h(px(rect.h))
-            .px(px(pad_x))
-            .py(px(pad_y))
-            .bg(palette.background)
-            .border_1()
-            .border_color(palette.border)
-            .overflow_hidden()
-            .occlude()
-            .on_scroll(emit(cx, |ev: &ui::ScrollEvent| {
-                OverlayEvent::KeyboardToolbarPanelScroll(f32::from(
-                    ev.delta.pixel_delta(px(20.0)).y,
-                ))
-            }))
-            .snapshot("overlay.keyboard_toolbar.panel", Some("root.canvas"))
-            .child(list)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_action_row<V: OverlayHost>(
-        &self,
-        group_id: &'static str,
-        chunk: &[ToolPanelTile<'_>],
-        rect: FlowRect,
-        tile_w: f32,
-        col_gap: f32,
-        record_snapshot: bool,
-        palette: &Palette,
-        cx: &mut Context<V>,
-    ) -> ui::Div {
-        let hover = palette.hover;
-        let mut row = div()
-            .absolute()
-            .left(px(rect.x))
-            .top(px(rect.y))
-            .w(px(rect.w))
-            .h(px(rect.h))
-            .flex()
-            .gap(px(col_gap));
-        for spec in chunk {
-            let action = spec.action;
-            let tile_id = format!("kb-panel-{group_id}-{}", spec.id);
-            let glyph: AnyElement = match action {
-                KeyboardToolbarAction::Date(kind) => div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.icon)
-                    .child(kind.badge())
-                    .into_any_element(),
-                KeyboardToolbarAction::Image => image_icon_glyph(palette.icon),
-                _ if !spec.icon.is_empty() => {
-                    icon(spec.icon, 20.0, palette.icon).into_any_element()
-                }
-                _ => div()
-                    .text_size(px(12.0))
-                    .text_color(palette.icon)
-                    .child(spec.name.clone())
-                    .into_any_element(),
-            };
-            let tile = div()
-                .id(SharedString::from(tile_id))
-                .flex_none()
-                .w(px(tile_w))
-                .h(px(rect.h))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(2.0))
-                .cursor_pointer()
-                .on_click(emit(cx, move |_: &ClickEvent| {
-                    OverlayEvent::KeyboardToolbar(action)
-                }))
-                .when(record_snapshot, |tile| {
-                    tile.snapshot(
-                        format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", spec.id),
-                        Some("overlay.keyboard_toolbar.panel"),
-                    )
-                    .snapshot_text(spec.name.clone())
-                })
-                .child(
-                    div()
-                        .w(px(tile_w))
-                        .h(px(KEYBOARD_TOOLBAR_BUTTON))
-                        .rounded(px(6.0))
-                        .bg(palette.background_secondary)
-                        .hover(move |style| style.bg(hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(glyph),
-                )
-                .child(
-                    div()
-                        .w(px(tile_w))
-                        .h(px(12.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(10.0))
-                        .line_height(px(12.0))
-                        .text_color(palette.text_secondary)
-                        .flex()
-                        .justify_center()
-                        .child(div().min_w(px(0.0)).truncate().child(spec.name.clone())),
-                );
-            row = row.child(tile);
-        }
-        row
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_highlight_row<V: OverlayHost>(
-        &self,
-        group_id: &'static str,
-        is_bg: bool,
-        chunk: &[HighlightColor],
-        rect: FlowRect,
-        tile_w: f32,
-        col_gap: f32,
-        record_snapshot: bool,
-        palette: &Palette,
-        cx: &mut Context<V>,
-    ) -> ui::Div {
-        let hover = palette.hover;
-        let mut row = div()
-            .absolute()
-            .left(px(rect.x))
-            .top(px(rect.y))
-            .w(px(rect.w))
-            .h(px(rect.h))
-            .flex()
-            .gap(px(col_gap));
-        for &color in chunk {
-            let action = if is_bg {
-                KeyboardToolbarAction::SetBgColor(color)
-            } else {
-                KeyboardToolbarAction::SetTextColor(color)
-            };
-            let swatch_bg = if is_bg {
-                color
-                    .bg_css_var()
-                    .and_then(|v| palette.theme.css_color(v))
-                    .unwrap_or(palette.background_secondary)
-            } else {
-                palette.background_secondary
-            };
-            let swatch_fg = if is_bg {
-                palette.text_primary
-            } else {
-                color
-                    .fg_css_var()
-                    .and_then(|v| palette.theme.css_color(v))
-                    .unwrap_or(palette.text_primary)
-            };
-            let tile_id = format!("kb-hl-{group_id}-{}", color.id());
-            let tile = div()
-                .id(SharedString::from(tile_id))
-                .flex_none()
-                .w(px(tile_w))
-                .h(px(rect.h))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(2.0))
-                .cursor_pointer()
-                .on_click(emit(cx, move |_: &ClickEvent| {
-                    OverlayEvent::KeyboardToolbar(action)
-                }))
-                .when(record_snapshot, |tile| {
-                    tile.snapshot(
-                        format_args!("overlay.keyboard_toolbar.panel.{group_id}.{}", color.id()),
-                        Some("overlay.keyboard_toolbar.panel"),
-                    )
-                    .snapshot_text(color.label())
-                })
-                .child(
-                    div()
-                        .w(px(tile_w))
-                        .h(px(KEYBOARD_TOOLBAR_BUTTON))
-                        .rounded(px(6.0))
-                        .bg(swatch_bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .hover(move |style| style.bg(hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(swatch_fg)
-                        .child("A"),
-                )
-                .child(
-                    div()
-                        .w(px(tile_w))
-                        .h(px(12.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(10.0))
-                        .line_height(px(12.0))
-                        .text_color(palette.text_secondary)
-                        .flex()
-                        .justify_center()
-                        .child(color.label()),
-                );
-            row = row.child(tile);
-        }
-        row
     }
 }

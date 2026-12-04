@@ -8,16 +8,21 @@
 //! 8-group `+` insert panel, `Turn into` panel, and 9-color `Highlight` panel.
 
 mod config;
+mod panels;
 mod render;
 
+use std::rc::Rc;
+
+use blocksuite_playground_doc::read::PageSnapshot;
+
 pub use config::{
-    DEFAULT_KEYBOARD_TOOLBAR_ITEMS, MORE_TOOL_PANEL_GROUPS, TEXT_SUB_TOOLBAR_ITEMS,
+    DEFAULT_KEYBOARD_TOOLBAR_ITEMS, DocTargetTile, MORE_TOOL_PANEL_GROUPS, TEXT_SUB_TOOLBAR_ITEMS,
     TURN_INTO_PANEL_ITEMS, ToolPanelGroupSpec, ToolbarActionSpec, ToolbarItemSpec,
-    is_flavour_supported,
+    document_group_frame_tiles, is_flavour_supported,
 };
 
-use super::{Overlays, SlashCommand, SlashSurfaceRef, slash_item_const, slash_surface_refs};
-use config::more_tool_tiles;
+use super::{Overlays, SlashCommand, slash::surface_ref_key, slash_item_const};
+use config::{more_tool_groups, panel_layout};
 
 /// Minimum touch target dimension for every mobile keyboard toolbar button (44x44 pt).
 pub const KEYBOARD_TOOLBAR_BUTTON: f32 = 44.0;
@@ -357,6 +362,18 @@ pub struct KeyboardToolbarCapabilities {
     pub can_pick_attachments: bool,
     pub has_body_selection: bool,
     pub has_non_collapsed_selection: bool,
+    /// Host revision of the shown `PageSnapshot`. With `PageSnapshot::doc_id` it keys the
+    /// cached `Document Group&Frame` items, so a new revision or document reads them again.
+    pub snapshot_rev: u64,
+}
+
+/// `Document Group&Frame` items of one snapshot revision, shared by the `More` panel
+/// scroll limit and its painting.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DocTargetsCache {
+    doc_id: String,
+    snapshot_rev: u64,
+    tiles: Rc<[DocTargetTile]>,
 }
 
 /// Complete state of the mobile `KeyboardToolbar` owned by [`Overlays`].
@@ -370,6 +387,13 @@ pub struct KeyboardToolbarState {
     pub panel_scroll: f32,
     pub marks_disabled: bool,
     pub capabilities: KeyboardToolbarCapabilities,
+    doc_targets: Option<DocTargetsCache>,
+}
+
+/// Height of the docked tool panel in a window `win_h` tall above the keyboard.
+fn tool_panel_height(win_h: f32) -> f32 {
+    let max_panel = (win_h - crate::TOPBAR_HEIGHT - KEYBOARD_TOOLBAR_HEIGHT - 16.0).max(120.0);
+    KEYBOARD_TOOL_PANEL_HEIGHT.min(max_panel).floor()
 }
 
 impl KeyboardToolbarState {
@@ -542,9 +566,7 @@ impl Overlays {
         let panel_height = if !self.keyboard_toolbar.marks_disabled
             && self.keyboard_toolbar.active_panel.is_some()
         {
-            let max_panel =
-                (win_h - crate::TOPBAR_HEIGHT - KEYBOARD_TOOLBAR_HEIGHT - 16.0).max(120.0);
-            KEYBOARD_TOOL_PANEL_HEIGHT.min(max_panel).floor()
+            tool_panel_height(win_h)
         } else {
             0.0
         };
@@ -568,9 +590,7 @@ impl Overlays {
         let panel_height = if !self.keyboard_toolbar.marks_disabled
             && self.keyboard_toolbar.active_panel.is_some()
         {
-            let max_panel =
-                (win_h - crate::TOPBAR_HEIGHT - KEYBOARD_TOOLBAR_HEIGHT - 16.0).max(120.0);
-            KEYBOARD_TOOL_PANEL_HEIGHT.min(max_panel).floor()
+            tool_panel_height(win_h)
         } else {
             0.0
         };
@@ -636,62 +656,52 @@ impl Overlays {
         let win_h = (scene.window.1 - scene.bottom_inset.max(0.0))
             .max(crate::TOPBAR_HEIGHT)
             .floor();
-        let max_panel = (win_h - crate::TOPBAR_HEIGHT - KEYBOARD_TOOLBAR_HEIGHT - 16.0).max(120.0);
-        let panel_height = KEYBOARD_TOOL_PANEL_HEIGHT.min(max_panel).floor();
-        let pad_x = if width <= 340.0 { 8.0 } else { 12.0 };
-        let inner_w = (width - pad_x * 2.0 - 2.0).max(120.0);
-        let list_h = (panel_height - 16.0 - 2.0).max(80.0);
-        let cols: usize = ((inner_w + 6.0) / (KEYBOARD_TOOLBAR_BUTTON + 6.0))
-            .floor()
-            .clamp(3.0, 5.0) as usize;
-        let header_h = 18.0;
-        let tile_row_h = KEYBOARD_TOOLBAR_BUTTON + 14.0;
-        let row_gap = 4.0;
-        let group_gap = 8.0;
+        let (_, list_h) = panel_layout::list_size(width, tool_panel_height(win_h));
         let can_pick_images = self.keyboard_toolbar.capabilities.can_pick_images;
-        let mut cursor_y = 0.0_f32;
-        match panel {
+        let content_h = match panel {
             KeyboardToolbarPanel::More => {
-                let mut first = true;
-                let targets = slash_surface_refs(scene.snapshot);
-                for (_, tiles) in more_tool_tiles(
-                    &targets,
-                    can_pick_images,
-                    self.keyboard_toolbar.capabilities.can_pick_attachments,
-                    self.database_readonly,
-                ) {
-                    let count = tiles.len();
-                    if !first {
-                        cursor_y += group_gap;
-                    }
-                    first = false;
-                    cursor_y += header_h + row_gap;
-                    cursor_y += (count.div_ceil(cols) as f32) * (tile_row_h + row_gap);
-                }
+                let targets = self.keyboard_doc_targets(scene.snapshot);
+                panel_layout::content_height(
+                    more_tool_groups(
+                        &targets,
+                        can_pick_images,
+                        self.keyboard_toolbar.capabilities.can_pick_attachments,
+                        self.database_readonly,
+                    )
+                    .map(|(_, tiles)| tiles.count()),
+                )
             }
-            KeyboardToolbarPanel::TurnInto => {
-                let count = TURN_INTO_PANEL_ITEMS
-                    .iter()
-                    .filter(|i| i.is_visible_for(can_pick_images))
-                    .count();
-                cursor_y += header_h + row_gap;
-                cursor_y += (count.div_ceil(cols) as f32) * (tile_row_h + row_gap);
-            }
+            KeyboardToolbarPanel::TurnInto => panel_layout::content_height([TURN_INTO_PANEL_ITEMS
+                .iter()
+                .filter(|i| i.is_visible_for(can_pick_images))
+                .count()]),
             KeyboardToolbarPanel::Highlight => {
-                for idx in 0..2 {
-                    if idx > 0 {
-                        cursor_y += group_gap;
-                    }
-                    cursor_y += header_h + row_gap;
-                    cursor_y +=
-                        (HighlightColor::ALL.len().div_ceil(cols) as f32) * (tile_row_h + row_gap);
-                }
+                panel_layout::content_height([HighlightColor::ALL.len(); 2])
             }
-        }
-        let max_scroll = (cursor_y - list_h).max(0.0);
+        };
+        let max_scroll = (content_h - list_h).max(0.0);
         self.keyboard_toolbar.panel_scroll =
             (self.keyboard_toolbar.panel_scroll - delta_y).clamp(0.0, max_scroll);
         true
+    }
+
+    /// `Document Group&Frame` items of `snapshot`, read again only when the document or the
+    /// host snapshot revision changes.
+    pub(super) fn keyboard_doc_targets(&mut self, snapshot: &PageSnapshot) -> Rc<[DocTargetTile]> {
+        let snapshot_rev = self.keyboard_toolbar.capabilities.snapshot_rev;
+        if let Some(cache) = &self.keyboard_toolbar.doc_targets
+            && cache.snapshot_rev == snapshot_rev
+            && cache.doc_id == snapshot.doc_id
+        {
+            return cache.tiles.clone();
+        }
+        let tiles = document_group_frame_tiles(snapshot);
+        self.keyboard_toolbar.doc_targets = Some(DocTargetsCache {
+            doc_id: snapshot.doc_id.clone(),
+            snapshot_rev,
+            tiles: tiles.clone(),
+        });
+        tiles
     }
 
     /// Scroll an open keyboard tool panel when `(x, y)` lies inside its docked rect.
@@ -712,8 +722,7 @@ impl Overlays {
         let win_h = (scene.window.1 - scene.bottom_inset.max(0.0))
             .max(crate::TOPBAR_HEIGHT)
             .floor();
-        let max_panel = (win_h - crate::TOPBAR_HEIGHT - KEYBOARD_TOOLBAR_HEIGHT - 16.0).max(120.0);
-        let panel_height = KEYBOARD_TOOL_PANEL_HEIGHT.min(max_panel).floor();
+        let panel_height = tool_panel_height(win_h);
         let top = (win_h - (KEYBOARD_TOOLBAR_HEIGHT + panel_height))
             .max(crate::TOPBAR_HEIGHT)
             .floor();
@@ -729,6 +738,10 @@ impl Overlays {
 
 #[cfg(test)]
 mod tests {
+    use blocksuite_playground_doc::read::{
+        BlockContent, BlockNode, RichText, SurfaceElement, SurfaceElementKind,
+    };
+
     use super::*;
     use crate::overlays::slash_item_by_id;
 
@@ -790,32 +803,120 @@ mod tests {
         assert!(db.items.iter().all(ToolbarActionSpec::is_visible));
     }
 
-    #[test]
-    fn more_panel_filters_missing_targets_and_unavailable_insertions() {
-        let target = SlashSurfaceRef {
-            row_id: "group_demo".into(),
-            title: "Group: Demo".into(),
-            icon: "GroupingIcon",
-            reference: "demo".into(),
-            ref_flavour: "group",
-        };
-        let visible =
-            more_tool_tiles(std::slice::from_ref(&target), true, true, false).collect::<Vec<_>>();
-        let group = |id| visible.iter().find(|(group, _)| group.id == id).unwrap();
-        assert_eq!(group("embeds").1.len(), 6);
-        assert_eq!(group("database").1.len(), 2);
-        assert_eq!(
-            group("doc_group_frame").1[0].action,
-            KeyboardToolbarAction::Slash(target.command()),
-        );
-        assert!(
-            group("content_media")
-                .1
-                .iter()
-                .any(|tile| tile.id == "attachment")
-        );
+    fn frame_node(id: &str, title: &str, presentation: &str) -> BlockNode {
+        let mut props = std::collections::BTreeMap::new();
+        props.insert("prop:presentationIndex".into(), presentation.into());
+        BlockNode {
+            id: id.into(),
+            flavour: "affine:frame".into(),
+            version: None,
+            content: BlockContent::Frame {
+                title: RichText {
+                    plain: title.into(),
+                    ..Default::default()
+                },
+                xywh: "[0,0,100,100]".into(),
+            },
+            props,
+            children: Vec::new(),
+        }
+    }
 
-        let restricted = more_tool_tiles(&[], false, false, true).collect::<Vec<_>>();
+    fn group_element(id: &str, title: &str) -> SurfaceElement {
+        SurfaceElement {
+            id: id.into(),
+            index: "a0".into(),
+            hidden: false,
+            locked_by_self: false,
+            seed: 0,
+            rotate: 0.0,
+            props: Default::default(),
+            kind: SurfaceElementKind::Group {
+                title: RichText {
+                    plain: title.into(),
+                    ..Default::default()
+                },
+                children: Vec::new(),
+            },
+        }
+    }
+
+    /// A page whose surface holds `frames` (in write order) and `groups`.
+    fn page_with(doc_id: &str, frames: &[(&str, &str)], groups: &[(&str, &str)]) -> PageSnapshot {
+        let surface = BlockNode {
+            id: "surface".into(),
+            flavour: "affine:surface".into(),
+            version: None,
+            content: BlockContent::Surface {
+                element_count: groups.len(),
+                elements: groups.iter().map(|(id, t)| group_element(id, t)).collect(),
+            },
+            props: Default::default(),
+            // Presentation indices run against write order: Web lists frames by write order.
+            children: frames
+                .iter()
+                .enumerate()
+                .map(|(idx, (id, t))| frame_node(id, t, &format!("a{}", frames.len() - idx)))
+                .collect(),
+        };
+        PageSnapshot {
+            doc_id: doc_id.into(),
+            root: Some(BlockNode {
+                id: "root".into(),
+                flavour: "affine:page".into(),
+                version: None,
+                content: BlockContent::Page {
+                    title: Default::default(),
+                },
+                props: Default::default(),
+                children: vec![surface],
+            }),
+            detached: Vec::new(),
+        }
+    }
+
+    fn names(tiles: &[DocTargetTile]) -> Vec<&str> {
+        tiles.iter().map(|tile| tile.name.as_ref()).collect()
+    }
+
+    #[test]
+    fn document_group_frame_tiles_list_frames_in_write_order_then_groups() {
+        for (frames, groups, expected) in [
+            (
+                [("f1", "One"), ("f2", "Two")],
+                [("g1", "Alpha")],
+                ["Frame: One", "Frame: Two", "Group: Alpha"],
+            ),
+            (
+                [("f2", "Two"), ("f1", "One")],
+                [("g1", "Alpha")],
+                ["Frame: Two", "Frame: One", "Group: Alpha"],
+            ),
+        ] {
+            let tiles = document_group_frame_tiles(&page_with("doc", &frames, &groups));
+            assert_eq!(names(&tiles), expected);
+            let first = &frames[0].0;
+            assert_eq!(tiles[0].row_id, format!("frame_{first}"));
+            assert_eq!(
+                tiles[0].action,
+                KeyboardToolbarAction::Slash(SlashCommand::SurfaceRef(surface_ref_key(first)))
+            );
+        }
+    }
+
+    #[test]
+    fn more_panel_groups_borrow_targets_and_hide_unavailable_insertions() {
+        let tiles = document_group_frame_tiles(&page_with("doc", &[], &[("demo", "Demo")]));
+        let visible = more_tool_groups(&tiles, true, true, false)
+            .map(|(group, tiles)| (group.id, tiles.map(|t| t.id).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let group = |id| &visible.iter().find(|(group, _)| *group == id).unwrap().1;
+        assert_eq!(group("embeds").len(), 6);
+        assert_eq!(group("database").len(), 2);
+        assert_eq!(group("doc_group_frame"), &["group_demo"]);
+        assert!(group("content_media").contains(&"attachment"));
+
+        let restricted = more_tool_groups(&[], false, false, true).collect::<Vec<_>>();
         assert!(
             !restricted
                 .iter()
@@ -823,10 +924,64 @@ mod tests {
         );
         assert!(
             !restricted
-                .iter()
+                .into_iter()
                 .flat_map(|(_, tiles)| tiles)
                 .any(|tile| matches!(tile.id, "image" | "attachment"))
         );
+    }
+
+    #[test]
+    fn panel_layout_has_four_columns_and_web_gaps_at_every_width() {
+        use panel_layout::*;
+        for (width, tile_w) in [(320.0, 67.0), (390.0, 85.0), (568.0, 129.0)] {
+            let (inner_w, _) = list_size(width, KEYBOARD_TOOL_PANEL_HEIGHT);
+            assert_eq!(tile_width(inner_w), tile_w, "{width}px");
+            assert_eq!(item_offset(3, tile_w), (3.0 * (tile_w + 12.0), 0.0));
+            assert_eq!(item_offset(4, tile_w), (0.0, 86.0 + 12.0));
+            assert!(item_offset(3, tile_w).0 + tile_w <= inner_w, "{width}px");
+        }
+        // Header, header gap, two rows; then a group gap and a one-row group.
+        assert_eq!(group_height(5), 18.0 + 12.0 + 86.0 * 2.0 + 12.0);
+        assert_eq!(
+            content_height([5, 1]),
+            group_height(5) + 24.0 + 18.0 + 12.0 + 86.0
+        );
+    }
+
+    #[test]
+    fn more_panel_targets_stay_cached_until_revision_or_document_changes() {
+        let frames: Vec<(String, String)> = (0..128)
+            .map(|i| (format!("f{i}"), format!("Frame {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = frames
+            .iter()
+            .map(|(id, t)| (id.as_str(), t.as_str()))
+            .collect();
+        let page = page_with("doc-a", &refs, &[]);
+        let mut renamed = refs.clone();
+        renamed[0].1 = "Renamed";
+        let renamed = page_with("doc-a", &renamed, &[]);
+        let other_doc = page_with("doc-b", &refs[..1], &[]);
+
+        let mut overlays = Overlays::new();
+        let set_rev = |overlays: &mut Overlays, snapshot_rev| {
+            overlays.set_keyboard_toolbar_capabilities(KeyboardToolbarCapabilities {
+                snapshot_rev,
+                ..Default::default()
+            })
+        };
+        set_rev(&mut overlays, 1);
+        let first = overlays.keyboard_doc_targets(&page);
+        assert_eq!(first.len(), 128);
+        // Scroll frames and paint passes of one revision share one read of the page.
+        for _ in 0..4 {
+            assert!(Rc::ptr_eq(&first, &overlays.keyboard_doc_targets(&page)));
+        }
+        set_rev(&mut overlays, 2);
+        let after_rename = overlays.keyboard_doc_targets(&renamed);
+        assert_eq!(after_rename[0].name.as_ref(), "Frame: Renamed");
+        let switched = overlays.keyboard_doc_targets(&other_doc);
+        assert_eq!(names(&switched), ["Frame: Frame 0"]);
     }
 
     #[test]

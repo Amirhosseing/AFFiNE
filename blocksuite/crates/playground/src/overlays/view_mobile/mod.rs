@@ -65,6 +65,7 @@ impl PlaygroundView {
             can_pick_attachments: self.can_pick_attachments(),
             has_body_selection: self.editor.selection.is_some(),
             has_non_collapsed_selection: self.editor.selection.as_ref().is_some_and(|s| !s.empty()),
+            snapshot_rev: self.doc_rev,
         };
         self.overlays.set_database_readonly(self.database_readonly);
         self.overlays.set_keyboard_toolbar_capabilities(caps);
@@ -82,6 +83,11 @@ impl PlaygroundView {
             OverlayEvent::KeyboardToolbar(action) => {
                 self.run_keyboard_toolbar_action(*action, window, cx);
                 true
+            }
+            OverlayEvent::KeyboardToolbarPanelScroll(_) => {
+                // The scroll limit keys the cached `More` items on the current snapshot revision.
+                self.sync_keyboard_toolbar_state();
+                false
             }
             OverlayEvent::InsertImageBytes { bytes, caption } => {
                 let _ = self.insert_picked_image_bytes(bytes, caption, window, cx);

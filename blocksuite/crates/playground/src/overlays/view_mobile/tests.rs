@@ -126,6 +126,47 @@ impl MobileSession {
         self.platform.run_until_parked();
     }
 
+    /// Scrolls the docked tool panel with the pointer wheel until element `id`
+    /// lies completely inside the panel, and answers that frame. Fails when
+    /// the panel stops moving first.
+    pub(super) fn scroll_panel_to(&self, id: &str) -> FrameSnapshot {
+        let mut last_rows = None;
+        loop {
+            let frame = self.frame();
+            let panel = frame.elements["overlay.keyboard_toolbar.panel"].bounds;
+            if frame.elements.get(id).is_some_and(|tile| {
+                tile.bounds.y >= panel.y
+                    && tile.bounds.y + tile.bounds.height <= panel.y + panel.height
+            }) {
+                return frame;
+            }
+            let mut rows: Vec<(String, i32)> = frame
+                .elements
+                .iter()
+                .filter(|(key, _)| key.starts_with("overlay.keyboard_toolbar.panel."))
+                .map(|(key, el)| (key.clone(), el.bounds.y.round() as i32))
+                .collect();
+            rows.sort();
+            assert!(
+                last_rows.as_ref() != Some(&rows),
+                "could not scroll to {id}"
+            );
+            last_rows = Some(rows);
+            self.headless
+                .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
+                    position: point(
+                        px(panel.x + panel.width * 0.5),
+                        px(panel.y + panel.height * 0.5),
+                    ),
+                    delta: ui::ScrollDelta::Pixels(point(px(0.0), px(-44.0))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: ui::TouchPhase::Moved,
+                    source: ui::ScrollSource::Pointer,
+                }));
+            self.platform.run_until_parked();
+        }
+    }
+
     pub(super) fn key(&self, key: &str) {
         self.frame();
         self.platform.run_until_parked();
@@ -284,11 +325,7 @@ fn keyboard_toolbar_0275_highlights_marks_and_link_single_step_undo() {
             .elements
             .contains_key("overlay.keyboard_toolbar.panel.color.red")
     );
-    assert!(
-        hl_frame
-            .elements
-            .contains_key("overlay.keyboard_toolbar.panel.background.yellow")
-    );
+    session.scroll_panel_to("overlay.keyboard_toolbar.panel.background.yellow");
 
     session.overlay(OverlayEvent::KeyboardToolbar(
         KeyboardToolbarAction::SetTextColor(HighlightColor::Red),
@@ -377,22 +414,6 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
     session.overlay(OverlayEvent::KeyboardToolbar(KeyboardToolbarAction::Undo));
     assert_eq!(session.block_count("showcase-note"), base_count);
 
-    let scroll_more_panel = |dy: f32| {
-        let s = session.frame();
-        let p = s.elements["overlay.keyboard_toolbar.panel"].bounds;
-        session
-            .headless
-            .dispatch_input(PlatformInput::Scroll(ui::ScrollEvent {
-                position: point(px(p.x + p.width * 0.5), px(p.y + p.height * 0.5)),
-                delta: ui::ScrollDelta::Pixels(point(px(0.0), px(dy))),
-                modifiers: Modifiers::default(),
-                touch_phase: ui::TouchPhase::Moved,
-                source: ui::ScrollSource::Pointer,
-            }));
-        session.platform.run_until_parked();
-        session.frame()
-    };
-
     // 1a. Deterministic UTC+0 daytime calendar clock (`2026-11-26T14:05:00Z` = `1_795_701_900_000` ms):
     // must format via the test clock without depending on host wall-clock time.
     session.app.update(|cx| {
@@ -409,8 +430,8 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
     session.overlay(OverlayEvent::KeyboardToolbar(
         KeyboardToolbarAction::ToggleMorePanel,
     ));
-    let more_snap = scroll_more_panel(-800.0);
-    session.click_id(&more_snap, "overlay.keyboard_toolbar.panel.date.date_today");
+    let today = "overlay.keyboard_toolbar.panel.date.date_today";
+    session.click_id(&session.scroll_panel_to(today), today);
     assert_eq!(session.text("ops-p1").plain, "2026-11-26");
     session.overlay(OverlayEvent::KeyboardToolbar(KeyboardToolbarAction::Undo));
     assert_eq!(session.text("ops-p1").plain, "");
@@ -453,8 +474,7 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
                 KeyboardToolbarAction::ToggleMorePanel,
             ));
         }
-        let snap = scroll_more_panel(-800.0);
-        session.click_id(&snap, tile_id);
+        session.click_id(&session.scroll_panel_to(tile_id), tile_id);
         assert_eq!(
             session.text("ops-p1").plain,
             expected,
@@ -561,11 +581,8 @@ fn keyboard_toolbar_0275_local_dates_image_picker_bookmark_prompt_and_table_gate
     session.overlay(OverlayEvent::KeyboardToolbar(
         KeyboardToolbarAction::ToggleMorePanel,
     ));
-    let cm_snap = scroll_more_panel(-240.0);
-    session.click_id(
-        &cm_snap,
-        "overlay.keyboard_toolbar.panel.content_media.bookmark",
-    );
+    let bookmark = "overlay.keyboard_toolbar.panel.content_media.bookmark";
+    session.click_id(&session.scroll_panel_to(bookmark), bookmark);
     let bm_snap = session.frame();
     assert!(audit_frame_snapshot(&bm_snap).is_empty());
     assert!(bm_snap.elements.contains_key("overlay.bookmark_prompt"));

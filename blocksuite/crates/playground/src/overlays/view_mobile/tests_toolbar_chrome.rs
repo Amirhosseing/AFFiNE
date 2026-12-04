@@ -1,7 +1,7 @@
 //! Deterministic headless tests for shared `ToolbarChrome`, `Tooltip`, Image 500 ms hover inner
 //! toolbar + 4-corner handles, LinkedDoc single-click select vs double-click open, FormatToolbar
 //! `Align ▾` / `Highlight ▾` / `Create Table` / `⋮ More`, Bookmark/Callout toolbars, and Simple
-//! Table hover add-bars & three-dot axis pills.
+//! Table hover add-bars & three-dot axis pills, and the mobile `More` panel grid.
 
 use std::time::Duration;
 
@@ -464,4 +464,72 @@ fn bookmark_toolbar_uses_shared_chrome_with_hostname_and_dropdowns() {
     assert!(by_id(&f, "overlay.bookmark_toolbar.card").is_some());
     assert!(by_id(&f, "overlay.bookmark_toolbar.style").is_some());
     assert!(by_id(&f, "overlay.bookmark_toolbar.more").is_some());
+}
+
+#[test]
+fn more_panel_uses_web_four_column_grid_and_reaches_its_last_row() {
+    for (width, height, theme, evidence) in [
+        (320, 640, PlaygroundTheme::Light, Some("more-320-light.png")),
+        (320, 640, PlaygroundTheme::Dark, Some("more-320-dark.png")),
+        (390, 844, PlaygroundTheme::Light, Some("more-390-light.png")),
+        (390, 844, PlaygroundTheme::Dark, Some("more-390-dark.png")),
+        (568, 844, PlaygroundTheme::Light, None),
+    ] {
+        let s = MobileSession::open(width, height, theme);
+        s.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+            "showcase-intro",
+            0,
+        ))));
+        let f0 = s.frame();
+        s.click_id(&f0, "overlay.keyboard_toolbar.more_panel");
+        let f = s.frame();
+        if let Some(name) = evidence {
+            save_evidence_png(&s, name);
+        }
+        let tile = |f: &FrameSnapshot, id: &str| {
+            by_id(f, &format!("overlay.keyboard_toolbar.panel.{id}"))
+                .unwrap_or_else(|| panic!("{width}px: missing {id}"))
+                .bounds
+        };
+        let panel = by_id(&f, "overlay.keyboard_toolbar.panel")
+            .expect("More panel")
+            .bounds;
+        let row: Vec<_> = ["text", "h1", "h2", "h3", "h4"]
+            .iter()
+            .map(|id| tile(&f, &format!("basic.{id}")))
+            .collect();
+        let step = row[0].width + 12.0;
+        for (col, b) in row[..4].iter().enumerate() {
+            assert_eq!(b.y, row[0].y, "{width}px: first row shares one top");
+            assert_eq!(
+                b.x,
+                row[0].x + col as f32 * step,
+                "{width}px: 12 px column gap"
+            );
+            assert_eq!(
+                b.height, 86.0,
+                "{width}px: 64 px button, 4 px gap, 18 px label"
+            );
+        }
+        assert!(
+            row[3].x + row[3].width <= panel.x + panel.width,
+            "{width}px: four columns fit the panel"
+        );
+        assert_eq!(row[4].x, row[0].x, "{width}px: the fifth item wraps");
+        assert_eq!(row[4].y, row[0].y + 86.0 + 12.0, "{width}px: 12 px row gap");
+
+        let before = s.block_count("showcase-note");
+        s.overlay(OverlayEvent::KeyboardToolbarPanelScroll(-10_000.0));
+        let end = s.frame();
+        let last = tile(&end, "database.database_kanban");
+        assert!(
+            last.y + last.height <= panel.y + panel.height,
+            "{width}px: the last row scrolls fully into view"
+        );
+        s.click_id(
+            &end,
+            "overlay.keyboard_toolbar.panel.database.database_kanban",
+        );
+        assert_eq!(s.block_count("showcase-note"), before + 1, "{width}px");
+    }
 }

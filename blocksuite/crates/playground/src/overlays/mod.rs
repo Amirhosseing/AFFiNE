@@ -3499,6 +3499,7 @@ mod tests {
         session.overlay(OverlayEvent::KeyboardToolbar(
             KeyboardToolbarAction::ToggleMorePanel,
         ));
+        session.overlay(OverlayEvent::KeyboardToolbarPanelScroll(-300.0));
         let todo_frame = session.frame();
         session.click(&todo_frame, "overlay.keyboard_toolbar.panel.list.todo");
         session.overlay(OverlayEvent::KeyboardToolbar(KeyboardToolbarAction::Undo));
