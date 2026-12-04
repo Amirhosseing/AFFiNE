@@ -308,14 +308,12 @@ pub fn read_property_columns(db: &WorkspaceDb) -> PropertyColumns {
     else {
         return columns;
     };
-    let mut field = String::from("custom:");
-    table.for_each_row(|doc, read| {
-        for (id, column) in &mut columns {
-            field.truncate("custom:".len());
-            field.push_str(id);
-            if let Some(value) = read(&field) {
-                column.values.insert(doc.to_owned(), value);
-            }
+    table.for_each_row_field(|doc, field, read_text| {
+        if let Some(id) = field.strip_prefix("custom:")
+            && let Some(column) = columns.get_mut(id)
+            && let Some(value) = read_text()
+        {
+            column.values.insert(doc.to_owned(), value);
         }
     });
     columns

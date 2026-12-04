@@ -550,20 +550,30 @@ impl YjsTableDoc {
         Ok(rows)
     }
 
-    /// Visit each row that is not deleted with its primary key and a reader of its text fields.
-    /// The reader copies only the fields that the caller asks for, so other fields cause no
-    /// work.
-    pub fn for_each_row(&self, mut visit: impl FnMut(&str, &dyn Fn(&str) -> Option<String>)) {
+    /// Visit each field of a live row with its primary key, field name, and text reader.
+    /// The reader copies the value only when the visitor calls it.
+    /// The visitor runs in a read transaction and must use the reader to access this row.
+    pub fn for_each_row_field(
+        &self,
+        mut visit: impl FnMut(&str, &str, &dyn Fn() -> Option<String>),
+    ) {
         for key in self.doc.keys() {
             let Ok(map) = self.doc.get_map(&key) else {
                 continue;
             };
-            if is_map_deleted(&map) {
-                continue;
-            }
-            visit(&key, &|field| match map.get(field) {
-                Some(Value::Any(Any::String(text))) => Some(text),
-                _ => None,
+            let _ = self.doc.transact(|tx| {
+                let Ok(row) = tx.map(&map) else {
+                    return;
+                };
+                if matches!(row.get(DELETED_FLAG_KEY), Some(Value::Any(Any::True))) {
+                    return;
+                }
+                for field in row.keys() {
+                    visit(&key, field, &|| match row.get(field) {
+                        Some(Value::Any(Any::String(text))) => Some(text),
+                        _ => None,
+                    });
+                }
             });
         }
     }

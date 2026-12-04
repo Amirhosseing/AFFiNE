@@ -7,7 +7,7 @@
 use std::{
     cell::{Cell, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use affine_client::{
@@ -350,8 +350,8 @@ pub(crate) struct DerivedCache {
     pub(super) properties: Arc<affine_client::domain::PropertySource>,
     /// The workspace, writer, and table revisions of the last read of `properties`.
     pub(super) properties_key: Cell<Option<super::navigation::PropertiesKey>>,
-    /// The directory of the connected session, which holds its property tables.
-    pub(super) session_directory: Option<Arc<Mutex<affine_store::directory::WorkspaceDirectory>>>,
+    /// The session owns the directory that holds its property tables.
+    pub(super) session_directory: Option<Weak<Mutex<affine_store::directory::WorkspaceDirectory>>>,
     /// Advances on every change to document metadata, membership, or folder placement.
     pub(crate) meta_rev: u64,
     /// Advances on every change to folder rows; keys the sanitized folder forest.

@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, TryLockError},
+    sync::{Arc, TryLockError, Weak},
 };
 
 use affine_client::domain::{
@@ -80,7 +80,9 @@ impl DesktopDocStore {
         self.derived.properties_key.set(None);
         let now = self.writer_now();
         self.derived.session_directory = self
-            .with_session(now, |session| Ok(session.directory().shared_directory()))
+            .with_session(now, |session| {
+                Ok(Arc::downgrade(&session.directory().shared_directory()))
+            })
             .and_then(Result::ok);
         if let Some(Ok(snapshot)) = self.with_session(now, |session| {
             let dir = session.directory().lock_directory();
@@ -120,8 +122,9 @@ impl DesktopDocStore {
             .derived
             .session_directory
             .as_ref()
-            .filter(|_| connected);
-        let guard = match session.map(|directory| directory.try_lock()) {
+            .filter(|_| connected)
+            .and_then(Weak::upgrade);
+        let guard = match session.as_ref().map(|directory| directory.try_lock()) {
             None => None,
             Some(Ok(guard)) => Some(guard),
             Some(Err(TryLockError::Poisoned(error))) => Some(error.into_inner()),
@@ -641,6 +644,35 @@ pub(super) mod tests {
                 output
             })
         })
+    }
+
+    #[test]
+    fn unbind_writer_releases_the_session_directory() {
+        use std::sync::Mutex;
+
+        use affine_client::HostKind;
+
+        use crate::doc_store::SessionWriter;
+
+        let mut store = DesktopDocStore::seed_showcase("2026-12-02");
+        let workspace = store.active_workspace().id.clone();
+        let session =
+            WorkspaceSession::new(&workspace, "user", 1, HostKind::Native, "", "", 123).unwrap();
+        let session = Arc::new(Mutex::new(session));
+        store.bind_writer(SessionWriter::new(
+            workspace,
+            Arc::clone(&session),
+            Default::default(),
+            123,
+        ));
+        store.views();
+        assert!(store.derived.session_directory.is_some());
+        let probe = Arc::downgrade(&session.lock().unwrap().directory().shared_directory());
+        assert!(probe.strong_count() > 0);
+
+        store.unbind_writer();
+        drop(session);
+        assert_eq!(probe.strong_count(), 0);
     }
 
     #[test]

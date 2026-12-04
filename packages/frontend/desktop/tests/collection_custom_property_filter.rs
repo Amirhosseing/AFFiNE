@@ -190,6 +190,7 @@ fn custom_property_reads_copy_no_other_row_fields() {
             if let Some(len) = other_text {
                 row["notes"] = json!("x".repeat(len));
                 row["labels"] = json!(vec!["x".repeat(len / 256); 256]);
+                row["custom:deleted"] = json!("x".repeat(len));
             }
             db.upsert_db_row(WorkspaceDbTableName::DocProperties, &row)
                 .unwrap();
@@ -198,9 +199,9 @@ fn custom_property_reads_copy_no_other_row_fields() {
         assert_eq!(columns["state"].values.len(), 64);
         bytes
     };
-    // The rows hold 2 MiB of other text in all. The bytes that the read allocates do not
-    // depend on it.
+    // The rows hold 3 MiB of other text. Their values do not affect the bytes the read allocates.
     let large = read(Some(16 * 1024));
+    assert!(large < 16 * 1024, "{large} B");
     for other in [read(Some(256)), read(None)] {
         assert!(large.abs_diff(other) < 4096, "{large} B and {other} B");
     }
