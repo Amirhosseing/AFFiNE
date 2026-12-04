@@ -607,6 +607,7 @@ impl Overlays {
                 .as_ref()
                 .is_some_and(|lb| lb.presence.in_flight(now_ms) || lb.presence.closing)
             || self.image_hover.next_deadline_ms().is_some()
+            || self.surface_ref_hover.next_deadline_ms().is_some()
     }
 }
 
@@ -627,6 +628,14 @@ impl Overlays {
             self.handle_stretch = None;
         }
         let _ = self.image_hover.tick(now_ms);
+        let _ = self.surface_ref_hover.tick(now_ms);
+        if self
+            .surface_ref_hover
+            .active_target()
+            .is_some_and(|bid| layout.block(bid).is_none())
+        {
+            self.surface_ref_hover.reset();
+        }
         if self
             .image_hover
             .active_target()

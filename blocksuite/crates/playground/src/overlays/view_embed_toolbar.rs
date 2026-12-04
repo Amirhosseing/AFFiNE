@@ -1,6 +1,8 @@
-//! PlaygroundView glue for the `overlay.embed_toolbar` actions on linked-doc, synced-doc, and
-//! external embed blocks, including the `Inline` / `Card` / `Embed` view conversions.
+//! PlaygroundView glue for the `overlay.embed_toolbar` actions on linked-doc, synced-doc,
+//! external embed, and Page-mode `affine:surface-ref` blocks, including the `Inline` / `Card` /
+//! `Embed` view conversions.
 
+use blocksuite_editor::block_flow::{FlowKind, FlowLayout};
 use blocksuite_editor::clipboard::sanitize::sanitize_url;
 use blocksuite_playground_doc::{
     read::{BlockContent, BlockNode},
@@ -11,7 +13,10 @@ use y_octo::{Any, SessionValue, TextAttributes};
 
 use crate::{PlaygroundView, edgeless::paste_convert::json_to_any};
 
-use super::{BlockMenuAction, DocEdit, EmbedToolbarAction, OverlayEvent, find_parent};
+use super::{
+    BlockMenuAction, DocEdit, EmbedToolbarAction, OpenDocRequest, OverlayEvent, ReferenceOpenMode,
+    find_parent,
+};
 
 /// The block that replaces an embed block when its view changes.
 struct ViewConversion {
@@ -118,6 +123,93 @@ fn view_conversion(node: &BlockNode, action: EmbedToolbarAction) -> Option<ViewC
 }
 
 impl PlaygroundView {
+    /// The `affine:surface-ref` block whose toolbar shows: the single selected one, else the
+    /// one under a desktop pointer for `500 ms`.
+    pub(super) fn shown_surface_ref_block_id<'a>(&self, layout: &'a FlowLayout) -> Option<&'a str> {
+        let selected = (self.editor.selection.is_none() && self.editor.block_selection.len() == 1)
+            .then(|| self.editor.block_selection[0].clone());
+        selected
+            .or_else(|| self.overlays.surface_ref_hover.active_target().cloned())
+            .and_then(|id| layout.block(&id))
+            .filter(|b| matches!(b.body.kind, FlowKind::SurfaceRef))
+            .map(|b| b.block_id.as_str())
+    }
+
+    /// The request that opens the whiteboard element of a surface reference in Edgeless. A
+    /// frame is a block, so it goes in `blockIds`, like `Copy original link` writes it. Other
+    /// elements go in `elementIds`.
+    fn surface_ref_open_request(
+        &self,
+        reference: &str,
+        open_mode: ReferenceOpenMode,
+    ) -> Option<OpenDocRequest> {
+        let snapshot = self.snapshot.as_deref()?;
+        let ids = vec![reference.to_string()];
+        let (block_ids, element_ids) = if snapshot.block(reference).is_some() {
+            (ids, Vec::new())
+        } else {
+            (Vec::new(), ids)
+        };
+        Some(OpenDocRequest {
+            doc_id: snapshot.doc_id.clone(),
+            mode: Some(crate::directory::EditorDocMode::Edgeless),
+            block_ids,
+            element_ids,
+            open_mode,
+        })
+    }
+
+    fn run_surface_ref_toolbar_action(
+        &mut self,
+        reference: &str,
+        action: EmbedToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open_mode = match action {
+            EmbedToolbarAction::Open => ReferenceOpenMode::ActiveView,
+            EmbedToolbarAction::OpenInNewTab => ReferenceOpenMode::NewTab,
+            EmbedToolbarAction::OpenInSplitView => ReferenceOpenMode::SplitView,
+            EmbedToolbarAction::OpenInCenterPeek => ReferenceOpenMode::CenterPeek,
+            EmbedToolbarAction::CopyOriginalLink => {
+                self.overlays.close_block_submenu();
+                if let Some(req) =
+                    self.surface_ref_open_request(reference, ReferenceOpenMode::ActiveView)
+                {
+                    let url = self.workspace_link_url(
+                        &req.doc_id,
+                        Some("edgeless"),
+                        &req.block_ids,
+                        &req.element_ids,
+                    );
+                    cx.write_to_clipboard(ui::ClipboardItem::new_string(url));
+                    self.show_timed_context_toast("Copied link to clipboard", cx);
+                }
+                cx.notify();
+                return;
+            }
+            _ => return,
+        };
+        self.overlays.close_block_submenu();
+        let Some(req) = self.surface_ref_open_request(reference, open_mode) else {
+            return;
+        };
+        if self.has_open_doc_handler() {
+            self.dispatch_open_doc_request(req, window, cx);
+        } else if open_mode == ReferenceOpenMode::ActiveView {
+            // Without a host shell, `Open in edgeless` switches this view to the whiteboard and
+            // selects the element.
+            self.dispatch_overlay_event(
+                OverlayEvent::JumpToSurfaceRef {
+                    reference: reference.to_string(),
+                },
+                window,
+                cx,
+            );
+            self.edgeless_set_selection([reference.to_string()], cx);
+        }
+    }
+
     pub(super) fn run_embed_toolbar_action(
         &mut self,
         block_id: &str,
@@ -133,7 +225,21 @@ impl PlaygroundView {
         else {
             return;
         };
+        if let BlockContent::SurfaceRef { reference, .. } = &node.content
+            && matches!(
+                action,
+                EmbedToolbarAction::Open
+                    | EmbedToolbarAction::OpenInNewTab
+                    | EmbedToolbarAction::OpenInSplitView
+                    | EmbedToolbarAction::OpenInCenterPeek
+                    | EmbedToolbarAction::CopyOriginalLink
+            )
+        {
+            self.run_surface_ref_toolbar_action(reference, action, window, cx);
+            return;
+        }
         match action {
+            EmbedToolbarAction::CopyOriginalLink => {}
             EmbedToolbarAction::ToggleOpenMenu => {
                 self.overlays.toggle_embed_open_menu(block_id);
                 cx.notify();
@@ -313,5 +419,292 @@ impl PlaygroundView {
         self.editor.last_typing = None;
         self.did_edit(commit, None, window, cx);
         self.set_block_selection(vec![fresh], false, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, time::Duration};
+
+    use blocksuite_playground_doc::schema::{BlockSpec, ParagraphType};
+    use ui::{
+        MouseMoveEvent, Pixels, PlatformInput, Point, TouchEvent, TouchId, TouchPhase, point, px,
+    };
+
+    use crate::{
+        HOME_PAGE_ID, PlaygroundMode, PlaygroundOptions,
+        block_flow::FormFactor,
+        overlays::{
+            OverlayEvent,
+            tests::{Session, element, open_with_options},
+        },
+        room_client::DocState,
+    };
+
+    const OPEN: &str = "overlay.embed_toolbar.open";
+
+    /// A page with a frame on the canvas and a Page surface reference to it.
+    fn surface_ref_page(width: u32, height: u32, form_factor: FormFactor) -> Session {
+        let session = open_with_options(
+            width,
+            height,
+            PlaygroundOptions {
+                form_factor,
+                ..PlaygroundOptions::default()
+            },
+        );
+        let mut state = DocState::new("surface-ref", 95).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Board notes", 1)
+            .unwrap();
+        let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+        for (id, parent, spec) in [
+            (
+                "root",
+                None,
+                BlockSpec::Page {
+                    title: "Board notes".into(),
+                },
+            ),
+            ("surface", Some("root"), BlockSpec::Surface),
+            (
+                "frame-a",
+                Some("surface"),
+                BlockSpec::Frame {
+                    title: "Plan".into(),
+                    xywh: Some("[0,0,400,300]".into()),
+                    presentation_index: Some("a0".into()),
+                },
+            ),
+            (
+                "note",
+                Some("root"),
+                BlockSpec::Note {
+                    xywh: Some("[0,400,800,600]".into()),
+                },
+            ),
+            (
+                "intro",
+                Some("note"),
+                BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: "Intro".into(),
+                },
+            ),
+            (
+                "sr",
+                Some("note"),
+                BlockSpec::SurfaceRef {
+                    reference: "frame-a".into(),
+                    ref_flavour: "affine:frame".into(),
+                    caption: String::new(),
+                },
+            ),
+        ] {
+            page.add_block(id, spec, parent, None, 2).unwrap();
+        }
+        session.view(|view, cx| view.set_document(state, cx));
+        session.settle();
+        session
+    }
+
+    fn center(session: &Session, id: &str) -> Point<Pixels> {
+        let bounds = element(&session.frame(), id).bounds;
+        point(
+            px(bounds.x + bounds.width * 0.5),
+            px(bounds.y + bounds.height * 0.5),
+        )
+    }
+
+    fn move_to(session: &Session, position: Point<Pixels>) {
+        session
+            .headless
+            .dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                ..Default::default()
+            }));
+        session.platform.run_until_parked();
+        session.frame();
+    }
+
+    fn evidence(session: &Session, file: &str) {
+        let Some(dir) = std::env::var_os("DESKTOP_REFERENCE_EVIDENCE") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |_, window, _| window.render_to_image().unwrap())
+                .unwrap()
+        });
+        image.save(dir.join(file)).unwrap();
+    }
+
+    fn wait(session: &Session, ms: u64) {
+        session.platform.advance_clock(Duration::from_millis(ms));
+        session.platform.run_until_parked();
+    }
+
+    fn opened_frame_in_edgeless(session: &Session) {
+        session.settle();
+        session.view(|view, _| {
+            assert_eq!(view.mode, PlaygroundMode::Edgeless);
+            assert_eq!(
+                view.edgeless_selection(),
+                &BTreeSet::from(["frame-a".to_string()])
+            );
+        });
+    }
+
+    #[test]
+    fn surface_ref_toolbar_without_target_keeps_copy_caption_and_delete() {
+        let session = surface_ref_page(1280, 800, FormFactor::Desktop);
+        session.view(|view, cx| {
+            view.edit_document(cx, |doc| {
+                let page = doc.workspace.page_mut(HOME_PAGE_ID).unwrap();
+                page.delete_block_subtree("surface", "frame-a", 3).unwrap();
+            });
+        });
+        session.overlay(OverlayEvent::SelectBlock("sr".into()));
+        let frame = session.settle();
+        for id in ["copy", "caption", "more"] {
+            assert!(
+                frame
+                    .elements
+                    .contains_key(&format!("overlay.embed_toolbar.{id}"))
+            );
+        }
+        for id in ["title", "open"] {
+            assert!(
+                !frame
+                    .elements
+                    .contains_key(&format!("overlay.embed_toolbar.{id}"))
+            );
+        }
+        session.click(&frame, "overlay.embed_toolbar.more");
+        session.settle();
+        evidence(&session, "surface-ref-missing-target-menu.png");
+        let menu = session.settle();
+        assert!(
+            !menu
+                .elements
+                .contains_key("overlay.embed_toolbar.more.copy_link")
+        );
+        session.click(&menu, "overlay.embed_toolbar.more.delete");
+        session.view(|view, _| {
+            assert!(view.page_snapshot().unwrap().block("sr").is_none());
+        });
+    }
+
+    #[test]
+    fn read_only_click_selects_surface_ref_and_stays_on_the_page_without_writes() {
+        let session = surface_ref_page(1280, 800, FormFactor::Desktop);
+        session.view(|view, cx| view.set_page_readonly(true, cx));
+        let before = session.written();
+        session.click(&session.settle(), "page.block.sr");
+        session.settle();
+        session.view(|view, _| {
+            assert_eq!(view.mode, PlaygroundMode::Page);
+            assert_eq!(view.editor.block_selection, ["sr"]);
+        });
+        assert_eq!(session.written(), before);
+    }
+
+    #[test]
+    fn touch_tap_selects_surface_ref_and_opens_its_frame_in_edgeless() {
+        let session = surface_ref_page(390, 844, FormFactor::Phone);
+        let tap = |position: Point<Pixels>| {
+            for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                session
+                    .headless
+                    .dispatch_input(PlatformInput::Touch(TouchEvent {
+                        id: TouchId(1),
+                        phase,
+                        position,
+                        ..TouchEvent::default()
+                    }));
+                session.platform.run_until_parked();
+            }
+            session.settle()
+        };
+        let frame = tap(center(&session, "page.block.sr"));
+        session.view(|view, _| assert_eq!(view.editor.block_selection, ["sr"]));
+        let open = element(&frame, OPEN).bounds;
+        evidence(&session, "surface-ref-touch-390x844.png");
+        assert!(open.width >= 44.0 && open.height >= 44.0, "{open:?}");
+        tap(center(&session, OPEN));
+        opened_frame_in_edgeless(&session);
+    }
+
+    #[test]
+    fn desktop_hover_shows_surface_ref_toolbar_and_keeps_it_across_the_bridge() {
+        let session = surface_ref_page(1280, 800, FormFactor::Desktop);
+        let card = center(&session, "page.block.sr");
+        let away = point(px(20.0), px(780.0));
+        let shown = |session: &Session| session.frame().elements.contains_key(OPEN);
+
+        move_to(&session, card);
+        wait(&session, 499);
+        assert!(!shown(&session), "the toolbar waits 500 ms");
+        wait(&session, 1);
+        assert!(shown(&session), "the toolbar shows after 500 ms");
+        evidence(&session, "surface-ref-hover-toolbar.png");
+        session.view(|view, _| assert!(view.editor.block_selection.is_empty()));
+
+        move_to(&session, away);
+        wait(&session, 250);
+        assert!(!shown(&session), "leaving the card hides the toolbar");
+
+        move_to(&session, card);
+        wait(&session, 500);
+        let open = center(&session, OPEN);
+        move_to(&session, open);
+        wait(&session, 300);
+        assert!(
+            shown(&session),
+            "the toolbar keeps showing under the pointer"
+        );
+        session.headless.simulate_click(open);
+        session.platform.run_until_parked();
+        opened_frame_in_edgeless(&session);
+    }
+
+    #[test]
+    fn hover_toolbar_stays_while_the_pointer_crosses_the_bridge_to_more_and_deletes() {
+        let session = surface_ref_page(1280, 800, FormFactor::Desktop);
+        let card = element(&session.frame(), "page.block.sr").bounds;
+        move_to(
+            &session,
+            point(px(card.x + card.width * 0.5), px(card.y + 4.0)),
+        );
+        wait(&session, 500);
+        let more = center(&session, "overlay.embed_toolbar.more");
+        let (x, top) = (f32::from(more.x), f32::from(more.y).ceil() as i32);
+        for y in (top..=(card.y + 4.0) as i32).rev() {
+            move_to(&session, point(px(x), px(y as f32)));
+            let frame = session.frame();
+            assert!(
+                frame.elements.contains_key("overlay.embed_toolbar.more"),
+                "the toolbar hides at y = {y}"
+            );
+        }
+        let frame = session.frame();
+        session.click(&frame, "overlay.embed_toolbar.more");
+        let menu = session.frame();
+        assert!(
+            menu.elements
+                .contains_key("overlay.embed_toolbar.more_menu")
+        );
+        move_to(
+            &session,
+            center(&session, "overlay.embed_toolbar.more.delete"),
+        );
+        session.click(&session.frame(), "overlay.embed_toolbar.more.delete");
+        session.view(|view, _| {
+            assert!(view.page_snapshot().unwrap().block("sr").is_none());
+        });
     }
 }

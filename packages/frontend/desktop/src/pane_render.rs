@@ -1,13 +1,13 @@
 //! Per-pane content renderer: mounts real interactive `Entity<PlaygroundView>` for
 //! live Page / Edgeless editing, and scrollable list/Trash views for secondary routes.
 
-use ui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use ui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 use ui_tokens::ThemeMode;
 
 use crate::{
     DesktopFlexExt, DesktopPalette,
     doc_store::DesktopDocStore,
-    editor_host::{DesktopEditorHost, open_inline_reference},
+    editor_host::{DesktopEditorHost, reference_pointer_listeners},
     split_view::{DesktopRoute, DocViewMode, PaneState},
     views_extra::{
         TRASH_FOOTER_HEIGHT, render_doc_list_view, render_journals, render_outline_rail,
@@ -103,16 +103,14 @@ pub(crate) fn render_pane_content(
                 .overflow_hidden()
                 .bg(palette.bg_canvas)
                 .child(
-                    div()
-                        .w_full()
-                        .h(px(editor_height))
-                        .flex_shrink(0.0)
-                        .capture_any_mouse_down(open_inline_reference(
-                            entity.clone(),
-                            Some(pane.id),
-                            cx.weak_entity(),
-                        ))
-                        .child(entity),
+                    reference_pointer_listeners(
+                        div().w_full().h(px(editor_height)).flex_shrink(0.0),
+                        entity.clone(),
+                        Some(pane.id),
+                        cx.weak_entity(),
+                        editor_host.reference_middle_press.clone(),
+                    )
+                    .child(entity),
                 )
                 .children(outline_rail)
                 .children(trashed.then(|| render_trash_footer(pane_idx, &doc_id, palette, cx)))

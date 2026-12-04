@@ -206,7 +206,9 @@ impl Overlays {
                         self.set_handle_hot(handle_hot, now_ms);
                         effects.redraw = true;
                     }
-                    if self.sync_hover_affordances(scene, x, y, now_ms) {
+                    if self.sync_hover_affordances(scene, x, y, now_ms)
+                        | self.sync_surface_ref_hover(scene, x, y, now_ms)
+                    {
                         effects.redraw = true;
                     }
                 }
@@ -457,6 +459,9 @@ impl Overlays {
                 if let Some(menu) = self.block_menu_mut() {
                     effects.redraw = menu.scroll(submenu, delta);
                 }
+            }
+            OverlayEvent::OpenDocMenuScroll { delta } => {
+                effects.redraw = self.scroll_open_doc_menu(delta);
             }
             OverlayEvent::CloseBlockMenu => {
                 effects.redraw = self.close_block_menu(now_ms);
@@ -779,6 +784,7 @@ impl Overlays {
         if !effects.handled && self.hovered.is_some() && typed_text(keystroke, secondary).is_some()
         {
             self.hide_hover();
+            self.surface_ref_hover.reset();
             effects.redraw = true;
         }
         effects

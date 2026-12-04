@@ -5,14 +5,15 @@
 //! leave hover delay and safe bridge.
 
 mod open_menu;
+mod open_target;
 
 pub(super) use open_menu::{
-    OPEN_SINGLE_BUTTON_WIDTH, OPEN_SPLIT_BUTTON_WIDTH, OpenDocMenuConfig,
-    clear_embed_open_menu_if_not, clear_link_open_menu, desktop_open_items_available,
-    desktop_open_menu_active, embed_open_menu_flag, is_same_open_doc, link_open_menu_flag,
-    render_open_doc_dropdown, render_open_doc_single_button, render_open_doc_split_button,
-    viewport_split_probe,
+    OpenDocMenuConfig, clear_embed_open_menu_if_not, clear_link_open_menu,
+    desktop_open_items_available, desktop_open_menu_active, embed_open_menu_flag, is_same_open_doc,
+    link_open_menu_flag, render_open_doc_dropdown, render_open_doc_single_button,
+    render_open_doc_split_button, viewport_split_probe,
 };
+pub(super) use open_target::OpenTarget;
 
 use ui::{
     AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, div, prelude::*, px,
@@ -205,7 +206,7 @@ impl Overlays {
                 LinkPopupTarget::Reference { can_convert, .. } => *can_convert,
             };
         let open_menu_w = if show_open_split {
-            OPEN_SPLIT_BUTTON_WIDTH
+            OpenTarget::Doc.split_width()
         } else {
             0.0
         };
@@ -459,6 +460,7 @@ impl Overlays {
                 ui::snap_id!("overlay.link_popup.open_doc"),
                 ui::snap_id!("overlay.link_popup.open_menu"),
                 "overlay.link_popup",
+                OpenTarget::Doc,
                 ref_same_doc,
                 open_menu_open,
                 interactive,
@@ -469,7 +471,7 @@ impl Overlays {
                 palette,
                 cx,
             )]);
-            cursor_x += OPEN_SPLIT_BUTTON_WIDTH + group_gap + sep_w + group_gap;
+            cursor_x += OpenTarget::Doc.split_width() + group_gap + sep_w + group_gap;
         }
 
         let mut preview = div()

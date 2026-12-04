@@ -8,8 +8,8 @@ use std::{
 };
 
 use ui::{
-    AnyElement, ClickEvent, Context, FontWeight, MouseButton, SharedString, SnapshotId, canvas,
-    div, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, ScrollEvent, SharedString,
+    SnapshotId, canvas, div, prelude::*, px,
 };
 
 use crate::{
@@ -17,19 +17,14 @@ use crate::{
     theme::{Palette, TYPOGRAPHY},
 };
 
-use super::*;
+use super::{
+    OpenTarget,
+    open_target::{OPEN_CHEVRON_BUTTON_WIDTH, OPEN_SPLIT_GAP},
+    *,
+};
 
 /// Minimum window width (`px`) required to offer `Open in split view`.
 pub(crate) const SPLIT_VIEW_MIN_VIEWPORT_WIDTH: f32 = 640.0;
-/// Single direct `Open` button width (`embed_toolbar` on non-desktop/touch hosts).
-pub(crate) const OPEN_SINGLE_BUTTON_WIDTH: f32 = 62.0;
-/// Width of the right `▾` chevron half of the desktop `Open | ▾` split button.
-pub(crate) const OPEN_CHEVRON_BUTTON_WIDTH: f32 = 20.0;
-/// Gap between left `Open` and right `▾` inside the desktop split button.
-pub(crate) const OPEN_SPLIT_GAP: f32 = 2.0;
-/// Total trigger width for the desktop `[ExpandFullIcon] Open | [ChevronDown]` split group.
-pub(crate) const OPEN_SPLIT_BUTTON_WIDTH: f32 =
-    OPEN_SINGLE_BUTTON_WIDTH + OPEN_SPLIT_GAP + OPEN_CHEVRON_BUTTON_WIDTH;
 /// Dropdown menu width matching JS `0.27.5` `OpenDocDropdownMenu` (`264px`).
 pub(crate) const OPEN_DOC_MENU_WIDTH: f32 = 264.0;
 
@@ -48,6 +43,9 @@ struct OpenDocMenuState {
     embed_open_menu_block: Option<String>,
     link_open_menu_open: bool,
     link_target_mode: Option<String>,
+    /// Scroll offset of the open menu rows, and its limit when the window is too short.
+    menu_scroll: f32,
+    menu_max_scroll: f32,
 }
 
 struct OpenDocRegistryEntry {
@@ -186,6 +184,7 @@ pub(crate) fn build_link_popup_open_dropdown<V: OverlayHost>(
         "overlay.link_popup",
         "overlay.link_popup.open_menu_panel",
         OpenDocMenuConfig {
+            target: OpenTarget::Doc,
             panel_id: "link-popup-open-menu-panel",
             row_prefix: "link-popup-open",
             panel_snap: ui::snap_id!("overlay.link_popup.open_menu_panel"),
@@ -252,6 +251,7 @@ impl Overlays {
             self.hovered_tooltip = None;
             with_open_doc_state(self, |s| {
                 s.embed_open_menu_block = Some(block_id.to_owned());
+                s.menu_scroll = 0.0;
             });
             self.block_submenu = Some(BlockToolbarSubmenu::EmbedView(block_id.to_owned()));
             true
@@ -278,10 +278,22 @@ impl Overlays {
             false
         } else {
             self.hovered_tooltip = None;
-            with_open_doc_state(self, |s| s.link_open_menu_open = true);
+            with_open_doc_state(self, |s| {
+                s.link_open_menu_open = true;
+                s.menu_scroll = 0.0;
+            });
             self.block_submenu = Some(BlockToolbarSubmenu::LinkPopupView);
             true
         }
+    }
+
+    /// Scroll the rows of an `Open ▾` menu that a short window clips by a wheel `delta`.
+    pub fn scroll_open_doc_menu(&mut self, delta: f32) -> bool {
+        with_open_doc_state(self, |s| {
+            let previous = s.menu_scroll;
+            s.menu_scroll = (previous - delta).clamp(0.0, s.menu_max_scroll);
+            previous != s.menu_scroll
+        })
     }
 
     /// Switch from `@reference` `Open ▾` to the inline/card/embed view dropdown.
@@ -376,6 +388,7 @@ pub(crate) fn render_open_doc_single_button<V: OverlayHost>(
     id: &'static str,
     snap_id: SnapshotId,
     snap_parent: &'static str,
+    target: OpenTarget,
     same_doc: bool,
     interactive: bool,
     height: f32,
@@ -385,6 +398,7 @@ pub(crate) fn render_open_doc_single_button<V: OverlayHost>(
 ) -> AnyElement {
     render_open_doc_single_button_inner(
         id,
+        target,
         same_doc,
         interactive,
         height,
@@ -394,7 +408,7 @@ pub(crate) fn render_open_doc_single_button<V: OverlayHost>(
     )
     .snapshot(snap_id, Some(snap_parent))
     .snapshot_focused(false)
-    .snapshot_text("Open")
+    .snapshot_text(target.button_label())
     .into_any_element()
 }
 
@@ -406,6 +420,7 @@ pub(crate) fn render_open_doc_split_button<V: OverlayHost>(
     open_snap: SnapshotId,
     menu_snap: SnapshotId,
     snap_parent: &'static str,
+    target: OpenTarget,
     same_doc: bool,
     menu_open: bool,
     interactive: bool,
@@ -418,6 +433,7 @@ pub(crate) fn render_open_doc_split_button<V: OverlayHost>(
 ) -> AnyElement {
     let left = render_open_doc_single_button_inner(
         open_id,
+        target,
         same_doc,
         interactive,
         height,
@@ -427,7 +443,7 @@ pub(crate) fn render_open_doc_split_button<V: OverlayHost>(
     )
     .snapshot(open_snap, Some(snap_parent))
     .snapshot_focused(false)
-    .snapshot_text("Open");
+    .snapshot_text(target.button_label());
     let right = render_open_doc_chevron_inner(
         menu_id,
         menu_open,
@@ -454,6 +470,7 @@ pub(crate) fn render_open_doc_split_button<V: OverlayHost>(
 
 fn render_open_doc_single_button_inner<V: OverlayHost>(
     id: &'static str,
+    target: OpenTarget,
     same_doc: bool,
     interactive: bool,
     height: f32,
@@ -473,7 +490,7 @@ fn render_open_doc_single_button_inner<V: OverlayHost>(
     let mut el = div()
         .id(id)
         .flex_none()
-        .w(px(OPEN_SINGLE_BUTTON_WIDTH))
+        .w(px(target.button_width()))
         .h(px(height))
         .px(px(6.0))
         .rounded(px(TOOLBAR_CHROME_BTN_RADIUS))
@@ -485,7 +502,7 @@ fn render_open_doc_single_button_inner<V: OverlayHost>(
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink)
         .child(icon("ExpandFullIcon", 14.0, ink).into_any_element())
-        .child("Open");
+        .child(target.button_label());
     if interactive && !same_doc {
         el = el
             .cursor_pointer()
@@ -535,6 +552,7 @@ fn render_open_doc_chevron_inner<V: OverlayHost>(
 }
 
 pub(crate) struct OpenDocMenuConfig {
+    pub target: OpenTarget,
     pub panel_id: &'static str,
     pub row_prefix: &'static str,
     pub panel_snap: SnapshotId,
@@ -571,7 +589,7 @@ fn prepare_open_doc_menu(
     let mut rows = vec![MenuRowSpec {
         suffix: "active-view",
         snap_id: config.active_snap.clone(),
-        label: "Open this doc",
+        label: config.target.menu_label(),
         shortcut: "",
         icon_name: "ExpandFullIcon",
         disabled: same_doc,
@@ -610,9 +628,11 @@ fn prepare_open_doc_menu(
             event: config.peek_event.clone(),
         });
     }
+    // A window too short for every row clips the menu to its edge margins and scrolls the rows.
     let vp = scene.popover_viewport();
-    let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
-        + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
+    let chrome_h = 2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER);
+    let menu_h = (chrome_h + rows.len() as f32 * TOOLBAR_MENU_ROW_H)
+        .min((vp.h - 2.0 * POPOVER_EDGE_MARGIN).max(chrome_h + TOOLBAR_MENU_ROW_H))
         .round();
     let anchor = overlays.toolbar_bounds.anchor(
         bar_snap,
@@ -727,6 +747,13 @@ pub(crate) fn render_open_doc_dropdown<V: OverlayHost>(
         same_doc,
         &config,
     );
+    let content_h = rows.len() as f32 * TOOLBAR_MENU_ROW_H;
+    let inner_h = placed_rect.h - 2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER);
+    let scroll = with_open_doc_state(overlays, |s| {
+        s.menu_max_scroll = (content_h - inner_h).max(0.0);
+        s.menu_scroll = s.menu_scroll.min(s.menu_max_scroll);
+        s.menu_scroll
+    });
     let mut panel = toolbar_dropdown_panel(
         config.panel_id,
         placed_rect,
@@ -736,6 +763,15 @@ pub(crate) fn render_open_doc_dropdown<V: OverlayHost>(
         panel_parent,
         palette,
     );
+    if interactive && content_h > inner_h {
+        let rect_h = placed_rect.h;
+        panel = panel.on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
+            cx.stop_propagation();
+            let delta = crate::scroll::wheel_delta(event, rect_h).1;
+            view.dispatch_overlay(OverlayEvent::OpenDocMenuScroll { delta }, window, cx);
+        }));
+    }
+    let mut content = div().flex().flex_col().flex_none().mt(px(-scroll));
     for row in rows {
         let label: SharedString = row.label.into();
         let item = open_menu_row_inner(
@@ -752,8 +788,9 @@ pub(crate) fn render_open_doc_dropdown<V: OverlayHost>(
         .snapshot(row.snap_id, Some(row_parent))
         .snapshot_focused(false)
         .snapshot_text(&label);
-        panel = panel.child(item);
+        content = content.child(item);
     }
+    let panel = panel.child(content);
     let panel = if interactive {
         dismiss_submenu_outside(panel, bar_rect, cx).into_any_element()
     } else {

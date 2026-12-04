@@ -1,6 +1,8 @@
 //! Floating selection toolbar for `affine:embed-linked-doc`, `affine:embed-synced-doc`,
-//! and external embed blocks (YouTube / Figma / GitHub / Loom / Web / Iframe / Html),
-//! built on the shared `ToolbarChrome`.
+//! external embed blocks (YouTube / Figma / GitHub / Loom / Web / Iframe / Html), and
+//! Page-mode `affine:surface-ref` blocks (`surface_ref`), built on the shared `ToolbarChrome`.
+
+mod surface_ref;
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{AnyElement, ClickEvent, Context, FontWeight, MouseButton, div, prelude::*, px};
@@ -10,7 +12,7 @@ use crate::{
     theme::{Palette, TYPOGRAPHY},
 };
 
-use super::*;
+use super::{link_popup::OpenTarget, *};
 
 /// Actions offered by `overlay.embed_toolbar`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,8 @@ pub enum EmbedToolbarAction {
     SetStyle(BookmarkCardStyle),
     Caption,
     Copy,
+    /// Copy the `?mode=edgeless` link to the whiteboard element of an `affine:surface-ref`.
+    CopyOriginalLink,
     Duplicate,
     Delete,
 }
@@ -43,9 +47,14 @@ impl Overlays {
         if scene.page_readonly {
             return Vec::new();
         }
-        let Some(block_id) = scene.selected_embed_block else {
+        // A desktop hover over a Page surface reference shows its toolbar without a selection.
+        let hovered = (scene.screen_transform.is_none())
+            .then(|| self.surface_ref_hover.active_target().cloned())
+            .flatten();
+        let Some(block_id) = scene.selected_embed_block.map(str::to_owned).or(hovered) else {
             return Vec::new();
         };
+        let block_id = block_id.as_str();
         if self
             .bookmark_prompt()
             .is_some_and(|p| p.block_id == block_id)
@@ -62,6 +71,20 @@ impl Overlays {
         let Some(node) = scene.snapshot.block(block_id) else {
             return Vec::new();
         };
+        if let BlockContent::SurfaceRef {
+            reference, caption, ..
+        } = &node.content
+        {
+            return self.render_surface_ref_toolbar(
+                scene,
+                block_id,
+                block_world,
+                reference,
+                !caption.is_empty(),
+                palette,
+                cx,
+            );
+        }
 
         let (kind_tag, preview_label, target_page_id, has_caption, has_style) = match &node.content
         {
@@ -159,9 +182,9 @@ impl Overlays {
         let open_w = if hide_open {
             0.0
         } else if desktop_open_menu {
-            super::link_popup::OPEN_SPLIT_BUTTON_WIDTH
+            OpenTarget::Doc.split_width()
         } else {
-            super::link_popup::OPEN_SINGLE_BUTTON_WIDTH
+            OpenTarget::Doc.button_width()
         };
         let view_w = 88.0_f32;
         let style_w = if has_style { 68.0_f32 } else { 0.0 };
@@ -229,6 +252,7 @@ impl Overlays {
                 "overlay.embed_toolbar",
                 "overlay.embed_toolbar.open_menu",
                 super::link_popup::OpenDocMenuConfig {
+                    target: OpenTarget::Doc,
                     panel_id: "embed-open-menu",
                     row_prefix: "embed-open",
                     panel_snap: ui::snap_id!("overlay.embed_toolbar.open_menu"),
@@ -276,6 +300,7 @@ impl Overlays {
                     ui::snap_id!("overlay.embed_toolbar.open"),
                     ui::snap_id!("overlay.embed_toolbar.open_menu_trigger"),
                     "overlay.embed_toolbar",
+                    OpenTarget::Doc,
                     embed_same_doc,
                     open_menu_open,
                     true,
@@ -294,6 +319,7 @@ impl Overlays {
                     "embed-tb-open",
                     ui::snap_id!("overlay.embed_toolbar.open"),
                     "overlay.embed_toolbar",
+                    OpenTarget::Doc,
                     embed_same_doc,
                     true,
                     btn,

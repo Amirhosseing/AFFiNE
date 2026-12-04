@@ -451,6 +451,8 @@ pub struct Overlays {
     pub(super) block_submenu: Option<BlockToolbarSubmenu>,
     pub(super) hovered_tooltip: Option<ToolbarTooltip>,
     pub image_hover: HoverController<String>,
+    /// Desktop hover over a Page `affine:surface-ref`.
+    pub surface_ref_hover: HoverController<String>,
     pub table_hover: TableHoverState,
     pub(super) touch_bar_scroll_x: f32,
     pub(super) touch_bar_block_id: Option<String>,

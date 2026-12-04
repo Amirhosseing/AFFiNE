@@ -87,6 +87,17 @@ pub struct OpenDocRequest {
     pub open_mode: ReferenceOpenMode,
 }
 
+/// A document reference under the pointer: an inline `@reference` chip or an `EmbedLinkedDoc`
+/// card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceHit {
+    /// Block that holds the reference.
+    pub block_id: String,
+    /// UTF-16 offset of an inline chip in its block, `None` for a card.
+    pub inline_offset: Option<usize>,
+    pub request: OpenDocRequest,
+}
+
 type OpenDocHandlerFn = std::rc::Rc<dyn Fn(OpenDocRequest, &mut ui::Window, &mut ui::App)>;
 
 struct RegisteredOpenDocHandler {
@@ -239,66 +250,71 @@ impl crate::PlaygroundView {
         }
     }
 
-    /// Hit-test an inline `@reference` chip in Page or Active Note at `position`, returning its params.
-    pub fn inline_reference_hit_info_at(
-        &self,
-        position: ui::Point<ui::Pixels>,
-        window: &ui::Window,
-    ) -> Option<OpenDocRequest> {
-        let (vx, vy) = self.point_in_view(position);
-        if self.overlays.shields_point(vx, vy) {
-            return None;
-        }
-        let (target, _) =
-            self.hit_link_popup_target_at(f32::from(position.x), f32::from(position.y), window)?;
-        let LinkPopupTarget::Reference {
-            block_id,
-            utf16_offset,
-            page_id,
-            ..
-        } = target
-        else {
-            return None;
-        };
-        let ref_obj = self
-            .page()
-            .and_then(|page| page.read_editable_text(&block_id).ok())
-            .and_then(|(rich, _)| {
-                view_link_popup::reference_object_at(&rich, utf16_offset, &page_id)
-            });
-        Some(open_doc_request_from_reference(
-            page_id,
-            ReferenceOpenMode::ActiveView,
-            ref_obj.as_ref(),
-        ))
+    /// Whether a host shell registered an open-doc handler for this view.
+    pub(crate) fn has_open_doc_handler(&self) -> bool {
+        let key = std::rc::Rc::as_ptr(&self.embedded_probe) as usize;
+        OPEN_DOC_HANDLERS.with(|cell| {
+            cell.borrow()
+                .get(&key)
+                .is_some_and(|entry| entry.alive.strong_count() > 0)
+        })
     }
 
-    /// Hit-test an `EmbedLinkedDoc` card block in Page or Active Note at `position`, returning its params.
-    pub fn embed_linked_doc_hit_info_at(
+    /// Hit-test an inline `@reference` chip, then an `EmbedLinkedDoc` card, in Page or Active
+    /// Note at `position`, returning the target and its request params.
+    pub fn reference_hit_at(
         &self,
         position: ui::Point<ui::Pixels>,
         window: &ui::Window,
-    ) -> Option<OpenDocRequest> {
+    ) -> Option<ReferenceHit> {
         let (vx, vy) = self.point_in_view(position);
         if self.overlays.shields_point(vx, vy) {
             return None;
         }
-        let block_id = self.embed_linked_doc_block_id_at(
-            f32::from(position.x),
-            f32::from(position.y),
-            window,
-        )?;
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        if let Some((
+            LinkPopupTarget::Reference {
+                block_id,
+                utf16_offset,
+                page_id,
+                ..
+            },
+            _,
+        )) = self.hit_link_popup_target_at(x, y, window)
+        {
+            let ref_obj = self
+                .page()
+                .and_then(|page| page.read_editable_text(&block_id).ok())
+                .and_then(|(rich, _)| {
+                    view_link_popup::reference_object_at(&rich, utf16_offset, &page_id)
+                });
+            return Some(ReferenceHit {
+                block_id,
+                inline_offset: Some(utf16_offset),
+                request: open_doc_request_from_reference(
+                    page_id,
+                    ReferenceOpenMode::ActiveView,
+                    ref_obj.as_ref(),
+                ),
+            });
+        }
+        let block_id = self.embed_linked_doc_block_id_at(x, y, window)?;
         let node = self.snapshot.as_ref()?.block(&block_id)?;
         let blocksuite_playground_doc::read::BlockContent::EmbedLinkedDoc { page_id, .. } =
             &node.content
         else {
             return None;
         };
-        Some(open_doc_request_from_json_params(
+        let request = open_doc_request_from_json_params(
             page_id.clone(),
             ReferenceOpenMode::ActiveView,
             node.props.get("prop:params"),
-        ))
+        );
+        Some(ReferenceHit {
+            block_id,
+            inline_offset: None,
+            request,
+        })
     }
 }
 

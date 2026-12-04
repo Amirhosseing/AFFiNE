@@ -10,7 +10,9 @@ mod directory;
 mod presentation;
 mod references;
 
-pub(crate) use references::{configure_open_doc_host, open_inline_reference, reference_modifiers};
+pub(crate) use references::{
+    MiddlePress, configure_open_doc_host, reference_modifiers, reference_pointer_listeners,
+};
 
 use std::{
     cell::{Cell, RefCell},
@@ -56,6 +58,7 @@ struct MountedEditor {
 #[derive(Default)]
 pub struct DesktopEditorHost {
     pub(crate) reference_shift: Rc<Cell<bool>>,
+    pub(crate) reference_middle_press: Rc<RefCell<Option<MiddlePress>>>,
     pub(crate) workspace_origins: HashMap<String, String>,
     pane_editors: HashMap<PaneId, MountedEditor>,
     workspace_blobs: HashMap<String, WorkspaceBlobs>,
@@ -730,6 +733,8 @@ impl DesktopEditorHost {
 
 #[cfg(test)]
 mod desktop_ui_tests;
+#[cfg(test)]
+mod reference_open_tests;
 #[cfg(test)]
 mod workspace_data;
 

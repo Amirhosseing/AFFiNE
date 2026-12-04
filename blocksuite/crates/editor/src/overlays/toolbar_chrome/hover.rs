@@ -163,9 +163,11 @@ impl<T> HoverController<T> {
 
     /// Pointer is hovering over the open floating surface or its safe bridge: cancel any pending leave.
     pub fn keep_open(&mut self) -> bool {
-        if let HoverPhase::Leaving {
-            target, opened_ms, ..
-        } = std::mem::replace(&mut self.phase, HoverPhase::Idle)
+        // Only a pending leave changes: an open surface stays open.
+        if matches!(self.phase, HoverPhase::Leaving { .. })
+            && let HoverPhase::Leaving {
+                target, opened_ms, ..
+            } = std::mem::replace(&mut self.phase, HoverPhase::Idle)
         {
             self.phase = HoverPhase::Open { target, opened_ms };
             return true;
@@ -419,6 +421,19 @@ mod tests {
         overlays::OverlayScene,
         theme::FONT_SANS,
     };
+
+    #[test]
+    fn keep_open_cancels_only_a_pending_leave() {
+        let mut ctrl = HoverController::<String>::default();
+        ctrl.on_hover("ref".into(), 0.0);
+        ctrl.tick(500.0);
+        assert!(!ctrl.keep_open(), "an open surface has no leave to cancel");
+        assert_eq!(ctrl.active_target().map(String::as_str), Some("ref"));
+        ctrl.on_leave(600.0);
+        assert!(ctrl.keep_open());
+        assert_eq!(ctrl.next_deadline_ms(), None);
+        assert_eq!(ctrl.active_target().map(String::as_str), Some("ref"));
+    }
 
     #[test]
     fn table_hover_center_moves_do_not_trigger_redraw_and_edge_zone_transitions_do() {

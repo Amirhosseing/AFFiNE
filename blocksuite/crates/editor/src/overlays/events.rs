@@ -250,6 +250,10 @@ pub enum OverlayEvent {
         submenu: bool,
         delta: f32,
     },
+    /// Scroll the rows of an `Open ▾` menu that a short window clips by a wheel delta.
+    OpenDocMenuScroll {
+        delta: f32,
+    },
     /// Dismiss the drag-handle block action menu.
     CloseBlockMenu,
     /// Execute a command from the drag-handle block action menu.

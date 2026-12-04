@@ -1,14 +1,22 @@
 //! Document references in desktop editors.
 
-use std::{cell::Cell, fmt::Write as _, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Write as _,
+    rc::Rc,
+};
 
 use playground::{
     PlaygroundView,
-    overlays::{OpenDocRequest, ReferenceOpenMode},
+    overlays::{OpenDocRequest, ReferenceHit, ReferenceOpenMode},
 };
-use ui::{App, Context, Entity, MouseButton, MouseDownEvent, WeakEntity, Window};
+use ui::{
+    App, Context, Div, Entity, EntityId, InteractiveElement, MouseButton, MouseDownEvent,
+    MouseUpEvent, WeakEntity, Window,
+};
 
 use crate::{
+    peek_view::PeekSelection,
     split_view::{DesktopRoute, DocViewMode, PaneId},
     state::DesktopAppState,
     workbench::{BlockReveal, DesktopShellView},
@@ -101,14 +109,30 @@ pub(crate) fn desktop_new_tab_url(
     url
 }
 
+/// Middle-button press on a document reference. The reference opens in a new tab only when
+/// the button is released on the same reference, like a browser `auxclick`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MiddlePress {
+    editor: EntityId,
+    block_id: String,
+    inline_offset: Option<usize>,
+}
+
+impl MiddlePress {
+    fn of(editor: EntityId, hit: &ReferenceHit) -> Self {
+        Self {
+            editor,
+            block_id: hit.block_id.clone(),
+            inline_offset: hit.inline_offset,
+        }
+    }
+}
+
 fn pointer_open_mode(
     event: &MouseDownEvent,
     split_wide: bool,
     is_reference: bool,
 ) -> Option<ReferenceOpenMode> {
-    if event.button == MouseButton::Middle {
-        return Some(ReferenceOpenMode::NewTab);
-    }
     if event.button != MouseButton::Left {
         return None;
     }
@@ -138,36 +162,99 @@ fn pointer_open_mode(
     }
 }
 
-pub(crate) fn open_inline_reference(
+fn open_reference(
+    shell: &WeakEntity<DesktopShellView>,
+    pane_id: Option<PaneId>,
+    mut request: OpenDocRequest,
+    open_mode: ReferenceOpenMode,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let split_allowed = f32::from(window.viewport_size().width) >= SPLIT_MIN_VIEWPORT_WIDTH;
+    request.open_mode = open_mode;
+    let _ = shell.update(app, |shell, cx| {
+        shell.open_editor_reference_request(pane_id, request, split_allowed, cx);
+    });
+    window.prevent_default();
+    app.stop_propagation();
+}
+
+/// Pointer listeners that open `@reference` chips and `EmbedLinkedDoc` cards of `editor` with
+/// the desktop modifiers. A middle-button press opens a new tab on its release over the same
+/// reference.
+pub(crate) fn reference_pointer_listeners(
+    surface: Div,
     editor: Entity<PlaygroundView>,
     pane_id: Option<PaneId>,
     shell: WeakEntity<DesktopShellView>,
-) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) {
-    move |event, window, app| {
-        if event.click_count != 1 {
-            return;
-        }
-        let split_allowed = f32::from(window.viewport_size().width) >= SPLIT_MIN_VIEWPORT_WIDTH;
-        let view = editor.read(app);
-        let (hit, open_mode) =
-            if let Some(req) = view.inline_reference_hit_info_at(event.position, window) {
-                (req, pointer_open_mode(event, split_allowed, true))
-            } else if let Some(req) = view.embed_linked_doc_hit_info_at(event.position, window) {
-                (req, pointer_open_mode(event, split_allowed, false))
-            } else {
+    middle: Rc<RefCell<Option<MiddlePress>>>,
+) -> Div {
+    let editor_id = editor.entity_id();
+    let down = {
+        let editor = editor.clone();
+        let shell = shell.clone();
+        let middle = middle.clone();
+        move |event: &MouseDownEvent, window: &mut Window, app: &mut App| {
+            if event.click_count != 1 {
+                return;
+            }
+            let Some(hit) = editor.read(app).reference_hit_at(event.position, window) else {
+                if event.button == MouseButton::Middle {
+                    middle.replace(None);
+                }
                 return;
             };
-        let Some(open_mode) = open_mode else {
-            return;
-        };
-        let mut req = hit;
-        req.open_mode = open_mode;
-        let _ = shell.update(app, |shell, cx| {
-            shell.open_editor_reference_request(pane_id, req, split_allowed, cx);
-        });
-        window.prevent_default();
-        app.stop_propagation();
-    }
+            if event.button == MouseButton::Middle {
+                middle.replace(Some(MiddlePress::of(editor_id, &hit)));
+                window.prevent_default();
+                app.stop_propagation();
+                return;
+            }
+            let split_allowed = f32::from(window.viewport_size().width) >= SPLIT_MIN_VIEWPORT_WIDTH;
+            let is_reference = hit.inline_offset.is_some();
+            if let Some(open_mode) = pointer_open_mode(event, split_allowed, is_reference) {
+                open_reference(&shell, pane_id, hit.request, open_mode, window, app);
+            }
+        }
+    };
+    let up = {
+        let middle = middle.clone();
+        move |event: &MouseUpEvent, window: &mut Window, app: &mut App| {
+            if event.button != MouseButton::Middle {
+                return;
+            }
+            let pressed = middle.borrow().clone();
+            let Some(press) = pressed.filter(|press| press.editor == editor_id) else {
+                return;
+            };
+            middle.replace(None);
+            let Some(hit) = editor.read(app).reference_hit_at(event.position, window) else {
+                return;
+            };
+            if MiddlePress::of(editor_id, &hit) == press {
+                open_reference(
+                    &shell,
+                    pane_id,
+                    hit.request,
+                    ReferenceOpenMode::NewTab,
+                    window,
+                    app,
+                );
+            }
+        }
+    };
+    surface
+        .capture_any_mouse_down(down)
+        .capture_any_mouse_up(up)
+        .on_mouse_up_out(MouseButton::Middle, move |_, _, _| {
+            if middle
+                .borrow()
+                .as_ref()
+                .is_some_and(|press| press.editor == editor_id)
+            {
+                middle.replace(None);
+            }
+        })
 }
 
 impl DesktopShellView {
@@ -286,6 +373,14 @@ impl DesktopShellView {
             ReferenceOpenMode::CenterPeek => {
                 self.state
                     .open_peek_view_with_mode(&request.doc_id, target_mode);
+                if reveal.is_some()
+                    && self.state.peek_view.doc_id.as_deref() == Some(request.doc_id.as_str())
+                {
+                    self.state.peek_view.pending_selection = Some(PeekSelection {
+                        block_ids: request.block_ids,
+                        element_ids: request.element_ids,
+                    });
+                }
             }
         }
         cx.notify();

@@ -25,6 +25,14 @@ pub enum PeekAction {
     Close,
 }
 
+/// Blocks and canvas elements of a link (`blockIds`, `elementIds`) that the peek editor
+/// selects once it shows the target document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeekSelection {
+    pub block_ids: Vec<String>,
+    pub element_ids: Vec<String>,
+}
+
 /// State machine for the centered document `PeekView` modal.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeekViewState {
@@ -33,6 +41,8 @@ pub struct PeekViewState {
     pub mode: Option<DocViewMode>,
     pub scroll_y: f32,
     pub(crate) focus_pane: Option<PaneId>,
+    /// Selection to apply when the peek editor mounts the target.
+    pub(crate) pending_selection: Option<PeekSelection>,
 }
 
 impl PeekViewState {
@@ -55,6 +65,7 @@ impl PeekViewState {
         self.mode = mode;
         self.scroll_y = 0.0;
         self.focus_pane = None;
+        self.pending_selection = None;
     }
 
     pub fn close(&mut self) {
@@ -63,6 +74,7 @@ impl PeekViewState {
         self.mode = None;
         self.scroll_y = 0.0;
         self.focus_pane = None;
+        self.pending_selection = None;
     }
 }
 
@@ -156,6 +168,16 @@ impl PeekFocus {
         if changed {
             focus_editor(&editor, window, cx);
             session.target = Some(doc_id.to_owned());
+        }
+        if let Some(selection) = state.peek_view.pending_selection.take() {
+            editor.update(cx, |view, cx| match mode {
+                DocViewMode::Page => view.reveal_linked_blocks(selection.block_ids, cx),
+                DocViewMode::Edgeless => view.reveal_linked_edgeless_selection(
+                    selection.block_ids,
+                    selection.element_ids,
+                    cx,
+                ),
+            });
         }
         Some(editor)
     }
@@ -361,18 +383,25 @@ impl RenderOnce for PeekModal {
         );
 
         let body = if let Some(editor) = self.editor {
-            div()
-                .track_focus(&self.editor_scope)
-                .w_full()
-                .h_full()
-                .bg(palette.bg_canvas)
-                .capture_any_mouse_down(crate::editor_host::open_inline_reference(
-                    editor.clone(),
-                    None,
-                    self.shell.downgrade(),
-                ))
-                .child(editor)
-                .into_any_element()
+            let middle = self
+                .shell
+                .read(app)
+                .editor_host()
+                .reference_middle_press
+                .clone();
+            crate::editor_host::reference_pointer_listeners(
+                div()
+                    .track_focus(&self.editor_scope)
+                    .w_full()
+                    .h_full()
+                    .bg(palette.bg_canvas),
+                editor.clone(),
+                None,
+                self.shell.downgrade(),
+                middle,
+            )
+            .child(editor)
+            .into_any_element()
         } else {
             div()
                 .flex()

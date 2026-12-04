@@ -51,7 +51,10 @@ impl PlaygroundView {
         let selected_image_block = self.selected_image_block_id(layout);
         let selected_attachment_block = self.selected_attachment_block_id(layout);
         let selected_bookmark_block = self.selected_bookmark_block_id(layout);
-        let selected_embed_block = self.selected_embed_block_id(layout);
+        let selected_embed_block = self.selected_embed_block_id(layout).or_else(|| {
+            self.shown_surface_ref_block_id(layout)
+                .filter(|_| screen_transform.is_none())
+        });
         let selected_callout_block = self.selected_callout_block_id(layout);
         let selected_latex_block = self.selected_latex_block_id(layout);
         let topbar_height = self.topbar_height();
