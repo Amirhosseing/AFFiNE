@@ -4,7 +4,10 @@ use std::{collections::BTreeSet, rc::Rc};
 
 use blocksuite_playground_doc::read::{BlockContent, BlockNode, PageSnapshot};
 
-use crate::theme::{FONT_SANS, IconPaint, TYPOGRAPHY};
+use crate::{
+    directory::{WorkspaceDocDirectory, surface_ref_owner},
+    theme::{FONT_SANS, IconPaint, TYPOGRAPHY},
+};
 
 use super::{
     BlockBody, CARD_BLOCK_MARGIN, FlowKind, FlowPass, FlowRect, InlineAlign, InlineStyle, Prim,
@@ -65,25 +68,13 @@ fn find_surface_target_bounds(
         };
         let (all_bounds, collapsed_hidden) =
             crate::surface::resolve_surface_element_bounds(elements, external_bounds);
-        let mut inc = BTreeSet::new();
-        inc.insert(target.id.clone());
+        let inc = descendant_ids(elements, &target.id);
         let title = match &target.kind {
-            SurfaceElementKind::Group { title, children } => {
-                for cid in children {
-                    inc.insert(cid.clone());
-                }
-                if title.plain.trim().is_empty() {
-                    "Canvas Group".to_string()
-                } else {
-                    title.plain.trim().to_string()
-                }
+            SurfaceElementKind::Group { title, .. } if !title.plain.trim().is_empty() => {
+                title.plain.trim().to_string()
             }
-            SurfaceElementKind::Mindmap(mm) => {
-                for nid in mm.nodes.keys() {
-                    inc.insert(nid.clone());
-                }
-                "Canvas Mindmap".to_string()
-            }
+            SurfaceElementKind::Group { .. } => "Canvas Group".to_string(),
+            SurfaceElementKind::Mindmap(_) => "Canvas Mindmap".to_string(),
             _ => "Canvas Element".to_string(),
         };
         let mut min_x = f64::INFINITY;
@@ -127,11 +118,57 @@ fn find_surface_target_bounds(
     None
 }
 
+/// The element `id` with its descendants (`descendantElements`): the members of a group, and
+/// of each group among them, and the nodes of a mind map. A member can be a block ID.
+fn descendant_ids(
+    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+    id: &str,
+) -> BTreeSet<String> {
+    use blocksuite_playground_doc::read::SurfaceElementKind;
+    let by_id: std::collections::HashMap<&str, _> = elements
+        .iter()
+        .map(|element| (element.id.as_str(), &element.kind))
+        .collect();
+    let mut found = BTreeSet::new();
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        if !found.insert(id.to_owned()) {
+            continue;
+        }
+        match by_id.get(id) {
+            Some(SurfaceElementKind::Group { children, .. }) => {
+                pending.extend(children.iter().map(String::as_str));
+            }
+            Some(SurfaceElementKind::Mindmap(mm)) => {
+                pending.extend(mm.nodes.keys().map(String::as_str));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 fn frame_member_ids(frame_node: &BlockNode) -> BTreeSet<String> {
     match frame_node.props.get("prop:childElementIds") {
         Some(serde_json::Value::Object(map)) => map.keys().cloned().collect(),
         _ => BTreeSet::new(),
     }
+}
+
+/// The children of the groups among `elements`.
+fn group_member_ids(
+    elements: &[blocksuite_playground_doc::read::SurfaceElement],
+) -> BTreeSet<String> {
+    use blocksuite_playground_doc::read::SurfaceElementKind;
+    elements
+        .iter()
+        .filter_map(|element| match &element.kind {
+            SurfaceElementKind::Group { children, .. } => Some(children),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 fn xywh_intersects([x, y, w, h]: [f64; 4], (fx, fy, fw, fh): (f32, f32, f32, f32)) -> bool {
@@ -345,25 +382,39 @@ pub(super) fn hash_debug<T: std::fmt::Debug + ?Sized, H: std::hash::Hasher>(
 /// and frame-relevant whiteboard elements so `BlockFlow` invalidates a `SurfaceRef` card on edit.
 pub(super) fn surface_ref_fingerprint(
     snapshot: &PageSnapshot,
+    directory: Option<&dyn WorkspaceDocDirectory>,
     reference: &str,
     surface_ref_block_id: &str,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let Some(root) = snapshot.root.as_ref() else {
+    let Some(owner) = surface_ref_owner(snapshot, directory, reference) else {
+        return 0;
+    };
+    let Some(root) = owner.root.as_ref() else {
         return 0;
     };
     let Some(frame_node) = find_frame_node(root, reference) else {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        owner.doc_id.hash(&mut hasher);
+        let (external_bounds, _) =
+            collect_spatial_bounds(root, (0.0, 0.0, 0.0, 0.0), surface_ref_block_id);
         if let Some((title, rect, rel)) =
-            find_surface_target_bounds(root, reference, &std::collections::BTreeMap::new())
+            find_surface_target_bounds(root, reference, &external_bounds)
         {
             title.hash(&mut hasher);
             hash_fmt(format_args!("{rect:?}{rel:?}"), &mut hasher);
+            let members = group_member_ids(&rel);
+            for sp in crate::edgeless::spatial_blocks(root) {
+                if members.contains(&sp.id) {
+                    hash_debug(&(&sp.id, &sp.content), &mut hasher);
+                }
+            }
             return hasher.finish();
         }
         return 0;
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    owner.doc_id.hash(&mut hasher);
     hash_debug(
         &(&frame_node.content, frame_member_ids(frame_node)),
         &mut hasher,
@@ -420,16 +471,18 @@ impl FlowPass<'_> {
         caption: &str,
         width: f32,
     ) -> BlockBody {
-        let frame_node = self
-            .input
-            .snapshot
-            .root
-            .as_ref()
-            .and_then(|root| find_frame_node(root, reference));
+        let input = self.input;
+        let owner = surface_ref_owner(input.snapshot, input.doc_directory, reference);
+        let owner_root = owner.as_ref().and_then(|owner| owner.root.as_ref());
+        let frame_node = owner_root.and_then(|root| find_frame_node(root, reference));
 
+        // Notes, frames and texts of a group give it bounds of their own.
         let surface_target = if frame_node.is_none() {
-            self.input.snapshot.root.as_ref().and_then(|root| {
-                find_surface_target_bounds(root, reference, &std::collections::BTreeMap::new())
+            owner_root.and_then(|root| {
+                let (external_bounds, _) =
+                    collect_spatial_bounds(root, (0.0, 0.0, 0.0, 0.0), surface_ref_block_id);
+                let target = find_surface_target_bounds(root, reference, &external_bounds)?;
+                Some((target, external_bounds))
             })
         } else {
             None
@@ -446,7 +499,7 @@ impl FlowPass<'_> {
             _ => None,
         });
         let clean_title = frame_title
-            .or_else(|| surface_target.as_ref().map(|(t, _, _)| t.as_str()))
+            .or_else(|| surface_target.as_ref().map(|((t, _, _), _)| t.as_str()))
             .or_else(|| (!caption.trim().is_empty()).then_some(caption.trim()))
             .unwrap_or("Canvas Frame");
 
@@ -476,7 +529,7 @@ impl FlowPass<'_> {
         // Project surface shapes/elements inside the referenced frame's world bounds into the
         // miniature canvas thumbnail (reusing snapshot surface data, zero second renderer).
         let mut drew_canvas_items = false;
-        if let (Some((fx, fy, fw, fh)), Some(root)) = (frame_xywh, &self.input.snapshot.root)
+        if let (Some((fx, fy, fw, fh)), Some(root)) = (frame_xywh, owner_root)
             && fw > 1.0
             && fh > 1.0
         {
@@ -499,70 +552,17 @@ impl FlowPass<'_> {
             });
             drew_canvas_items = true;
 
-            let mut external_bounds = std::collections::BTreeMap::new();
-            let mut spatial_in_frame = BTreeSet::new();
-            for spatial in crate::edgeless::spatial_blocks(root) {
-                if subtree_contains_block(spatial, surface_ref_block_id) {
-                    continue;
-                }
-                match &spatial.content {
-                    BlockContent::Note {
-                        xywh,
-                        background,
-                        hidden: false,
-                        ..
-                    } => {
-                        if let Some((nx, ny, nw, nh)) = parse_xywh_rect(xywh)
-                            && nw > 1.0
-                            && nh > 1.0
-                        {
-                            external_bounds.insert(
-                                spatial.id.clone(),
-                                crate::surface::WorldBounds {
-                                    xywh: [nx.into(), ny.into(), nw.into(), nh.into()],
-                                    rotate: 0.0,
-                                },
-                            );
-                            if !(nx + nw < fx || nx > fx + fw || ny + nh < fy || ny > fy + fh) {
-                                spatial_in_frame.insert(spatial.id.clone());
-                                let note_fill = crate::edgeless::resolve_edgeless_color(
-                                    background,
-                                    self.input.theme,
-                                )
-                                .filter(|c| !c.is_transparent())
-                                .unwrap_or(self.palette.background_secondary);
-                                let sx = ox + (nx - fx).max(0.0) * scale;
-                                let sy = oy + (ny - fy).max(0.0) * scale;
-                                let sw = (nw * scale).min(ox + draw_w - sx).max(6.0);
-                                let sh = (nh * scale).min(oy + draw_h - sy).max(6.0);
-                                prims.push(Prim::Quad {
-                                    rect: FlowRect::new(sx, sy, sw, sh),
-                                    fill: Some(note_fill),
-                                    border: Some(self.palette.card_border),
-                                    radius: 3.0,
-                                    dashed: false,
-                                });
-                            }
-                        }
-                    }
-                    BlockContent::Frame { xywh, .. } | BlockContent::EdgelessText { xywh } => {
-                        if let Some((bx, by, bw, bh)) = parse_xywh_rect(xywh) {
-                            let rot = crate::edgeless::prop_f32(spatial, "prop:rotate", 0.0);
-                            let wb = crate::surface::WorldBounds {
-                                xywh: [bx.into(), by.into(), bw.into(), bh.into()],
-                                rotate: rot.into(),
-                            };
-                            external_bounds.insert(spatial.id.clone(), wb);
-                            if matches!(spatial.content, BlockContent::EdgelessText { .. })
-                                && xywh_intersects(wb.aabb().xywh, (fx, fy, fw, fh))
-                            {
-                                spatial_in_frame.insert(spatial.id.clone());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let (external_bounds, spatial_in_frame) =
+                collect_spatial_bounds(root, (fx, fy, fw, fh), surface_ref_block_id);
+            self.push_note_thumbnails(
+                &mut prims,
+                root,
+                &external_bounds,
+                &spatial_in_frame,
+                (fx, fy),
+                scale,
+                frame_draw_rect,
+            );
             if let Some(fnode) = frame_node {
                 for node in root.walk() {
                     if let BlockContent::Surface { elements, .. } = &node.content {
@@ -602,8 +602,8 @@ impl FlowPass<'_> {
             });
         }
         if !drew_canvas_items
-            && let (Some((_, (gx, gy, gw, gh), rel)), Some(root)) =
-                (surface_target.as_ref(), &self.input.snapshot.root)
+            && let (Some(((_, (gx, gy, gw, gh), rel), external_bounds)), Some(root)) =
+                (surface_target.as_ref(), owner_root)
             && *gw > 1.0
             && *gh > 1.0
             && !rel.is_empty()
@@ -617,10 +617,19 @@ impl FlowPass<'_> {
             let ox = thumb_rect.x + (thumb_rect.w - draw_w) * 0.5;
             let oy = thumb_rect.y + (thumb_rect.h - draw_h) * 0.5;
             let draw_rect = FlowRect::new(ox, oy, draw_w, draw_h);
+            self.push_note_thumbnails(
+                &mut prims,
+                root,
+                external_bounds,
+                &group_member_ids(rel),
+                (*gx, *gy),
+                scale,
+                draw_rect,
+            );
             let surface_layout = crate::surface::layout_surface_in_doc(
                 Some(root),
                 rel,
-                &std::collections::BTreeMap::new(),
+                external_bounds,
                 self.input.theme,
                 self.window,
             );
@@ -686,6 +695,46 @@ impl FlowPass<'_> {
         };
         self.push_caption(surface_ref_block_id, &mut body, caption);
         body
+    }
+
+    /// Push a thumbnail of each visible note in `members`, from the world point `origin` at
+    /// `scale` into `draw`, clipped to `draw`.
+    fn push_note_thumbnails(
+        &self,
+        prims: &mut Vec<Prim>,
+        root: &BlockNode,
+        external_bounds: &std::collections::BTreeMap<String, crate::surface::WorldBounds>,
+        members: &BTreeSet<String>,
+        (wx, wy): (f32, f32),
+        scale: f32,
+        draw: FlowRect,
+    ) {
+        for spatial in crate::edgeless::spatial_blocks(root) {
+            let BlockContent::Note { background, .. } = &spatial.content else {
+                continue;
+            };
+            let Some(bounds) = external_bounds
+                .get(&spatial.id)
+                .filter(|_| members.contains(&spatial.id))
+            else {
+                continue;
+            };
+            let [nx, ny, nw, nh] = bounds.xywh.map(|v| v as f32);
+            let note_fill = crate::edgeless::resolve_edgeless_color(background, self.input.theme)
+                .filter(|c| !c.is_transparent())
+                .unwrap_or(self.palette.background_secondary);
+            let sx = draw.x + (nx - wx).max(0.0) * scale;
+            let sy = draw.y + (ny - wy).max(0.0) * scale;
+            let sw = (nw * scale).min(draw.x + draw.w - sx).max(6.0);
+            let sh = (nh * scale).min(draw.y + draw.h - sy).max(6.0);
+            prims.push(Prim::Quad {
+                rect: FlowRect::new(sx, sy, sw, sh),
+                fill: Some(note_fill),
+                border: Some(self.palette.card_border),
+                radius: 3.0,
+                dashed: false,
+            });
+        }
     }
 }
 

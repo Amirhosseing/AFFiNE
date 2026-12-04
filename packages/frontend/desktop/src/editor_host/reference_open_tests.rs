@@ -503,3 +503,248 @@ fn short_window_scrolls_the_reference_open_menu_to_center_peek() {
         assert_eq!(shell.state.peek_view.doc_id.as_deref(), Some("doc-sync"));
     });
 }
+
+#[test]
+fn cross_doc_surface_ref_previews_its_owner_and_its_nested_groups_and_opens_the_owner_in_edgeless()
+{
+    // The red note backgrounds and shape fills paint the only red pixels of the page, and the
+    // green note the only green pixels.
+    let red = |[r, g, b, _]: [u8; 4]| r >= 160 && g <= 80 && b <= 90;
+    let green = |[r, g, b, _]: [u8; 4]| g >= 150 && r <= 80 && b <= 90;
+    let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-04");
+    state.sidebar.open = false;
+    {
+        let board = state.store.docs.get_mut("doc-board").unwrap();
+        board
+            .session
+            .add_surface_element(
+                "surface-board",
+                "group-board",
+                "a9",
+                SurfaceElementSpec::Group {
+                    seed: 9,
+                    title: "Board group".into(),
+                    children: vec!["shape-sidebar".into(), "shape-workbench".into()],
+                },
+                9_050,
+            )
+            .unwrap();
+        // A group of two notes and no canvas shape, and a green note in a nested group.
+        for (id, xywh, color) in [
+            ("note-red-1", "[2000,0,200,200]", "#ff0000"),
+            ("note-red-2", "[2400,0,200,200]", "#ff0000"),
+            ("note-green", "[3000,300,600,150]", "#00c000"),
+        ] {
+            let note = BlockSpec::Note {
+                xywh: Some(xywh.into()),
+            };
+            board
+                .session
+                .add_block(id, note, Some("root"), None, 9_060)
+                .unwrap();
+            let color = SessionValue::Any(Any::String(color.into()));
+            board
+                .session
+                .set_block_prop(id, "prop:background", color, 9_060)
+                .unwrap();
+        }
+        board
+            .session
+            .add_surface_element(
+                "surface-board",
+                "group-notes",
+                "a10",
+                SurfaceElementSpec::Group {
+                    seed: 10,
+                    title: "Note group".into(),
+                    children: vec!["note-red-1".into(), "note-red-2".into()],
+                },
+                9_070,
+            )
+            .unwrap();
+        // `Pair and note` holds the group `Red pair` of two red rectangles, and the green note.
+        for (index, (id, xywh)) in [
+            ("shape-red-1", "[3000,0,200,200]"),
+            ("shape-red-2", "[3400,0,200,200]"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shape = SurfaceElementSpec::Shape {
+                shape_type: "rect".into(),
+                xywh: xywh.into(),
+                seed: 11 + index as i32,
+                filled: true,
+                text: None,
+            };
+            let order = format!("a11{index}");
+            board
+                .session
+                .add_surface_element("surface-board", id, &order, shape, 9_080)
+                .unwrap();
+            let red = SessionValue::Any(Any::String("#ff0000".into()));
+            board
+                .session
+                .set_surface_element_field("surface-board", id, "fillColor", red, 9_080)
+                .unwrap();
+        }
+        for (id, order, title, children) in [
+            (
+                "group-red-pair",
+                "a12",
+                "Red pair",
+                ["shape-red-1", "shape-red-2"],
+            ),
+            (
+                "group-nested",
+                "a13",
+                "Pair and note",
+                ["group-red-pair", "note-green"],
+            ),
+        ] {
+            let group = SurfaceElementSpec::Group {
+                seed: 12,
+                title: title.into(),
+                children: children.map(String::from).to_vec(),
+            };
+            board
+                .session
+                .add_surface_element("surface-board", id, order, group, 9_090)
+                .unwrap();
+        }
+        board.revision = board.session.revision();
+        board.snapshot = board.session.read_page_snapshot().unwrap();
+    }
+    state.open_doc_in_active_pane("doc-arch");
+    // Five cards fit in the window.
+    let (platform, app, handle, window) = open_test_shell(state, 1440, 1300);
+    let ui = Shell {
+        platform,
+        app,
+        handle,
+        window,
+    };
+    ui.frame();
+    ui.edit_arch(|page| {
+        for (index, (id, reference, flavour)) in [
+            ("sr-board-frame", "frame-notes", "affine:frame"),
+            ("sr-board-group", "group-board", "group"),
+            ("sr-board-notes", "group-notes", "group"),
+            ("sr-board-pair", "group-red-pair", "group"),
+            ("sr-board-nested", "group-nested", "group"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            page.add_block(
+                id,
+                BlockSpec::SurfaceRef {
+                    reference: reference.into(),
+                    ref_flavour: flavour.into(),
+                    caption: String::new(),
+                },
+                Some("note-arch"),
+                Some(index as u64),
+                9_100,
+            )
+            .unwrap();
+        }
+    });
+    ui.frame();
+
+    // (card, target, title, red runs, shows the green note)
+    for (block, target, title, red_runs, shows_green) in [
+        ("sr-board-frame", "frame-notes", "Spatial notes", 0, false),
+        ("sr-board-group", "group-board", "Board group", 0, false),
+        ("sr-board-notes", "group-notes", "Note group", 2, false),
+        ("sr-board-pair", "group-red-pair", "Red pair", 2, false),
+        ("sr-board-nested", "group-nested", "Pair and note", 2, true),
+    ] {
+        for path in ["active_view", "center_peek"] {
+            ui.update(|shell, _, cx| {
+                shell.state.peek_view.close();
+                let scope = shell.state.current_scope();
+                shell.state.split.active_mut().navigate(
+                    scope,
+                    DesktopRoute::Doc("doc-arch".into()),
+                    Some(DocViewMode::Page),
+                );
+                cx.notify();
+            });
+            ui.frame();
+            let editor = ui.pane_editor();
+            ui.update(|_, _, cx| {
+                let layout = editor.read(cx).flow_layout().unwrap();
+                // A card without its element shows the caption or `Canvas Frame`.
+                assert_eq!(layout.block(block).unwrap().body.plain, title, "{block}");
+            });
+            ui.click(&format!("page.block.{block}"));
+            ui.update(|_, window, _| {
+                let frame = window.frame_snapshot();
+                assert_eq!(
+                    frame.elements["overlay.embed_toolbar.title"]
+                        .text
+                        .as_deref(),
+                    Some(title)
+                );
+            });
+            if path == "active_view" {
+                ui.evidence(&format!("cross-doc-surface-ref-{block}.png"));
+                // The columns of the card with red pixels: one run for each red note thumbnail
+                // or red rectangle.
+                let card = ui.update(|_, window, _| {
+                    window.frame_snapshot().elements[&format!("page.block.{block}")].bounds
+                });
+                let image = ui.update(|_, window, _| window.render_to_image().unwrap());
+                let columns = |color: &dyn Fn([u8; 4]) -> bool| -> Vec<u32> {
+                    (card.x as u32..(card.x + card.width) as u32)
+                        .filter(|&x| {
+                            (card.y as u32..(card.y + card.height) as u32)
+                                .any(|y| color(image.get_pixel(x, y).0))
+                        })
+                        .collect()
+                };
+                let red_columns = columns(&red);
+                let runs = red_columns
+                    .windows(2)
+                    .filter(|pair| pair[1] != pair[0] + 1)
+                    .count()
+                    + usize::from(!red_columns.is_empty());
+                assert_eq!(runs, red_runs, "{block}: red columns {red_columns:?}");
+                assert_eq!(
+                    !columns(&green).is_empty(),
+                    shows_green,
+                    "{block}: green note"
+                );
+                ui.click("overlay.embed_toolbar.open");
+            } else {
+                ui.click("overlay.embed_toolbar.open_menu_trigger");
+                ui.click("overlay.embed_toolbar.open_menu.center_peek");
+            }
+            ui.frame();
+            ui.update(|shell, _, cx| {
+                let (doc, mode, editor) = if path == "center_peek" {
+                    (
+                        shell.state.peek_view.doc_id.clone(),
+                        shell.state.peek_view.mode,
+                        shell.editor_host().peek_entity().unwrap(),
+                    )
+                } else {
+                    let pane = shell.state.split.active();
+                    (
+                        pane.active_route().doc_id().map(str::to_owned),
+                        Some(pane.active_mode()),
+                        shell.editor_host().pane_entity(pane.id).unwrap(),
+                    )
+                };
+                assert_eq!(doc.as_deref(), Some("doc-board"), "{block} {path}");
+                assert_eq!(mode, Some(DocViewMode::Edgeless), "{block} {path}");
+                assert_eq!(
+                    editor.read(cx).edgeless_selection(),
+                    &BTreeSet::from([target.to_string()]),
+                    "{block} {path}"
+                );
+            });
+        }
+    }
+}
