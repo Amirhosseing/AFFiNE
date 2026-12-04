@@ -154,15 +154,6 @@ pub(crate) fn render_doc_inspector(
                         .rounded(px(8.0))
                         .bg(switcher.track_bg)
                         .child(inspector_tab_btn(
-                            "desktop.inspector.tab.outline",
-                            "Outline",
-                            BULLETED_LIST.svg.as_bytes(),
-                            tab,
-                            DocInspectorTab::Outline,
-                            switcher,
-                            cx,
-                        ))
-                        .child(inspector_tab_btn(
                             "desktop.inspector.tab.info",
                             "Properties",
                             INFO_ICON_SVG,
@@ -172,20 +163,29 @@ pub(crate) fn render_doc_inspector(
                             cx,
                         ))
                         .child(inspector_tab_btn(
-                            "desktop.inspector.tab.frame",
-                            "Frame",
-                            FRAME.svg.as_bytes(),
-                            tab,
-                            DocInspectorTab::Frame,
-                            switcher,
-                            cx,
-                        ))
-                        .child(inspector_tab_btn(
                             "desktop.inspector.tab.journal",
                             "Journal",
                             JOURNAL_ICON_SVG,
                             tab,
                             DocInspectorTab::Journal,
+                            switcher,
+                            cx,
+                        ))
+                        .child(inspector_tab_btn(
+                            "desktop.inspector.tab.outline",
+                            "Outline",
+                            BULLETED_LIST.svg.as_bytes(),
+                            tab,
+                            DocInspectorTab::Outline,
+                            switcher,
+                            cx,
+                        ))
+                        .child(inspector_tab_btn(
+                            "desktop.inspector.tab.frame",
+                            "Frame",
+                            FRAME.svg.as_bytes(),
+                            tab,
+                            DocInspectorTab::Frame,
                             switcher,
                             cx,
                         )),

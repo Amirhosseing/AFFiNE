@@ -9,8 +9,9 @@ use crate::block_flow::{BlockPaint, FlowRect};
 
 use super::{
     EDGELESS_VIEWPORT_ID, EdgelessCanvasState, EdgelessInlineEdit, EdgelessRenderInput,
-    EdgelessTool, FRAME_RADIUS, NOTE_CARD_PADDING, PaintItem, PreparedEdgelessScene, WorldRect,
-    bg_grid_gap, build_edgeless_authoring_overlay, prepare_edgeless_scene, world_rect,
+    EdgelessTool, FRAME_RADIUS, NOTE_CARD_PADDING, PaintItem, PaintSurfaceBlock,
+    PreparedEdgelessScene, WorldRect, bg_grid_gap, build_edgeless_authoring_overlay,
+    prepare_edgeless_scene, world_rect,
 };
 
 /// Resolve the default canvas hover cursor for active authoring creation tools.
@@ -549,67 +550,10 @@ pub fn build_edgeless_layer_prepared(
                             }
 
                             PaintItem::SurfaceBlock(i) => {
-                                let sb = &surface_blocks[i];
-                                if !sb.world_aabb.intersects(cull_world) {
-                                    continue;
+                                let block = &surface_blocks[i];
+                                if block.world_aabb.intersects(cull_world) {
+                                    block.paint(window, cx);
                                 }
-                                let (cx_w, cy_w) = sb.rect.center();
-                                let scale_from_tl = TransformationMatrix::unit()
-                                    .translate(point(
-                                        ScaledPixels(sb.rect.x),
-                                        ScaledPixels(sb.rect.y),
-                                    ))
-                                    .scale(size(sb.scale, sb.scale))
-                                    .translate(point(
-                                        ScaledPixels(-sb.rect.x),
-                                        ScaledPixels(-sb.rect.y),
-                                    ));
-                                let rotate_around_center = TransformationMatrix::unit()
-                                    .translate(point(ScaledPixels(cx_w), ScaledPixels(cy_w)))
-                                    .rotate(ui::radians(sb.rotate_deg.to_radians()))
-                                    .translate(point(ScaledPixels(-cx_w), ScaledPixels(-cy_w)));
-                                let local_transform = rotate_around_center.compose(scale_from_tl);
-                                let clip_bounds = Bounds::new(
-                                    point(px(sb.rect.x), px(sb.rect.y)),
-                                    size(
-                                        px((sb.rect.w / sb.scale).max(1.0)),
-                                        px((sb.rect.h / sb.scale).max(1.0)),
-                                    ),
-                                );
-                                window.with_paint_transformation(local_transform, |window| {
-                                    window.with_local_paint_mask(
-                                        ContentMask {
-                                            bounds: clip_bounds,
-                                        },
-                                        |window| {
-                                            // The frame holds the content alone, top-aligned.
-                                            for block in &sb.layout.blocks {
-                                                block.body.paint_content(
-                                                    point(px(sb.rect.x + block.x), px(sb.rect.y)),
-                                                    BlockPaint::default(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    );
-                                    for block in &sb.layout.blocks {
-                                        let Some(dy) =
-                                            super::canvas_caption_shift(block, sb.rect.h, sb.scale)
-                                        else {
-                                            continue;
-                                        };
-                                        block.body.paint_caption(
-                                            point(
-                                                px(sb.rect.x + block.x),
-                                                px(sb.rect.y + block.y + dy),
-                                            ),
-                                            BlockPaint::default(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                });
                             }
                         }
                     }
@@ -645,6 +589,57 @@ pub fn build_edgeless_layer_prepared(
         .children(authoring_overlays)
         .children(controls)
         .into_any_element()
+}
+
+impl PaintSurfaceBlock {
+    /// Paint the content top-aligned and clipped to the block frame, rotated about its center,
+    /// with the caption below the frame.
+    fn paint(&self, window: &mut Window, cx: &mut ui::App) {
+        let (x, y) = self.rect.center();
+        let transform = TransformationMatrix::unit()
+            .translate(point(ScaledPixels(x), ScaledPixels(y)))
+            .rotate(ui::radians(self.rotate_deg.to_radians()))
+            .translate(point(ScaledPixels(-x), ScaledPixels(-y)))
+            .compose(
+                TransformationMatrix::unit()
+                    .translate(point(ScaledPixels(self.rect.x), ScaledPixels(self.rect.y)))
+                    .scale(size(self.scale, self.scale))
+                    .translate(point(
+                        ScaledPixels(-self.rect.x),
+                        ScaledPixels(-self.rect.y),
+                    )),
+            );
+        let clip = Bounds::new(
+            point(px(self.rect.x), px(self.rect.y)),
+            size(
+                px((self.rect.w / self.scale).max(1.0)),
+                px((self.rect.h / self.scale).max(1.0)),
+            ),
+        );
+        window.with_paint_transformation(transform, |window| {
+            window.with_local_paint_mask(ContentMask { bounds: clip }, |window| {
+                for block in &self.layout.blocks {
+                    block.body.paint_content(
+                        point(px(self.rect.x + block.x), px(self.rect.y)),
+                        BlockPaint::default(),
+                        window,
+                        cx,
+                    );
+                }
+            });
+            for block in &self.layout.blocks {
+                let Some(dy) = super::canvas_caption_shift(block, self.rect.h, self.scale) else {
+                    continue;
+                };
+                block.body.paint_caption(
+                    point(px(self.rect.x + block.x), px(self.rect.y + block.y + dy)),
+                    BlockPaint::default(),
+                    window,
+                    cx,
+                );
+            }
+        });
+    }
 }
 
 impl PreparedEdgelessScene {
@@ -693,7 +688,14 @@ impl PreparedEdgelessScene {
                     self.surfaces[layer].paint_item(index, viewport, None, window, cx);
                     continue;
                 }
-                PaintItem::Frame(_) | PaintItem::SurfaceBlock(_) => continue,
+                PaintItem::SurfaceBlock(i) => {
+                    let block = &self.surface_blocks[i];
+                    if block.world_aabb.intersects(visible) {
+                        block.paint(window, cx);
+                    }
+                    continue;
+                }
+                PaintItem::Frame(_) => continue,
             };
             let scale_from_origin = TransformationMatrix::unit()
                 .translate(point(ScaledPixels(rect.x), ScaledPixels(rect.y)))

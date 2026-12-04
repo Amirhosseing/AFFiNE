@@ -41,6 +41,43 @@ impl PlaygroundView {
             .max(0.0)
     }
 
+    /// Prepare `snapshot` into `state` for a read-only preview. The preview uses the page
+    /// titles, decoded images, PDF previews and document directory of this view, and never
+    /// its selection, preedit, camera or local folds.
+    pub fn prepare_preview_scene(
+        &self,
+        state: &mut edgeless::EdgelessCanvasState,
+        snapshot: &PageSnapshot,
+        doc_rev: u64,
+        theme: PlaygroundTheme,
+        window: &Window,
+    ) -> edgeless::PreparedEdgelessScene {
+        let (env_rev, preview_rev) = self.preview_revisions();
+        let offset_at = self.utc_offset_resolver();
+        let input = edgeless::EdgelessRenderInput {
+            snapshot,
+            doc_rev,
+            env_rev,
+            preview_rev,
+            preedit_nonce: 0,
+            theme,
+            palette: &theme.palette(),
+            page_titles: &self.page_titles,
+            images: &self.images,
+            pdf_previews: Some(&self.pdf_previews),
+            doc_directory: Some(self.doc_directory()),
+            viewport_width: 0.0,
+            viewport_height: 0.0,
+            direction: window.layout_direction(),
+            form_factor: self.form_factor,
+            utc_offset_minutes: self.local_calendar_clock().1,
+            utc_offset_at: Some(&offset_at),
+            editing_selection: None,
+            local_collapsed: None,
+        };
+        edgeless::prepare_edgeless_scene(state, &input, window)
+    }
+
     fn render_page(
         &mut self,
         palette: &Palette,
@@ -429,8 +466,7 @@ impl PlaygroundView {
 
         let (_, utc_offset_minutes) = self.local_calendar_now(cx);
         let offset_at = self.utc_offset_resolver();
-        let preview_rev =
-            crate::block_flow::preview_revision().wrapping_add(self.pdf_viewer.preview_rev);
+        let (_, preview_rev) = self.preview_revisions();
         let direction = window.layout_direction();
         // Prepare the spatial scene once before building floating selection chrome so
         // `painted_items` reflects same-frame font-size, stroke-width, and lock updates.

@@ -15,9 +15,10 @@ use blocksuite_editor::{
 use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
 use playground::{PlaygroundMode, PlaygroundView, edgeless::PRESENTATION_ICON};
 use ui::{
-    App, Bounds, ContentMask, Context, ElementId, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, RenderOnce, ScaledPixels, SharedString, StatefulInteractiveElement,
-    Styled, TransformationMatrix, Window, canvas, div, point, px, size, svg,
+    App, Bounds, ContentMask, Context, Direction, ElementId, Entity, EntityId, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, ScaledPixels, SharedString,
+    StatefulInteractiveElement, Styled, TransformationMatrix, Window, canvas, div, point, px, size,
+    svg,
 };
 use ui_kit::VirtualList;
 use ui_tokens::ThemeMode;
@@ -35,46 +36,106 @@ const ROW_HEIGHT: f32 = 198.0;
 const ROW_STRIDE: f32 = ROW_HEIGHT + 16.0;
 const FIT_PADDING: f32 = 20.0;
 
+/// Everything a frame preview depends on besides the document revision.
+#[derive(Clone, PartialEq)]
+struct PreviewEnv {
+    doc: String,
+    theme: ThemeMode,
+    scale_factor: u32,
+    direction: Direction,
+    fonts: (u64, usize),
+    /// Store metadata revision (`store.derived.meta_rev`). Linked document cards read titles
+    /// from the directory that `DesktopDirectory::refresh` rebuilds on this revision. A text edit
+    /// changes `store.env_rev` but not this revision, so it keeps the canvas.
+    directory: u64,
+    /// The editor that supplies titles and media, with its `preview_revisions`.
+    editor: Option<(EntityId, (u64, u64))>,
+}
+
+/// Frame list and thumbnail scene of one document. The canvas state lives across edits, so an
+/// edit lays out only the blocks that it changed. A changed environment starts a new canvas.
 #[derive(Default)]
 struct PanelState {
-    revision: Option<(u64, ThemeMode)>,
+    env: Option<PreviewEnv>,
+    revision: Option<u64>,
+    canvas: EdgelessCanvasState,
     frames: Vec<PresentationFrame>,
     preview: Option<Rc<PreparedEdgelessScene>>,
     scroll: f32,
     viewport_height: Option<f32>,
 }
 
-fn prepare_thumbnail(
-    snapshot: &PageSnapshot,
-    theme: ThemeMode,
-    window: &Window,
-) -> Rc<PreparedEdgelessScene> {
-    let theme = playground_theme_for(theme);
-    Rc::new(prepare_edgeless_scene(
-        &mut EdgelessCanvasState::new(),
-        &EdgelessRenderInput {
-            snapshot,
-            doc_rev: 0,
-            env_rev: 0,
-            preview_rev: 0,
-            preedit_nonce: 0,
+impl PanelState {
+    fn refresh(
+        &mut self,
+        doc: &str,
+        entry: Option<(u64, &PageSnapshot)>,
+        theme: ThemeMode,
+        directory: u64,
+        editor: Option<(EntityId, &PlaygroundView)>,
+        window: &Window,
+    ) {
+        let env = PreviewEnv {
+            doc: doc.to_owned(),
             theme,
-            palette: &theme.palette(),
-            page_titles: &BTreeMap::new(),
-            images: &HashMap::new(),
-            pdf_previews: None,
-            doc_directory: None,
-            viewport_width: 0.0,
-            viewport_height: 0.0,
+            scale_factor: window.scale_factor().to_bits(),
             direction: window.layout_direction(),
-            form_factor: FormFactor::Desktop,
-            utc_offset_minutes: 0,
-            utc_offset_at: None,
-            editing_selection: None,
-            local_collapsed: None,
-        },
-        window,
-    ))
+            fonts: window.text_system().font_cache_key(),
+            directory,
+            editor: editor.map(|(id, view)| (id, view.preview_revisions())),
+        };
+        let revision = entry.map(|(revision, _)| revision);
+        if self.env.as_ref() == Some(&env) && self.revision == revision {
+            return;
+        }
+        if self.env.as_ref() != Some(&env) {
+            self.canvas = EdgelessCanvasState::new();
+            self.env = Some(env);
+        }
+        self.revision = revision;
+        self.frames = entry
+            .map(|(_, snapshot)| presentation_frames(snapshot))
+            .unwrap_or_default();
+        self.preview = entry
+            .filter(|_| !self.frames.is_empty())
+            .map(|(revision, snapshot)| {
+                let theme = playground_theme_for(theme);
+                Rc::new(match editor {
+                    Some((_, view)) => view.prepare_preview_scene(
+                        &mut self.canvas,
+                        snapshot,
+                        revision,
+                        theme,
+                        window,
+                    ),
+                    None => prepare_edgeless_scene(
+                        &mut self.canvas,
+                        &EdgelessRenderInput {
+                            snapshot,
+                            doc_rev: revision,
+                            env_rev: 0,
+                            preview_rev: 0,
+                            preedit_nonce: 0,
+                            theme,
+                            palette: &theme.palette(),
+                            page_titles: &BTreeMap::new(),
+                            images: &HashMap::new(),
+                            pdf_previews: None,
+                            doc_directory: None,
+                            viewport_width: 0.0,
+                            viewport_height: 0.0,
+                            direction: window.layout_direction(),
+                            form_factor: FormFactor::Desktop,
+                            utc_offset_minutes: 0,
+                            utc_offset_at: None,
+                            editing_selection: None,
+                            local_collapsed: None,
+                        },
+                        window,
+                    ),
+                })
+            });
+    }
 }
 
 pub(super) struct FramePanel {
@@ -138,19 +199,25 @@ impl RenderOnce for FramePanel {
         let state = window.use_keyed_state(self.scroll_key, app, |_, _| PanelState::default());
         state.update(app, |state, cx| {
             let shell = self.shell.read(cx);
-            let entry = shell.state.store.get_doc(&target.doc);
-            let revision = entry.map(|entry| (entry.revision, theme));
-            if revision != state.revision {
-                state.revision = revision;
-                state.frames = entry
-                    .map(|entry| presentation_frames(&entry.snapshot))
-                    .unwrap_or_default();
-                state.preview = entry
-                    .filter(|_| !state.frames.is_empty())
-                    .map(|entry| prepare_thumbnail(&entry.snapshot, theme, window));
-            }
+            let editor = target.active_editor(shell, cx);
+            state.refresh(
+                &target.doc,
+                shell
+                    .state
+                    .store
+                    .get_doc(&target.doc)
+                    .map(|entry| (entry.revision, &entry.snapshot)),
+                theme,
+                shell.state.store.derived.meta_rev,
+                editor
+                    .as_ref()
+                    .map(|view| (view.entity_id(), view.read(cx))),
+                window,
+            );
         });
         let palette = self.palette;
+        let tokens = crate::theme_tokens_for(theme);
+        let present_bg = crate::theme_color(tokens, "--affine-white", tokens.background_primary);
         let present_target = target.clone();
         let shell = self.shell.clone();
         let header = div()
@@ -188,6 +255,7 @@ impl RenderOnce for FramePanel {
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(palette.border)
+                    .bg(present_bg)
                     .hover(move |style| style.bg(palette.hover_color))
                     .text_color(palette.text_primary)
                     .font_weight(FontWeight::MEDIUM)
@@ -482,4 +550,375 @@ fn fit_frame(frame: WorldRect, viewport: ui::Size<ui::Pixels>) -> Option<Edgeles
     camera.pan_x -= inset;
     camera.pan_y -= inset;
     Some(camera)
+}
+
+#[cfg(test)]
+mod tests {
+    use blocksuite_playground_doc::{
+        client_id_from_seed,
+        schema::{BlockSpec, ParagraphType},
+        session::PageDocSession,
+    };
+    use playground::{HOME_PAGE_ID, SHOWCASE_IMAGE_ID};
+    use ui::{AppContext as _, Application, HeadlessPlatform, WindowBounds, WindowOptions};
+
+    use crate::{DesktopAppState, DocInspectorTab, doc_store::DesktopDocStore};
+
+    use super::*;
+
+    const NOTES: u64 = 4;
+
+    struct Host;
+
+    impl ui::Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn board() -> PageDocSession {
+        let mut s = PageDocSession::new("board", client_id_from_seed(7)).unwrap();
+        let page = BlockSpec::Page {
+            title: "Board".into(),
+        };
+        s.add_block("root", page, None, None, 1).unwrap();
+        s.add_block("surface", BlockSpec::Surface, Some("root"), None, 2)
+            .unwrap();
+        for i in 0..NOTES {
+            let note = format!("note-{i}");
+            let xywh = Some(format!("[{},0,200,100]", i * 240));
+            s.add_block(&note, BlockSpec::Note { xywh }, Some("root"), None, 3)
+                .unwrap();
+            let text = BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: format!("Note {i}"),
+            };
+            s.add_block(format!("text-{i}"), text, Some(&note), None, 4)
+                .unwrap();
+        }
+        let frame = BlockSpec::Frame {
+            title: "All notes".into(),
+            xywh: Some("[0,0,1000,120]".into()),
+            presentation_index: Some("a0".into()),
+        };
+        s.add_block("frame", frame, Some("surface"), None, 5)
+            .unwrap();
+        s
+    }
+
+    fn with_window<R>(scale: f32, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        let platform = HeadlessPlatform::new(800, 600, scale);
+        let app = Application::with_platform(platform).run_embedded(|_| {});
+        app.update(|cx| {
+            crate::register_desktop_fonts(cx).unwrap();
+            let window = cx
+                .open_window(WindowOptions::default(), |_, cx| cx.new(|_| Host))
+                .unwrap();
+            window.update(cx, |_, window, cx| f(window, cx)).unwrap()
+        })
+    }
+
+    #[test]
+    fn thumbnail_canvas_keeps_note_layouts_across_edits_and_restarts_on_environment_changes() {
+        let mut session = board();
+        let first = session.read_page_snapshot().unwrap();
+        session
+            .insert_text("text-1", "prop:text", 0, "Edited ", 6)
+            .unwrap();
+        let edited = session.read_page_snapshot().unwrap();
+        let mut state = PanelState::default();
+        with_window(1.0, |window, cx| {
+            let light = ThemeMode::Light;
+            state.refresh("board", Some((1, &first)), light, 0, None, window);
+            assert_eq!(state.canvas.last_frame_relayouts, NOTES, "cold layout");
+            state.refresh("board", Some((2, &edited)), light, 0, None, window);
+            assert_eq!(state.canvas.last_frame_relayouts, 1, "one edited note");
+            let scene = state.preview.clone().unwrap();
+            state.refresh("board", Some((2, &edited)), light, 0, None, window);
+            assert!(Rc::ptr_eq(&scene, state.preview.as_ref().unwrap()));
+
+            let view = cx.new(PlaygroundView::new);
+            let mut restart = |label: &str, doc: &str, theme, editor: bool, window: &Window| {
+                let editor = editor.then(|| (view.entity_id(), view.read(cx)));
+                state.refresh(doc, Some((2, &edited)), theme, 0, editor, window);
+                assert_eq!(state.canvas.last_frame_relayouts, NOTES, "{label}");
+            };
+            restart("other doc, same revision", "other", light, false, window);
+            restart("theme", "other", ThemeMode::Dark, false, window);
+            window.set_root_layout_direction(Direction::Rtl);
+            restart("direction", "other", ThemeMode::Dark, false, window);
+            restart(
+                "editor titles and media",
+                "other",
+                ThemeMode::Dark,
+                true,
+                window,
+            );
+
+            crate::register_desktop_fonts(cx).unwrap();
+            let editor = Some((view.entity_id(), view.read(cx)));
+            let dark = ThemeMode::Dark;
+            state.refresh("other", Some((2, &edited)), dark, 0, editor, window);
+            assert_eq!(state.canvas.last_frame_relayouts, NOTES, "added fonts");
+            state.refresh("other", Some((3, &first)), dark, 0, editor, window);
+            assert_eq!(state.canvas.last_frame_relayouts, 1, "edit with editor");
+
+            view.update(cx, |view, cx| {
+                view.edit_document(cx, |doc| {
+                    doc.workspace.set_page_title(HOME_PAGE_ID, "Renamed")
+                })
+                .unwrap();
+            });
+            let editor = Some((view.entity_id(), view.read(cx)));
+            state.refresh("other", Some((3, &first)), dark, 0, editor, window);
+            assert_eq!(state.canvas.last_frame_relayouts, NOTES, "renamed title");
+
+            let mut image = None;
+            for label in ["image unloaded", "image loaded"] {
+                view.update(cx, |view, cx| {
+                    view.edit_document(cx, |doc| match image.take() {
+                        None => image = doc.blobs.remove(SHOWCASE_IMAGE_ID),
+                        Some(bytes) => {
+                            doc.blobs.insert(SHOWCASE_IMAGE_ID.into(), bytes);
+                        }
+                    });
+                });
+                let editor = Some((view.entity_id(), view.read(cx)));
+                state.refresh("other", Some((3, &first)), dark, 0, editor, window);
+                assert_eq!(state.canvas.last_frame_relayouts, NOTES, "{label}");
+            }
+            let editor = Some((view.entity_id(), view.read(cx)));
+            state.refresh("other", Some((3, &first)), dark, 1, editor, window);
+            assert_eq!(state.canvas.last_frame_relayouts, NOTES, "store metadata");
+            state.refresh("other", Some((3, &first)), dark, 1, None, window);
+            assert_eq!(state.canvas.last_frame_relayouts, NOTES, "editor detached");
+        });
+        with_window(2.0, |window, _| {
+            state.refresh("other", Some((3, &first)), ThemeMode::Dark, 1, None, window);
+            assert_eq!(state.canvas.last_frame_relayouts, NOTES, "scale and fonts");
+        });
+    }
+
+    const BOARD: &str = "doc-board";
+    const PROBE: &str = "desktop.inspector.frame.probe";
+    const BOARD_NOTES: u64 = 250;
+    const BOARD_FRAMES: u64 = 20;
+
+    /// Renders a frame panel of the shell and keeps the panel state that the panel reads.
+    struct Probe {
+        shell: Entity<DesktopShellView>,
+        panel: Option<Entity<PanelState>>,
+    }
+
+    impl ui::Render for Probe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let shell = self.shell.read(cx);
+            let panel = FramePanel {
+                shell: self.shell.clone(),
+                doc: BOARD.into(),
+                workspace: shell.state.store.active_workspace().id.clone(),
+                scroll_key: PROBE.into(),
+                palette: crate::palette_for(shell.state.theme),
+            };
+            // Rendered in place, so the panel and the probe share one element scope.
+            let element = RenderOnce::render(panel, window, cx).into_any_element();
+            self.panel = Some(window.use_keyed_state(PROBE, cx, |_, _| PanelState::default()));
+            div().size_full().child(element)
+        }
+    }
+
+    /// Adds notes, frames, and a linked document card through the store update path.
+    fn grow_board(store: &mut DesktopDocStore) {
+        let entry = store.get_doc(BOARD).unwrap();
+        let base = entry.session.encode_state_vector_v1().unwrap();
+        let mut s = PageDocSession::new(BOARD, client_id_from_seed(77)).unwrap();
+        s.apply_remote_update_v1(&entry.session.encode_update_v1().unwrap())
+            .unwrap();
+        for i in 0..BOARD_NOTES {
+            let note = format!("probe-note-{i}");
+            let (x, y) = ((i % 25) * 240, 900 + (i / 25) * 120);
+            let xywh = Some(format!("[{x},{y},200,100]"));
+            s.add_block(&note, BlockSpec::Note { xywh }, Some("root"), None, 100)
+                .unwrap();
+            let text = BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::Text,
+                text: format!("Probe note {i}"),
+            };
+            s.add_block(format!("probe-text-{i}"), text, Some(&note), None, 100)
+                .unwrap();
+        }
+        let frame = BlockSpec::Frame {
+            title: "Linked".into(),
+            xywh: Some("[0,600,400,200]".into()),
+            presentation_index: Some("Zz".into()),
+        };
+        s.add_block("probe-frame", frame, Some("surface-board"), None, 101)
+            .unwrap();
+        for i in 1..BOARD_FRAMES {
+            let frame = BlockSpec::Frame {
+                title: format!("Frame {i}"),
+                xywh: Some(format!(
+                    "[{},{},1200,480]",
+                    (i % 5) * 1200,
+                    900 + (i / 5) * 360
+                )),
+                presentation_index: Some(format!("b{i:02}")),
+            };
+            s.add_block(
+                format!("probe-frame-{i}"),
+                frame,
+                Some("surface-board"),
+                None,
+                101,
+            )
+            .unwrap();
+        }
+        let card = BlockSpec::EmbedLinkedDoc {
+            page_id: "doc-sync".into(),
+            style: "horizontal".into(),
+            caption: String::new(),
+        };
+        s.add_block("probe-linked", card, Some("surface-board"), None, 102)
+            .unwrap();
+        s.set_block_xywh("probe-linked", [20.0, 640.0, 360.0, 114.0], 102)
+            .unwrap();
+        let diff = s.encode_diff_v1(&base).unwrap();
+        assert!(store.apply_remote_doc_update(BOARD, &diff));
+    }
+
+    #[test]
+    fn mounted_editor_text_edits_keep_the_thumbnail_canvas_and_metadata_restarts_it() {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        grow_board(&mut state.store);
+        state.open_doc_in_active_pane(BOARD);
+        state.inspector_tab = Some(DocInspectorTab::Frame);
+        let platform = HeadlessPlatform::new(1280, 800, 1.0);
+        let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
+        let bounds = |width: f32, height: f32| WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(width), px(height)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let (shell, probe) = app.update(|cx| {
+            crate::register_desktop_fonts(cx).unwrap();
+            let shell = cx
+                .open_window(bounds(1280.0, 800.0), |_, cx| {
+                    cx.new(|cx| DesktopShellView::new(state, cx))
+                })
+                .unwrap();
+            let entity = shell.root(cx).unwrap();
+            let probe = cx
+                .open_window(bounds(320.0, 2400.0), |_, cx| {
+                    cx.new(|_| Probe {
+                        shell: entity,
+                        panel: None,
+                    })
+                })
+                .unwrap();
+            (shell, probe)
+        });
+        // The shell syncs the editor into the store when it draws, and the probe draws after.
+        let frame = || {
+            for _ in 0..2 {
+                app.update(|cx| probe.update(cx, |_, _, cx| cx.notify()).unwrap());
+                for window in platform.windows() {
+                    window.request_frame();
+                }
+                platform.run_until_parked();
+            }
+        };
+        let read = || {
+            app.update(|cx| {
+                let panel = probe
+                    .update(cx, |p, _, _| p.panel.clone())
+                    .unwrap()
+                    .unwrap();
+                let shell = shell.root(cx).unwrap();
+                let (shell, panel) = (shell.read(cx), panel.read(cx));
+                let store = &shell.state.store;
+                let pane = shell.state.split.active().id;
+                let editor = shell.editor_host().pane_entity(pane).unwrap();
+                let revisions = editor.read(cx).preview_revisions();
+                let env = panel.env.as_ref().unwrap();
+                assert_eq!(
+                    env.editor,
+                    Some((editor.entity_id(), revisions)),
+                    "the panel reads the mounted editor"
+                );
+                assert_eq!(env.directory, store.derived.meta_rev);
+                (
+                    store.get_doc(BOARD).unwrap().session.revision(),
+                    store.derived.meta_rev,
+                    revisions,
+                    panel.canvas.last_frame_relayouts,
+                    panel.frames.len(),
+                )
+            })
+        };
+        let image = || {
+            app.update(|cx| probe.update(cx, |_, window, _| window.render_to_image()))
+                .unwrap()
+                .unwrap()
+        };
+
+        frame();
+        let (mut doc_rev, meta, editor, cold, frames) = read();
+        assert!(
+            frames >= BOARD_FRAMES as usize,
+            "the panel lists the board frames"
+        );
+        assert!(cold > BOARD_NOTES, "cold layout: {cold}");
+        for i in 0..4 {
+            app.update(|cx| {
+                shell
+                    .update(cx, |shell, _, cx| {
+                        let pane = shell.state.split.active().id;
+                        let editor = shell.editor_host().pane_entity(pane).unwrap();
+                        editor.update(cx, |view, cx| {
+                            view.edit_document(cx, |doc| {
+                                let page = doc.workspace.page_mut(BOARD).unwrap();
+                                let block = format!("probe-text-{i}");
+                                page.insert_text(&block, "prop:text", 0, "Edited ", 200 + i)
+                                    .unwrap();
+                            });
+                        });
+                    })
+                    .unwrap()
+            });
+            frame();
+            let (next_doc_rev, next_meta, next_editor, relayouts, _) = read();
+            assert!(next_doc_rev > doc_rev, "edit {i} reaches the store");
+            assert_eq!(next_meta, meta, "edit {i} keeps the store metadata");
+            assert_eq!(next_editor, editor, "edit {i} keeps the editor media");
+            assert_eq!(relayouts, 1, "edit {i} lays out one note");
+            doc_rev = next_doc_rev;
+        }
+
+        let before = image();
+        app.update(|cx| {
+            shell
+                .update(cx, |shell, _, cx| {
+                    assert!(shell.state.store.rename_doc(
+                        "doc-sync",
+                        "Renamed sync spec",
+                        1_764_400_000
+                    ));
+                    cx.notify();
+                })
+                .unwrap()
+        });
+        frame();
+        let (_, next_meta, _, relayouts, _) = read();
+        assert!(next_meta > meta, "the rename changes the store metadata");
+        assert_eq!(relayouts, cold, "the rename starts a new canvas");
+        let after = image();
+        let changed = before
+            .pixels()
+            .zip(after.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "the renamed title reaches the thumbnail");
+    }
 }
