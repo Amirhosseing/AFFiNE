@@ -3,6 +3,7 @@ use std::{
     rc::Rc,
 };
 
+use super::{FrameTitleInput, ReorderList, frame_order_updates, write_frame_order};
 use blocksuite_editor::{
     block_flow::FormFactor,
     edgeless::{
@@ -12,7 +13,11 @@ use blocksuite_editor::{
     },
     scroll::{ScrollAxis, wheel_delta},
 };
-use blocksuite_playground_doc::read::{BlockContent, PageSnapshot};
+use blocksuite_playground_doc::{
+    DocResult,
+    read::{BlockContent, PageSnapshot},
+    session::PageDocSession,
+};
 use playground::{PlaygroundMode, PlaygroundView, edgeless::PRESENTATION_ICON};
 use ui::{
     App, Bounds, ContentMask, Context, Direction, ElementId, Entity, EntityId, FontWeight,
@@ -66,6 +71,7 @@ struct PanelState {
     preview: Option<Rc<PreparedEdgelessScene>>,
     scroll: f32,
     viewport_height: Option<f32>,
+    title: Option<(String, Entity<FrameTitleInput>)>,
 }
 
 impl PanelState {
@@ -170,6 +176,51 @@ impl Target {
         }
         let editor = shell.editor_host().pane_entity(self.pane)?;
         (editor.read(app).active_doc_id() == Some(self.doc.as_str())).then_some(editor)
+    }
+
+    fn writable_editor(
+        &self,
+        shell: &DesktopShellView,
+        app: &App,
+    ) -> Option<Entity<PlaygroundView>> {
+        let editor = self.active_editor(shell, app)?;
+        let view = editor.read(app);
+        (!shell.state.store.is_readonly_sqlite()
+            && !view.edgeless_readonly()
+            && !view.page_readonly())
+        .then_some(editor)
+    }
+
+    fn edit<T>(
+        &self,
+        shell: &Entity<DesktopShellView>,
+        app: &mut App,
+        prepare: impl FnOnce(&PageSnapshot) -> DocResult<Option<T>>,
+        edit: impl FnOnce(T, &mut PageDocSession) -> DocResult,
+    ) {
+        let Some(editor) = self.writable_editor(shell.read(app), app) else {
+            return;
+        };
+        editor.update(app, |view, cx| {
+            let Some(snapshot) = view.page_snapshot() else {
+                return;
+            };
+            let prepared = match prepare(snapshot) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return,
+                Err(error) => {
+                    eprintln!("frame edit: {error}");
+                    return;
+                }
+            };
+            view.edit_document(cx, |doc| {
+                if let Some(page) = doc.workspace.page_mut(&self.doc)
+                    && let Err(error) = edit(prepared, page)
+                {
+                    eprintln!("frame edit: {error}");
+                }
+            });
+        });
     }
 
     fn switch_mode(
@@ -325,10 +376,20 @@ fn frame_list(
     target: &Target,
     shell: &Entity<DesktopShellView>,
     palette: DesktopPalette,
-    window: &Window,
-    app: &App,
+    window: &mut Window,
+    app: &mut App,
 ) -> impl IntoElement {
+    let reorder = window.use_keyed_state(
+        ElementId::NamedInteger(
+            "inspector-frame-reorder".into(),
+            ui::hash(&(&target.workspace, &target.doc, target.pane, target.tab)),
+        ),
+        app,
+        |_, cx| ReorderList::new(cx),
+    );
+    let reorder = reorder.read(app);
     let data = state.read(app);
+    let writable = target.writable_editor(shell.read(app), app).is_some();
     let editor = target.active_editor(shell.read(app), app);
     let selection = editor
         .as_ref()
@@ -348,7 +409,7 @@ fn frame_list(
         .flex_col();
     for index in slice.visible_range {
         let frame = &data.frames[index];
-        rows = rows.child(div().h(px(ROW_STRIDE)).flex_shrink(0.0).child(frame_card(
+        let card = frame_card(
             frame,
             index,
             selection.is_some_and(|selection| selection.contains(&frame.id)),
@@ -356,13 +417,41 @@ fn frame_list(
             palette,
             target.clone(),
             shell.clone(),
-        )));
+            writable.then_some(state),
+            data.title
+                .as_ref()
+                .filter(|(id, _)| id == &frame.id)
+                .map(|(_, input)| input),
+        );
+        let mut row = div()
+            .id(("frame-order", ui::hash(&frame.id)))
+            .h(px(ROW_STRIDE))
+            .flex_shrink(0.0)
+            .child(card);
+        if writable && data.title.is_none() {
+            let (id, target, shell) = (frame.id.clone(), target.clone(), shell.clone());
+            row = reorder.row(
+                row,
+                &frame.id,
+                palette.accent,
+                move |source, after, _, app| {
+                    target.edit(
+                        &shell,
+                        app,
+                        |snapshot| frame_order_updates(snapshot, source, &id, after),
+                        write_frame_order,
+                    );
+                },
+            );
+        }
+        rows = rows.child(row);
     }
     let measure_state = state.clone();
     let scroll_state = state.clone();
     let total_height = list.total_height();
     let (target, shell) = (target.clone(), shell.clone());
-    div()
+    reorder
+        .container(div())
         .id(LIST_ID)
         .snapshot(LIST_ID, Some("desktop.inspector"))
         .relative()
@@ -422,6 +511,7 @@ fn frame_list(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn frame_card(
     frame: &PresentationFrame,
     index: usize,
@@ -430,6 +520,8 @@ fn frame_card(
     palette: DesktopPalette,
     target: Target,
     shell: Entity<DesktopShellView>,
+    state: Option<&Entity<PanelState>>,
+    input: Option<&Entity<FrameTitleInput>>,
 ) -> impl IntoElement {
     let id = frame.id.clone();
     let key = ui::snap_id!("desktop.inspector.frame.item.{id}");
@@ -437,6 +529,68 @@ fn frame_card(
         SharedString::new_static("Frame")
     } else {
         SharedString::new(&frame.title)
+    };
+    let title_element = if let Some(input) = input {
+        input.clone().into_any_element()
+    } else {
+        let mut label = div()
+            .min_w_0()
+            .text_ellipsis()
+            .id(("frame-title", ui::hash(&id)))
+            .snapshot(
+                ui::snap_id!("desktop.inspector.frame.title.{id}"),
+                Some(LIST_ID),
+            )
+            .child(title.clone());
+        if let Some(state) = state {
+            let (target, shell, state) = (target.clone(), shell.clone(), state.clone());
+            let (id, original) = (id.clone(), frame.title.clone());
+            label = label.on_click(move |event, window, app| {
+                if event.click_count() < 2 || target.writable_editor(shell.read(app), app).is_none()
+                {
+                    return;
+                }
+                app.stop_propagation();
+                let (target, shell, id, original) =
+                    (target.clone(), shell.clone(), id.clone(), original.clone());
+                let active_id = id.clone();
+                let panel = state.downgrade();
+                let input = FrameTitleInput::open(
+                    original.clone(),
+                    palette,
+                    window,
+                    app,
+                    move |value, app| {
+                        let _ = panel.update(app, |state, cx| {
+                            state.title = None;
+                            cx.notify();
+                        });
+                        if let Some(value) = value.filter(|value| *value != original) {
+                            target.edit(
+                                &shell,
+                                app,
+                                |snapshot| {
+                                    Ok(matches!(
+                                        snapshot.block(&id).map(|node| &node.content),
+                                        Some(BlockContent::Frame { .. })
+                                    )
+                                    .then_some(value))
+                                },
+                                |value, page| {
+                                    page.set_block_title_text(&id, &value, 0)?;
+                                    Ok(())
+                                },
+                            );
+                        }
+                    },
+                );
+                state.update(app, |state, cx| {
+                    state.title = Some((active_id, input));
+                    cx.notify();
+                });
+            });
+        }
+        label.into_any_element()
     };
     super::max_width(div(), px(284.0))
         .id(SharedString::from(format!("frame-item-{id}")))
@@ -471,7 +625,7 @@ fn frame_card(
                         .font_weight(FontWeight::MEDIUM)
                         .child((index + 1).to_string()),
                 )
-                .child(div().min_w_0().text_ellipsis().child(title)),
+                .child(title_element),
         )
         .child(
             div()

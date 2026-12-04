@@ -787,6 +787,249 @@ mod frame_regressions {
         }
     }
 
+    impl FramePanelTest {
+        fn start_drag(&self, source: ui::Point<ui::Pixels>, target: ui::Point<ui::Pixels>) {
+            self.window
+                .dispatch_input(PlatformInput::MouseMove(ui::MouseMoveEvent {
+                    position: source,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }));
+            self.window
+                .dispatch_input(PlatformInput::MouseDown(ui::MouseDownEvent {
+                    button: ui::MouseButton::Left,
+                    position: source,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }));
+            for position in [point(source.x, source.y + px(8.0)), target] {
+                self.window
+                    .dispatch_input(PlatformInput::MouseMove(ui::MouseMoveEvent {
+                        position,
+                        pressed_button: Some(ui::MouseButton::Left),
+                        modifiers: Default::default(),
+                    }));
+                self.frame();
+            }
+        }
+
+        fn end_drag(&self, position: ui::Point<ui::Pixels>) {
+            self.window
+                .dispatch_input(PlatformInput::MouseUp(ui::MouseUpEvent {
+                    button: ui::MouseButton::Left,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }));
+            self.frame();
+        }
+
+        fn key(&self, key: &str) {
+            self.window
+                .dispatch_input(PlatformInput::KeyDown(ui::KeyDownEvent {
+                    keystroke: ui::Keystroke {
+                        key: key.into(),
+                        ..Default::default()
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                }));
+            self.frame();
+        }
+
+        fn evidence(&self, name: &str) {
+            let Some(dir) = std::env::var_os("INSPECTOR_EVIDENCE_DIR") else {
+                return;
+            };
+            self.inspect(|_, window, _| {
+                window
+                    .render_to_image()
+                    .unwrap()
+                    .save(std::path::Path::new(&dir).join(format!("{name}.png")))
+                    .unwrap();
+            });
+        }
+
+        fn undo(&self, doc: &str) {
+            self.inspect(|shell, _, cx| {
+                let editor = shell
+                    .editor_host()
+                    .pane_entity(shell.state.split.active().id)
+                    .unwrap();
+                editor.update(cx, |view, cx| {
+                    view.edit_document(cx, |state| {
+                        assert!(
+                            state
+                                .workspace
+                                .page_mut(doc)
+                                .unwrap()
+                                .undo()
+                                .unwrap()
+                                .is_some()
+                        );
+                    });
+                });
+            });
+            self.frame();
+        }
+    }
+
+    #[test]
+    fn frame_panel_reorders_and_renames_frames_with_input_and_cancel() {
+        use ui::PlatformWindow;
+
+        for (theme, name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            state.open_doc_in_active_pane(TEXT_DOC);
+            state.inspector_tab = Some(DocInspectorTab::Frame);
+            let entry = state.store.docs.get_mut(TEXT_DOC).unwrap();
+            for (id, title, order) in [
+                ("first", "First frame", "a0"),
+                ("second", "Second frame", "a1"),
+            ] {
+                entry
+                    .session
+                    .add_block(
+                        id,
+                        BlockSpec::Frame {
+                            title: title.into(),
+                            xywh: Some("[700,50,320,180]".into()),
+                            presentation_index: Some(order.into()),
+                        },
+                        Some("surface-sync"),
+                        None,
+                        2_000,
+                    )
+                    .unwrap();
+            }
+            entry.snapshot = entry.session.read_page_snapshot().unwrap();
+            entry.revision = entry.session.revision();
+            let test = FramePanelTest::open(state, 1280);
+            let order = || {
+                test.inspect(|shell, _, _| {
+                    blocksuite_editor::edgeless::presentation_frames(
+                        &shell.state.store.docs[TEXT_DOC].snapshot,
+                    )
+                    .into_iter()
+                    .map(|frame| frame.id)
+                    .collect::<Vec<_>>()
+                })
+            };
+            let first = test.preview_center("desktop.inspector.frame.item.first");
+            let second = test.preview_center("desktop.inspector.frame.item.second");
+            let destination = point(first.x, first.y - px(24.0));
+            test.evidence(&format!("before-frame-{name}"));
+            test.start_drag(second, destination);
+            test.key("escape");
+            test.end_drag(destination);
+            assert_eq!(order(), ["first", "second"]);
+            test.start_drag(second, destination);
+            test.evidence(&format!("frame-drop-{name}"));
+            test.end_drag(destination);
+            assert_eq!(order(), ["second", "first"]);
+            test.evidence(&format!("after-frame-{name}"));
+            test.undo(TEXT_DOC);
+            assert_eq!(order(), ["first", "second"]);
+
+            let start_rename = || {
+                test.press(test.center("desktop.inspector.frame.title.first"), false, 2);
+                assert!(test.inspect(|_, window, _| {
+                    window
+                        .frame_snapshot()
+                        .elements
+                        .contains_key("desktop.inspector.frame.title_input")
+                }));
+            };
+            let set_text = |value: &str| {
+                let mut host = test.window.clone();
+                let mut input = host.take_input_handler().unwrap();
+                input.replace_and_mark_text_in_range(None, "zhong", Some(5..5));
+                input.replace_text_in_range(None, value);
+                host.set_input_handler(input);
+                test.frame();
+            };
+            let title = || {
+                test.inspect(|shell, _, _| {
+                    let snapshot = &shell.state.store.docs[TEXT_DOC].snapshot;
+                    let Some(blocksuite_playground_doc::read::BlockContent::Frame {
+                        title, ..
+                    }) = snapshot.block("first").map(|node| &node.content)
+                    else {
+                        panic!("missing Frame");
+                    };
+                    title.plain.clone()
+                })
+            };
+            start_rename();
+            set_text("取消");
+            test.key("escape");
+            assert_eq!(title(), "First frame");
+            start_rename();
+            set_text("项目 🧭");
+            test.key("enter");
+            assert_eq!(title(), "项目 🧭");
+            start_rename();
+            set_text("路线图");
+            test.evidence(&format!("frame-title-{name}"));
+            test.window.simulate_click(point(px(900.0), px(80.0)));
+            test.frame();
+            assert_eq!(title(), "路线图");
+            test.undo(TEXT_DOC);
+            assert_eq!(title(), "项目 🧭");
+        }
+    }
+
+    #[test]
+    fn outline_reorders_headings_with_single_undo_and_respects_read_only() {
+        for (theme, name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            state.inspector_tab = Some(DocInspectorTab::Outline);
+            let doc = state
+                .split
+                .active()
+                .active_route()
+                .doc_id()
+                .unwrap()
+                .to_owned();
+            let test = FramePanelTest::open(state, 1280);
+            let order = || {
+                let first = test.center("desktop.inspector.heading.h1-1");
+                let second = test.center("desktop.inspector.heading.h2-1");
+                first.y < second.y
+            };
+            assert!(order());
+            let first = test.center("desktop.inspector.heading.h1-1");
+            let second = test.center("desktop.inspector.heading.h2-1");
+            let destination = point(first.x, first.y - px(5.0));
+            test.evidence(&format!("before-outline-{name}"));
+            test.start_drag(second, destination);
+            test.key("escape");
+            test.end_drag(destination);
+            assert!(order());
+            test.start_drag(second, destination);
+            test.evidence(&format!("outline-drop-{name}"));
+            test.end_drag(destination);
+            assert!(!order());
+            test.evidence(&format!("after-outline-{name}"));
+            test.undo(&doc);
+            assert!(order());
+            test.inspect(|shell, _, cx| {
+                shell.state.store.sqlite_backing =
+                    Some(crate::sqlite_loader::SqliteLazyBacking::new(
+                        "readonly-outline.affine",
+                        "ws-readonly-outline",
+                        0,
+                    ));
+                cx.notify();
+            });
+            test.frame();
+            test.start_drag(second, destination);
+            test.end_drag(destination);
+            assert!(order());
+        }
+    }
+
     #[test]
     fn frame_panel_only_previews_select_and_fit_and_blank_clicks_clear_selection() {
         let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");

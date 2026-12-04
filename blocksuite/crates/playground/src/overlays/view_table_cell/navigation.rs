@@ -36,6 +36,9 @@ impl PlaygroundView {
             }
             return false;
         }
+        if self.table_cell_rich_key(e, window, cx).is_some() {
+            return true;
+        }
         if m.shift
             && !cmd
             && !m.alt

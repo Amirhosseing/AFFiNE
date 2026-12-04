@@ -5,6 +5,7 @@ mod axis_drag;
 mod navigation;
 mod paint;
 mod pointer;
+mod rich_edit;
 mod structure;
 mod toolbar;
 mod toolbar_popovers;

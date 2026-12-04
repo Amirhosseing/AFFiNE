@@ -272,3 +272,115 @@ fn short_desktop_table_axis_menus_scroll_to_delete() {
         );
     }
 }
+
+#[test]
+fn table_cell_formats_and_wraps_selection_in_single_undo_steps() {
+    use ui::{EntityInputHandler, KeyDownEvent, Keystroke, Modifiers, PlatformInput};
+    use y_octo::{Any, TextDeltaOp};
+
+    for (theme, name) in [
+        (PlaygroundTheme::Light, "light"),
+        (PlaygroundTheme::Dark, "dark"),
+    ] {
+        let session = open_table(
+            1280,
+            800,
+            PlaygroundOptions {
+                theme,
+                ..Default::default()
+            },
+        );
+        let (x, y) = cell_point(&session, 0, 60.0, 18.0);
+        session.press(x, y, 3);
+        session.release(x, y);
+        let text = || {
+            table_data(&session).cells[&("row-0".into(), "col-0".into())]
+                .text
+                .clone()
+        };
+        let has_mark = |mark| {
+            text().delta.iter().any(|op| matches!(
+            op,
+            TextDeltaOp::Insert { format: Some(attrs), .. } if attrs.get(mark) == Some(&Any::True)
+        ))
+        };
+        save_evidence(&session, &format!("before-table-{name}.png"));
+        for (key, shift, mark) in [
+            ("b", false, "bold"),
+            ("i", false, "italic"),
+            ("u", false, "underline"),
+            ("s", true, "strike"),
+            ("e", false, "code"),
+        ] {
+            let shortcut = || {
+                session
+                    .headless
+                    .dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke {
+                            key: key.into(),
+                            modifiers: Modifiers {
+                                platform: true,
+                                control: true,
+                                shift,
+                                ..Default::default()
+                            },
+                            key_char: None,
+                        },
+                        is_held: false,
+                        prefer_character_input: false,
+                    }));
+                session.settle();
+            };
+            shortcut();
+            assert!(has_mark(mark), "{mark}");
+            shortcut();
+            assert!(!has_mark(mark), "{mark} toggles off");
+            session.undo();
+            assert!(has_mark(mark), "{mark} returns in one undo");
+        }
+        session.settle();
+        save_evidence(&session, &format!("after-table-{name}.png"));
+        for (open, close) in [
+            ("(", ")"),
+            ("[", "]"),
+            ("{", "}"),
+            ("\"", "\""),
+            ("'", "'"),
+            ("`", "`"),
+        ] {
+            session.view(|view, _| view.table_cell.as_mut().unwrap().input.select_all());
+            session.key(open);
+            assert_eq!(text().plain, format!("{open}Item{close}"));
+            assert_eq!(
+                session.view(|view, _| view.active_table_cell().unwrap().input.selection.clone()),
+                1..5
+            );
+            assert!(has_mark("bold"));
+            assert!(has_mark("code"));
+            session.undo();
+            assert_eq!(text().plain, "Item");
+        }
+
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |view, window, cx| {
+                    view.table_cell.as_mut().unwrap().input.select_all();
+                    view.replace_and_mark_text_in_range(None, "[", Some(1..1), window, cx);
+                })
+                .unwrap();
+        });
+        session.key("[");
+        assert_eq!(text().plain, "Item", "preedit must not write a pair");
+        session.key("escape");
+        session.view(|view, _| view.table_cell.as_mut().unwrap().input.select(4..4));
+        session.type_text("[[");
+        assert_eq!(text().plain, "Item@");
+        assert!(
+            session
+                .settle()
+                .elements
+                .contains_key("overlay.linked_doc_menu")
+        );
+    }
+}

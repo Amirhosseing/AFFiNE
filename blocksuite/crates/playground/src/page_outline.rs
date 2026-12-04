@@ -1,6 +1,6 @@
 //! Reading position of the Page outline: the heading that the outline marks as active.
 
-use blocksuite_playground_doc::schema::ParagraphType;
+use blocksuite_playground_doc::{read::BlockContent, schema::ParagraphType};
 
 use crate::{PlaygroundMode, PlaygroundView, block_flow::FlowKind};
 
@@ -16,21 +16,91 @@ pub(crate) struct OutlinePin {
     scroll_y: Option<f32>,
 }
 
-fn is_heading(kind: &FlowKind) -> bool {
+fn is_heading_type(kind: ParagraphType) -> bool {
     matches!(
         kind,
-        FlowKind::Paragraph(
-            ParagraphType::H1
-                | ParagraphType::H2
-                | ParagraphType::H3
-                | ParagraphType::H4
-                | ParagraphType::H5
-                | ParagraphType::H6
-        )
+        ParagraphType::H1
+            | ParagraphType::H2
+            | ParagraphType::H3
+            | ParagraphType::H4
+            | ParagraphType::H5
+            | ParagraphType::H6
     )
 }
 
+fn is_heading(kind: &FlowKind) -> bool {
+    matches!(kind, FlowKind::Paragraph(kind) if is_heading_type(*kind))
+}
+
 impl PlaygroundView {
+    /// Move a Page outline heading and its children to the target heading's sibling list.
+    pub fn move_outline_heading(
+        &mut self,
+        source: &str,
+        target: &str,
+        after: bool,
+        cx: &mut ui::Context<Self>,
+    ) {
+        if source == target || self.page_readonly() || self.mode != PlaygroundMode::Page {
+            return;
+        }
+        let Some(root) = self.page_snapshot().and_then(|page| page.root.as_ref()) else {
+            return;
+        };
+        let heading_location = |id: &str| {
+            root.children
+                .iter()
+                .filter(|node| node.is_page_visible_note())
+                .flat_map(|note| note.walk())
+                .find_map(|parent| {
+                    parent
+                        .children
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, child)| {
+                            (child.id == id
+                                && matches!(child.content, BlockContent::Paragraph { kind, .. }
+                                if is_heading_type(kind)))
+                            .then_some((parent, index, child))
+                        })
+                })
+        };
+        let Some((old_parent, source_index, heading)) = heading_location(source) else {
+            return;
+        };
+        let Some((parent, target_index, _)) = heading_location(target) else {
+            return;
+        };
+        if heading.walk().any(|node| node.id == parent.id) {
+            return;
+        }
+        let mut index = target_index + usize::from(after);
+        if old_parent.id == parent.id {
+            index -= usize::from(source_index < index);
+            if index == source_index {
+                return;
+            }
+        }
+        let (old_parent, parent) = (old_parent.id.clone(), parent.id.clone());
+        let now = self.now_ms(cx) as u64;
+        let commit = self
+            .page_mut()
+            .and_then(|page| page.reparent_block(source, &old_parent, &parent, index as u64, now));
+        match commit {
+            Ok(Some(commit)) => {
+                if let Some(id) = self.page_id.clone() {
+                    self.send_page_update(&id, commit.update);
+                }
+                self.capture_reading_anchor();
+                self.refresh_document();
+                self.resolve_remote_selection(cx);
+                cx.notify();
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("outline move: {error}"),
+        }
+    }
+
     /// Scroll the page to an outline entry: the title (`None`) to the top, a heading to
     /// 24 px below the top edge. The entry stays active until the page scrolls again.
     pub fn reveal_outline_heading(&mut self, heading: Option<String>, cx: &mut ui::Context<Self>) {

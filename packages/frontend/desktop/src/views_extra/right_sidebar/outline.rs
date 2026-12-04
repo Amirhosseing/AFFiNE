@@ -7,7 +7,7 @@ use ui::{
 };
 use ui_kit::{VirtualList, VirtualWindow};
 
-use super::section_title;
+use super::{ReorderList, section_title};
 use crate::{DesktopPalette, doc_store::OutlineHeading, workbench::DesktopShellView};
 
 const EMPTY_OUTLINE_MESSAGE: &str = "Use headings to create a table of contents.";
@@ -124,6 +124,26 @@ impl RenderOnce for OutlinePanel {
             }
         };
 
+        let pane = self.shell.read(app).state.split.active();
+        let pane_id = pane.id;
+        let tab_id = pane.active_tab().id;
+        let editor = self.shell.read(app).editor_host().pane_entity(pane_id);
+        let writable = editor.as_ref().is_some_and(|editor| {
+            let view = editor.read(app);
+            view.active_doc_id() == Some(self.doc.as_str())
+                && view.mode() == playground::PlaygroundMode::Page
+                && !view.page_readonly()
+        }) && !self.shell.read(app).state.store.is_readonly_sqlite();
+        let reorder = window.use_keyed_state(
+            ElementId::NamedInteger(
+                SharedString::new_static("inspector-outline-reorder"),
+                ui::hash(&(&self.workspace, &self.doc, pane_id, tab_id)),
+            ),
+            app,
+            |_, cx| ReorderList::new(cx),
+        );
+        let reorder = reorder.read(app).clone();
+
         let count = rows.len();
         let headings_height = if count == 0 {
             0.0
@@ -210,6 +230,10 @@ impl RenderOnce for OutlinePanel {
                 let doc_id = Rc::clone(&doc_id);
                 let workspace_id = Rc::clone(&workspace_id);
                 let block_id = h.block_id.clone();
+                let reorder_target = block_id.clone();
+                let reorder_doc = doc_id.clone();
+                let reorder_workspace = workspace_id.clone();
+                let reorder_shell = shell.clone();
                 let indent = (h.level.saturating_sub(1) as f32) * 12.0;
                 let mut row = div()
                     .id(ElementId::NamedInteger(
@@ -262,6 +286,28 @@ impl RenderOnce for OutlinePanel {
                         });
                     })
                     .child(h.text.clone());
+                if writable {
+                    let id = reorder_target.clone();
+                    row = reorder.row(row, &id, palette.accent, move |source, after, _, app| {
+                        let shell = reorder_shell.read(app);
+                        let pane = shell.state.split.active();
+                        if pane.id != pane_id
+                            || pane.active_tab().id != tab_id
+                            || pane.active_route().doc_id() != Some(reorder_doc.as_ref())
+                            || shell.state.store.active_workspace().id != reorder_workspace.as_ref()
+                            || shell.state.store.is_readonly_sqlite()
+                        {
+                            return;
+                        }
+                        if let Some(editor) = shell.editor_host().pane_entity(pane_id)
+                            && editor.read(app).active_doc_id() == Some(reorder_doc.as_ref())
+                        {
+                            editor.update(app, |view, cx| {
+                                view.move_outline_heading(source, &reorder_target, after, cx);
+                            });
+                        }
+                    });
+                }
                 if index + 1 < count {
                     row = row.mb(px(HEADING_ROW_GAP));
                 }
@@ -299,7 +345,7 @@ impl RenderOnce for OutlinePanel {
             )
             .absolute()
             .inset_0();
-            body = body.child(items.child(measure_top));
+            body = body.child(reorder.container(items.child(measure_top)));
         }
 
         let measured_limit = Rc::new(Cell::new(0.0_f32));
