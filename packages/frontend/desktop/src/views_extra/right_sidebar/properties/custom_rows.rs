@@ -12,7 +12,7 @@ use ui_tokens::icons::{self, IconDef};
 use crate::DesktopFlexExt;
 
 use super::{
-    Properties, PropertyFocusStop, button,
+    Properties, PropertyFocusStop,
     property_input::{Commit, PropertyInput},
     row_order::{Builtin, OrderedRow, RenderedRow},
 };
@@ -24,11 +24,23 @@ const KINDS: [(&str, &str, IconDef); 4] = [
     ("date", "Date", icons::DATE_TIME),
 ];
 
-const VISIBILITY: [(&str, &str); 3] = [
-    ("always-show", "Always show"),
-    ("hide-when-empty", "Hide when empty"),
-    ("always-hide", "Always hide"),
+const VISIBILITY: [(&str, &str, IconDef); 3] = [
+    ("always-show", "Always show", icons::VIEW),
+    ("hide-when-empty", "Hide when empty", icons::INVISIBLE),
+    ("always-hide", "Always hide", icons::INVISIBLE),
 ];
+
+pub(super) fn builtin_icon(id: &str) -> IconDef {
+    match id {
+        "tags" => icons::TAG,
+        "docPrimaryMode" => icons::FILE,
+        "journal" => icons::TODAY,
+        "createdAt" => icons::HISTORY,
+        "updatedAt" => icons::DATE_TIME,
+        "pageWidth" => icons::PAGE_WIDTH,
+        _ => icons::TEXT,
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum Menu {
@@ -275,9 +287,16 @@ impl Panel<'_> {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .min_h(px(super::ROW_HEIGHT))
                 .p(px(super::CELL_PADDING))
-                .child(icon(row.icon, palette.text_muted))
-                .child(row.label.to_owned())
+                .child(icon(row.icon, super::icon_secondary(palette)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(row.label.to_owned()),
+                )
         };
         let name = name.text_color(palette.text_muted);
         let mut value = div().flex().items_start().min_w_0();
@@ -496,7 +515,7 @@ impl Panel<'_> {
         for row in rows.iter().copied().filter(|row| row.hidden()) {
             let (id, label, icon) = match row {
                 OrderedRow::Custom(row) => (row.info.id.as_str(), row.label, row.icon),
-                OrderedRow::Builtin(row) => (row.id, row.label, icons::INVISIBLE),
+                OrderedRow::Builtin(row) => (row.id, row.label, builtin_icon(row.id)),
             };
             let (button, stop) = self.control(&format!("show.{id}"), label, Some(icon));
             let controls = self.controls.clone();
@@ -525,14 +544,20 @@ impl Panel<'_> {
             .child(field)
             .child(self.menu_label(&format!("Type  {}", row.kind)))
             .child(self.menu_label("Visibility"));
-        for (mode, label) in VISIBILITY {
+        for (mode, label, glyph) in VISIBILITY {
             let selected = row.info.show.as_deref().unwrap_or("always-show") == mode;
-            let glyph = if selected {
-                icons::DONE
+            let color = if selected {
+                self.properties.palette.accent
             } else {
-                icons::INVISIBLE
+                super::icon_secondary(self.properties.palette)
             };
-            let (button, stop) = self.control(&format!("visibility.{mode}"), label, Some(glyph));
+            let (button, stop) =
+                self.control_with_icon(&format!("visibility.{mode}"), label, Some((glyph, color)));
+            let button = if selected {
+                button.child(div().flex_1()).child(icon(icons::DONE, color))
+            } else {
+                button
+            };
             let controls = self.controls.clone();
             let edit = self.edit(&row.info.id);
             menu = menu.child(activate(button, stop, move |window, app| {
@@ -668,6 +693,16 @@ impl Panel<'_> {
         label: &str,
         glyph: Option<IconDef>,
     ) -> (Stateful<Div>, PropertyFocusStop) {
+        let color = super::icon_secondary(self.properties.palette);
+        self.control_with_icon(id, label, glyph.map(|glyph| (glyph, color)))
+    }
+
+    fn control_with_icon(
+        &mut self,
+        id: &str,
+        label: &str,
+        glyph: Option<(IconDef, ui::Hsla)>,
+    ) -> (Stateful<Div>, PropertyFocusStop) {
         let focus = self
             .window
             .use_keyed_state(self.properties.custom_key(id), self.app, |_, cx| {
@@ -679,7 +714,19 @@ impl Panel<'_> {
         let focused = focus.handle.is_focused(self.window);
         let palette = self.properties.palette;
         let snapshot = ui::snap_id!("{}.custom.{id}", self.properties.location.snapshot_prefix());
-        let mut control = button(self.properties.custom_key(id), "", palette, true)
+        let mut control = div()
+            .id(self.properties.custom_key(id))
+            .flex()
+            .flex_shrink(0.0)
+            .items_center()
+            .min_h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .text_size(px(13.0))
+            .text_color(palette.text_primary)
+            .tab_stop(true)
+            .cursor_pointer()
+            .hover(move |style| style.bg(palette.hover_color))
             .snapshot(snapshot, None)
             .snapshot_focused(focused)
             .track_focus(&focus.handle)
@@ -692,8 +739,8 @@ impl Panel<'_> {
             })
             .gap(px(6.0))
             .child(focus.measure())
-            .children(glyph.map(|glyph| icon(glyph, palette.text_muted)))
-            .child(div().truncate().child(label.to_owned()));
+            .children(glyph.map(|(glyph, color)| icon(glyph, color)))
+            .children((!label.is_empty()).then(|| div().truncate().child(label.to_owned())));
         control.style().justify_content = Some(ui::JustifyContent::FlexStart);
         (control, focus)
     }

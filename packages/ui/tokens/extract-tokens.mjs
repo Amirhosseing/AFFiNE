@@ -131,6 +131,9 @@ const CORE_ICONS = [
   // Document properties
   ['NUMBER', 'NumberIcon'],
   ['DATE_TIME', 'DateTimeIcon'],
+  ['FILE', 'FileIcon'],
+  ['HISTORY', 'HistoryIcon'],
+  ['VIEW', 'ViewIcon'],
 ];
 
 /**
@@ -1135,6 +1138,9 @@ mod tests {
         assert_eq!(icon_by_name("PresentationIcon"), Some(&PRESENTATION));
         assert_eq!(icon_by_name("NumberIcon"), Some(&NUMBER));
         assert_eq!(icon_by_name("DateTimeIcon"), Some(&DATE_TIME));
+        assert_eq!(icon_by_name("FileIcon"), Some(&FILE));
+        assert_eq!(icon_by_name("HistoryIcon"), Some(&HISTORY));
+        assert_eq!(icon_by_name("ViewIcon"), Some(&VIEW));
     }
 
     #[test]

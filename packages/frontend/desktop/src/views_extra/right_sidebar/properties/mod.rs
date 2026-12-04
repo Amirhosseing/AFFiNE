@@ -457,7 +457,7 @@ impl RenderOnce for Properties {
                 _ => continue,
             };
             properties = properties.child(
-                property(builtin.label, value, palette)
+                property(custom_rows::builtin_icon(id), builtin.label, value, palette)
                     .snapshot(ui::snap_id!("{prefix}.builtin.{id}"), parent_snapshot),
             );
             if id == "tags" {
@@ -754,13 +754,32 @@ fn property_row(name: Div, value: Div) -> Div {
         .child(value.flex_1())
 }
 
-fn property(label: &str, value: Div, palette: DesktopPalette) -> Div {
+pub(super) fn icon_secondary(palette: DesktopPalette) -> ui::Hsla {
+    let mode = if palette.bg_canvas.l < 0.5 {
+        ui_tokens::ThemeMode::Dark
+    } else {
+        ui_tokens::ThemeMode::Light
+    };
+    let tokens = crate::theme_tokens_for(mode);
+    crate::theme_color(tokens, "--affine-v2-icon-secondary", tokens.text_secondary)
+}
+
+fn property(
+    glyph: ui_tokens::icons::IconDef,
+    label: &str,
+    value: Div,
+    palette: DesktopPalette,
+) -> Div {
     property_row(
         div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_h(px(ROW_HEIGHT))
             .p(px(CELL_PADDING))
-            .whitespace_nowrap()
             .text_color(palette.text_muted)
-            .child(label.to_owned()),
+            .child(custom_rows::icon(glyph, icon_secondary(palette)))
+            .child(div().flex_1().min_w_0().truncate().child(label.to_owned())),
         value.p(px(CELL_PADDING)).text_color(palette.text_primary),
     )
 }
