@@ -657,6 +657,7 @@ mod tests {
         }
         store.reindex_all();
         let mut qs = QuickSearchState::default();
+        qs.enter_tag_filter_mode();
         qs.set_query("#Old name");
         assert!(qs.items(&store).iter().any(|item| matches!(item,
             QuickSearchItem::Doc { summary, .. } if summary == "#Old name"

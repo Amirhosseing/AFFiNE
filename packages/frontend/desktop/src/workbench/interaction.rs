@@ -195,6 +195,10 @@ impl DesktopShellView {
                 self.save_preferences(before);
                 false
             }
+            QuickCommandId::FilterDocsByTag => {
+                self.enter_tag_filter_mode(window, cx);
+                return;
+            }
             QuickCommandId::SetPageWidth(width) => {
                 if let Some(doc_id) = self.state.split.active().active_route().doc_id() {
                     let doc_id = doc_id.to_owned();

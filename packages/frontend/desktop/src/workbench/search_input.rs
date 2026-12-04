@@ -132,6 +132,27 @@ impl DesktopShellView {
         cx.notify();
     }
 
+    pub(crate) fn enter_tag_filter_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.quick_search.enter_tag_filter_mode();
+        self.reset_search_input_field(window, cx);
+    }
+
+    pub(crate) fn exit_tag_filter_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.quick_search.exit_tag_filter_mode();
+        self.reset_search_input_field(window, cx);
+    }
+
+    fn reset_search_input_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = !self.search_input.display_text().is_empty() || self.search_input.composing();
+        self.search_input = Utf16ImeBuffer::new(String::new(), false);
+        window.focus(&self.quick_search_focus, cx);
+        if changed {
+            window.notify_text_input_changed(&self.quick_search_focus);
+        }
+        window.notify_text_selection_changed(&self.quick_search_focus);
+        cx.notify();
+    }
+
     pub(super) fn handle_search_key(
         &mut self,
         event: &KeyDownEvent,
@@ -145,6 +166,8 @@ impl DesktopShellView {
             if self.search_input.composing() {
                 self.search_input.cancel_preedit();
                 self.search_input_changed(window, cx);
+            } else if self.state.quick_search.tag_filter_mode {
+                self.exit_tag_filter_mode(window, cx);
             } else {
                 self.dismiss_modal(window, cx);
             }
@@ -156,6 +179,15 @@ impl DesktopShellView {
         }
         if self.search_input.composing() {
             return refocus;
+        }
+        if key == "backspace"
+            && !command
+            && !modifiers.alt
+            && self.state.quick_search.tag_filter_mode
+            && self.state.quick_search.query.is_empty()
+        {
+            self.exit_tag_filter_mode(window, cx);
+            return true;
         }
 
         match key {
@@ -851,32 +883,37 @@ mod tests {
     fn quick_search_group_rows_navigate_by_id_and_focus_the_destination_pane() {
         use crate::DesktopRoute;
 
-        for (query, row, key, route) in [
+        for (tag_mode, query, row, key, route) in [
             (
+                true,
                 "#diagrams",
                 "desktop.qs.tag.architecture",
                 Some("enter"),
                 DesktopRoute::Tag("architecture".into()),
             ),
             (
+                true,
                 "#diagrams",
                 "desktop.qs.tag.architecture",
                 Some("shift-enter"),
                 DesktopRoute::Tag("architecture".into()),
             ),
             (
+                false,
                 "Rust Native Core",
                 "desktop.qs.collection.col-rust-core",
                 Some("ctrl-enter"),
                 DesktopRoute::Collection("col-rust-core".into()),
             ),
             (
+                false,
                 "Rust Native Core",
                 "desktop.qs.collection.col-rust-core",
                 Some("alt-enter"),
                 DesktopRoute::Collection("col-rust-core".into()),
             ),
             (
+                false,
                 "Rust Native Core",
                 "desktop.qs.collection.col-rust-core",
                 None,
@@ -887,6 +924,9 @@ mod tests {
             app.shell(|shell, window, cx| {
                 assert!(shell.state.store.rename_tag("architecture", "Diagrams"));
                 shell.open_search(window, cx);
+                if tag_mode {
+                    shell.enter_tag_filter_mode(window, cx);
+                }
             });
             app.frame();
             app.input(|input| input.replace_text_in_range(None, query));
@@ -975,7 +1015,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        assert_eq!(row_ids.len(), 11);
+        assert_eq!(row_ids.len(), 12);
         for (index, id) in row_ids
             .iter()
             .enumerate()
@@ -1092,5 +1132,151 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn quick_search_literal_hash_and_tag_filter_submode_round_trip() {
+        use crate::{DesktopRoute, quick_search::QuickCommandId};
+        use affine_store::directory::DocMode;
+
+        let app = TestShell::new(1280, 800);
+        let (issue_id, issue_summary) = app.shell(|shell, _, _| {
+            assert!(shell.state.store.rename_tag("architecture", "Diagrams"));
+            let id =
+                shell
+                    .state
+                    .store
+                    .create_doc("Issue #123", DocMode::Page, None, 1_764_320_000_000);
+            let summary = shell
+                .state
+                .store
+                .get_doc(&id)
+                .expect("issue doc")
+                .meta
+                .summary
+                .clone();
+            (id, summary)
+        });
+        app.click("desktop.sidebar.quick_search");
+
+        // Typing `#123` in main mode searches literally without tag hijacking.
+        app.input(|input| input.replace_text_in_range(None, "#123"));
+        app.shell(|shell, window, _| {
+            let items = shell.state.quick_search.items(&shell.state.store);
+            assert!(!shell.state.quick_search.tag_filter_mode);
+            assert_eq!(
+                items.first(),
+                Some(&QuickSearchItem::Doc {
+                    doc_id: issue_id.clone(),
+                    title: "Issue #123".into(),
+                    summary: issue_summary.clone(),
+                    is_edgeless: false,
+                    recent: false,
+                })
+            );
+            assert!(
+                !window
+                    .frame_snapshot()
+                    .elements
+                    .contains_key("desktop.qs.tag_pill")
+            );
+        });
+        app.key("enter");
+        app.shell(|shell, _, _| {
+            assert!(!shell.state.quick_search.open);
+            assert_eq!(
+                shell.state.split.active().active_route(),
+                &DesktopRoute::Doc(issue_id.clone())
+            );
+        });
+
+        // Activate `Filter docs by tag` via Enter and click, then exit via Backspace / Escape / pill.
+        for exit_method in ["backspace", "escape-empty", "escape-query", "pill"] {
+            app.click("desktop.sidebar.quick_search");
+            app.input(|input| input.replace_text_in_range(None, "filter docs"));
+            let cmd_row = app.shell(|shell, _, _| {
+                let items = shell
+                    .state
+                    .quick_search
+                    .items_with_split(&shell.state.store, &shell.state.split);
+                let index = items
+                    .iter()
+                    .position(|item| {
+                        *item == QuickSearchItem::Command(QuickCommandId::FilterDocsByTag)
+                    })
+                    .expect("FilterDocsByTag command");
+                format!("desktop.qs.cmd.{index}")
+            });
+            if exit_method == "pill" {
+                app.click(&cmd_row);
+            } else {
+                app.key("enter");
+            }
+            app.shell(|shell, window, _| {
+                assert!(shell.state.quick_search.open);
+                assert!(shell.state.quick_search.tag_filter_mode);
+                assert!(shell.state.quick_search.query.is_empty());
+                assert!(shell.search_input.display_text().is_empty());
+                assert!(shell.quick_search_focus.is_focused(window));
+                assert!(
+                    window
+                        .frame_snapshot()
+                        .elements
+                        .contains_key("desktop.qs.tag_pill")
+                );
+            });
+
+            // Non-empty Backspace only edits the query and stays in tag filter mode.
+            app.input(|input| input.replace_text_in_range(None, "diag"));
+            app.key("backspace");
+            app.shell(|shell, _, _| {
+                assert!(shell.state.quick_search.tag_filter_mode);
+                assert_eq!(shell.state.quick_search.query, "dia");
+            });
+
+            match exit_method {
+                "backspace" => {
+                    app.input(|input| input.replace_text_in_range(Some(0..3), ""));
+                    app.key("backspace");
+                }
+                "escape-empty" => {
+                    app.input(|input| input.replace_text_in_range(Some(0..3), ""));
+                    app.key("escape");
+                }
+                "escape-query" => {
+                    app.key("escape");
+                }
+                "pill" => {
+                    app.click("desktop.qs.tag_pill");
+                }
+                _ => unreachable!(),
+            }
+            app.shell(|shell, window, _| {
+                assert!(shell.state.quick_search.open);
+                assert!(!shell.state.quick_search.tag_filter_mode);
+                assert!(shell.state.quick_search.query.is_empty());
+                assert!(shell.search_input.display_text().is_empty());
+                assert!(shell.quick_search_focus.is_focused(window));
+                assert!(
+                    !window
+                        .frame_snapshot()
+                        .elements
+                        .contains_key("desktop.qs.tag_pill")
+                );
+            });
+            app.key("escape");
+            app.shell(|shell, _, _| assert!(!shell.state.quick_search.open));
+        }
+
+        // Backdrop click closes the entire modal even while in tag filter mode.
+        app.click("desktop.sidebar.quick_search");
+        app.shell(|shell, window, cx| shell.enter_tag_filter_mode(window, cx));
+        app.frame();
+        app.window.simulate_click(point(px(8.0), px(80.0)));
+        app.frame();
+        app.shell(|shell, _, _| {
+            assert!(!shell.state.quick_search.open);
+            assert!(!shell.state.quick_search.tag_filter_mode);
+        });
     }
 }

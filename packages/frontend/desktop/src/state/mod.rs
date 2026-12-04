@@ -708,12 +708,8 @@ impl DesktopAppState {
 
     pub fn execute_quick_command(&mut self, cmd: QuickCommandId) {
         match cmd {
-            QuickCommandId::NewPage => {
-                self.create_new_doc(DocMode::Page);
-            }
-            QuickCommandId::NewEdgeless => {
-                self.create_new_doc(DocMode::Edgeless);
-            }
+            QuickCommandId::NewPage => drop(self.create_new_doc(DocMode::Page)),
+            QuickCommandId::NewEdgeless => drop(self.create_new_doc(DocMode::Edgeless)),
             QuickCommandId::SetPageWidth(width) => {
                 if let Some(doc_id) = self.split.active().active_route().doc_id() {
                     let doc_id = doc_id.to_owned();
@@ -721,9 +717,8 @@ impl DesktopAppState {
                 }
             }
             QuickCommandId::ColorMode(mode) => self.set_theme_preference(mode),
-            QuickCommandId::OpenTodayJournal => {
-                self.open_today_journal();
-            }
+            QuickCommandId::FilterDocsByTag => self.quick_search.enter_tag_filter_mode(),
+            QuickCommandId::OpenTodayJournal => drop(self.open_today_journal()),
             QuickCommandId::ToggleSidebar => self.sidebar.toggle_open(),
         }
     }
@@ -737,6 +732,13 @@ impl DesktopAppState {
         let Some(item) = items.get(self.quick_search.selected_index).cloned() else {
             return false;
         };
+        if let QuickSearchItem::Command(cmd) = item {
+            if cmd != QuickCommandId::FilterDocsByTag {
+                self.quick_search.close();
+            }
+            self.execute_quick_command(cmd);
+            return true;
+        }
         self.quick_search.close();
         match item {
             QuickSearchItem::Doc { doc_id, .. } => {
@@ -746,7 +748,6 @@ impl DesktopAppState {
                     self.open_doc_in_active_pane(&doc_id);
                 }
             }
-            QuickSearchItem::Command(cmd) => self.execute_quick_command(cmd),
             group => self.open_search_group(group, open_in_split),
         }
         true

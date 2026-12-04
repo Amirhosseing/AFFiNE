@@ -76,7 +76,11 @@ impl RenderOnce for QuickSearchModal {
         let vp_h = f32::from(viewport.height);
         let compact = vp_w < 640.0;
         let query = qs.query.trim();
-        let needle = query.strip_prefix('#').unwrap_or(query).trim();
+        let needle = if qs.tag_filter_mode {
+            query.strip_prefix('#').unwrap_or(query).trim()
+        } else {
+            query
+        };
         let ends = row_ends(&items);
         let content_height = ends.last().copied().unwrap_or(RESULT_ROW);
         let height = list_height(&ends, content_height, vp_w, vp_h, self.height);
@@ -291,8 +295,10 @@ impl RenderOnce for QuickSearchModal {
         }
 
         let input_shell = self.shell.clone();
+        let pill_shell = self.shell.clone();
         let focus = self.focus;
         let empty = qs.query.is_empty();
+        let tag_filter_mode = qs.tag_filter_mode;
         let input = div()
             .id("desktop.qs.input")
             .snapshot("desktop.qs.input", Some("desktop.qs.modal"))
@@ -305,11 +311,46 @@ impl RenderOnce for QuickSearchModal {
             })
             .flex()
             .items_center()
+            .gap(px(if tag_filter_mode { 8.0 } else { 0.0 }))
             .px(px(16.0))
             .h(px(INPUT_HEIGHT))
             .flex_shrink(0.0)
             .border_b_1()
             .border_color(palette.border)
+            .children(tag_filter_mode.then(|| {
+                div()
+                    .id("desktop.qs.tag_pill")
+                    .snapshot("desktop.qs.tag_pill", Some("desktop.qs.input"))
+                    .flex_shrink(0.0)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(px(4.0))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .bg(palette.bg_pill)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_height(px(20.0))
+                    .text_color(palette.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(selected_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, app| {
+                        app.stop_propagation();
+                    })
+                    .on_click(move |_, window, app| {
+                        pill_shell.update(app, |shell, cx| shell.exit_tag_filter_mode(window, cx));
+                        app.stop_propagation();
+                    })
+                    .child(
+                        svg()
+                            .data(TAG_ICON_SVG)
+                            .size(px(14.0))
+                            .flex_shrink(0.0)
+                            .text_color(palette.text_secondary),
+                    )
+                    .child("Tag")
+            }))
             .child(
                 div()
                     .relative()
@@ -325,7 +366,11 @@ impl RenderOnce for QuickSearchModal {
                             .text_ellipsis()
                             .text_size(px(18.0))
                             .line_height(px(28.0))
-                            .child("Search docs, tags, or commands…")
+                            .child(if tag_filter_mode {
+                                "Filter docs by tag..."
+                            } else {
+                                "Search docs, tags, or commands…"
+                            })
                     }))
                     .child(search_input_handler(
                         &self.input,
@@ -446,6 +491,7 @@ fn updated_time(timestamp_ms: i64) -> String {
 fn command_icon(command: QuickCommandId) -> &'static [u8] {
     match command {
         QuickCommandId::NewPage | QuickCommandId::NewEdgeless => PLUS_ICON_SVG,
+        QuickCommandId::FilterDocsByTag => TAG_ICON_SVG,
         QuickCommandId::OpenTodayJournal => JOURNAL_ICON_SVG,
         QuickCommandId::ToggleSidebar => SIDEBAR_TOGGLE_SVG,
         QuickCommandId::SetPageWidth(_) => DOC_ICON_SVG,
@@ -518,10 +564,12 @@ mod tests {
                 QuickCommandId::SetPageWidth(PageWidth::Full),
                 QuickCommandId::ColorMode(ThemePreference::System),
                 QuickCommandId::ColorMode(ThemePreference::Dark),
+                QuickCommandId::FilterDocsByTag,
                 QuickCommandId::OpenTodayJournal,
                 QuickCommandId::ToggleSidebar,
             ]
         );
+        assert_eq!(command_icon(QuickCommandId::FilterDocsByTag), TAG_ICON_SVG);
         state.execute_quick_command(QuickCommandId::SetPageWidth(PageWidth::Full));
         assert!(state.effective_page_full_width("doc-arch"));
         state.open_quick_search();
@@ -561,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn quick_search_restricts_tag_queries_and_appends_named_create_actions() {
+    fn quick_search_keeps_hash_literal_in_main_mode_and_filters_tags_in_submode() {
         let store = DesktopDocStore::seed_showcase("2026-12-02");
         let mut qs = QuickSearchState::default();
         for query in ["#architecture", "tags."] {
@@ -571,11 +619,25 @@ mod tests {
                 QuickSearchItem::Command(QuickCommandId::NewPage),
                 QuickSearchItem::Command(QuickCommandId::NewEdgeless),
             ]));
-            if query.starts_with('#') {
-                assert!(items[..items.len() - 2].iter().any(|item| {
-                    matches!(item, QuickSearchItem::Doc { summary, .. } if summary.contains(query))
-                }));
-            }
+            assert!(!items.iter().any(|item| matches!(
+                item,
+                QuickSearchItem::Doc { summary, .. } if summary.contains("#architecture")
+            )));
+        }
+
+        qs.enter_tag_filter_mode();
+        for query in ["architecture", "#architecture"] {
+            qs.set_query(query);
+            let items = qs.items(&store);
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| matches!(item, QuickSearchItem::Command(_)))
+            );
+            assert!(items.iter().any(|item| matches!(
+                item,
+                QuickSearchItem::Doc { summary, .. } if summary.contains("#architecture")
+            )));
         }
     }
 
@@ -837,12 +899,15 @@ mod tests {
             open_test_shell_with_state(scale_search_state(ThemeMode::Light));
         app.update(|cx| {
             handle
-                .update(cx, |shell, window, cx| shell.open_search(window, cx))
+                .update(cx, |shell, window, cx| {
+                    shell.open_search(window, cx);
+                    shell.enter_tag_filter_mode(window, cx);
+                })
                 .expect("desktop view");
         });
         window.request_frame();
         let mut input = window.take_input_handler().expect("search input");
-        input.replace_text_in_range(None, "#scale");
+        input.replace_text_in_range(None, "scale");
         window.set_input_handler(input);
         window.request_frame();
         app.update(|cx| {
@@ -880,7 +945,7 @@ mod tests {
         for (delta, expected_count, first_tag) in [
             (0.0, 6, Some(0)),
             (-middle, 8, Some(512)),
-            (-100_000.0, 6, None),
+            (-100_000.0, 7, None),
             (100_000.0, 6, Some(0)),
             (-middle, 8, Some(512)),
         ] {
@@ -914,7 +979,7 @@ mod tests {
                                 rows.iter()
                                     .all(|(id, _)| !id.starts_with("desktop.qs.tag."))
                             );
-                            assert!(rows.iter().any(|(id, _)| id.starts_with("desktop.qs.cmd.")));
+                            assert!(rows.iter().all(|(id, _)| id.starts_with("desktop.qs.doc.")));
                         }
                     })
                     .expect("desktop view");
@@ -971,12 +1036,15 @@ mod tests {
         ] {
             app.update(|cx| {
                 handle
-                    .update(cx, |shell, window, cx| shell.open_search(window, cx))
+                    .update(cx, |shell, window, cx| {
+                        shell.open_search(window, cx);
+                        shell.enter_tag_filter_mode(window, cx);
+                    })
                     .expect("desktop view");
             });
             window.request_frame();
             let mut input = window.take_input_handler().expect("search input");
-            input.replace_and_mark_text_in_range(None, "#scale", Some(6..6));
+            input.replace_and_mark_text_in_range(None, "scale", Some(5..5));
             window.set_input_handler(input);
             key(&window, "down");
             key(&window, "enter");
@@ -984,8 +1052,9 @@ mod tests {
                 handle
                     .update(cx, |shell, _, _| {
                         assert_eq!(shell.state.quick_search.selected_index, 0);
-                        assert_eq!(shell.state.quick_search.query, "#scale");
+                        assert_eq!(shell.state.quick_search.query, "scale");
                         assert!(shell.state.quick_search.open);
+                        assert!(shell.state.quick_search.tag_filter_mode);
                     })
                     .expect("desktop view");
             });
@@ -1170,6 +1239,73 @@ mod tests {
             image
                 .save(dir.join(format!("{phase}-qs-{tag}.png")))
                 .expect("save quick search evidence");
+        }
+    }
+
+    #[test]
+    fn quick_search_saves_tag_filter_evidence_when_requested() {
+        let Some(dir) = std::env::var_os("AFFINE_QS_TAG_EVIDENCE_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create evidence dir");
+
+        for (theme, tag) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            let (app, handle, mut window) = open_test_shell(theme);
+            let set_query = |window: &mut HeadlessWindow, text: &str| {
+                let mut input = window.take_input_handler().expect("search input");
+                input.replace_text_in_range(None, text);
+                window.set_input_handler(input);
+                window.request_frame();
+            };
+            let render = |name: &str| {
+                let image = app.update(|cx| {
+                    handle
+                        .update(cx, |_, window, _| window.render_to_image().expect("render"))
+                        .expect("desktop view")
+                });
+                image
+                    .save(dir.join(format!("{name}-{tag}.png")))
+                    .expect("save evidence image");
+            };
+
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        shell.state.store.create_doc(
+                            "Issue #123",
+                            DocMode::Page,
+                            None,
+                            1_764_320_000_000,
+                        );
+                        shell.open_search(window, cx);
+                    })
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            set_query(&mut window, "#123");
+            render("literal-hash");
+
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| shell.open_search(window, cx))
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            set_query(&mut window, "filter");
+            render("cmd-tag-filter");
+
+            app.update(|cx| {
+                handle
+                    .update(cx, |shell, window, cx| {
+                        shell.enter_tag_filter_mode(window, cx);
+                    })
+                    .expect("desktop view");
+            });
+            window.request_frame();
+            render("submode-tag-filter");
+            set_query(&mut window, "arch");
+            render("submode-tag-filter-typed");
         }
     }
 }

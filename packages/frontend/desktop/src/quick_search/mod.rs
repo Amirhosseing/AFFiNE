@@ -25,6 +25,7 @@ pub enum QuickCommandId {
     /// Set the width of the page in the active pane.
     SetPageWidth(PageWidth),
     ColorMode(ThemePreference),
+    FilterDocsByTag,
     OpenTodayJournal,
     ToggleSidebar,
 }
@@ -39,6 +40,7 @@ impl QuickCommandId {
             Self::ColorMode(ThemePreference::System) => "Change colour mode to System",
             Self::ColorMode(ThemePreference::Dark) => "Change colour mode to Dark",
             Self::ColorMode(ThemePreference::Light) => "Change colour mode to Light",
+            Self::FilterDocsByTag => "Filter docs by tag",
             Self::OpenTodayJournal => "Open Today's Journal",
             Self::ToggleSidebar => "Toggle Sidebar",
         }
@@ -70,7 +72,11 @@ impl QuickCommandId {
                 .filter(move |mode| *mode != color_mode)
                 .map(Self::ColorMode),
             )
-            .chain([Self::OpenTodayJournal, Self::ToggleSidebar])
+            .chain([
+                Self::FilterDocsByTag,
+                Self::OpenTodayJournal,
+                Self::ToggleSidebar,
+            ])
     }
 }
 
@@ -114,6 +120,7 @@ impl QuickSearchItem {
 pub struct QuickSearchState {
     pub open: bool,
     pub query: String,
+    pub tag_filter_mode: bool,
     pub selected_index: usize,
     pub scroll_y: f32,
     pub(crate) text_bounds: Option<Bounds<Pixels>>,
@@ -125,6 +132,7 @@ impl QuickSearchState {
     pub fn open(&mut self) {
         self.open = true;
         self.query.clear();
+        self.tag_filter_mode = false;
         self.text_bounds = None;
         self.selected_index = 0;
         self.scroll_y = 0.0;
@@ -133,7 +141,22 @@ impl QuickSearchState {
     pub fn close(&mut self) {
         self.open = false;
         self.query.clear();
+        self.tag_filter_mode = false;
         self.text_bounds = None;
+        self.selected_index = 0;
+        self.scroll_y = 0.0;
+    }
+
+    pub fn enter_tag_filter_mode(&mut self) {
+        self.tag_filter_mode = true;
+        self.query.clear();
+        self.selected_index = 0;
+        self.scroll_y = 0.0;
+    }
+
+    pub fn exit_tag_filter_mode(&mut self) {
+        self.tag_filter_mode = false;
+        self.query.clear();
         self.selected_index = 0;
         self.scroll_y = 0.0;
     }
@@ -167,7 +190,7 @@ impl QuickSearchState {
                     PageWidth::Full
                 }
             });
-        if !self.query.trim().is_empty() {
+        if self.tag_filter_mode || !self.query.trim().is_empty() {
             return self.items_with_recent(store, &[], page_width);
         }
 
@@ -207,7 +230,9 @@ impl QuickSearchState {
         page_width: Option<PageWidth>,
     ) -> Vec<QuickSearchItem> {
         let query = self.query.trim();
-        let tag_query = query.strip_prefix('#').map(str::trim);
+        let tag_query = self
+            .tag_filter_mode
+            .then(|| query.strip_prefix('#').unwrap_or(query).trim());
         let (collections, tags) = group_matches(store, query, tag_query);
         let (text_hits, tag_hits) = if let Some(name) = tag_query {
             (
@@ -272,11 +297,11 @@ impl QuickSearchState {
         if tag_query.is_some() {
             out.extend(tags);
             out.extend(docs);
-        } else {
-            out.extend(docs);
-            out.extend(collections);
-            out.extend(tags);
+            return out;
         }
+        out.extend(docs);
+        out.extend(collections);
+        out.extend(tags);
         let q = query.to_ascii_lowercase();
         for cmd in QuickCommandId::available(self.color_mode, page_width) {
             if !q.is_empty() && matches!(cmd, QuickCommandId::NewPage | QuickCommandId::NewEdgeless)
@@ -309,7 +334,7 @@ fn group_matches(
     query: &str,
     tag_query: Option<&str>,
 ) -> (Vec<QuickSearchItem>, Vec<QuickSearchItem>) {
-    if query.is_empty() {
+    if tag_query.is_none() && query.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
@@ -538,20 +563,43 @@ mod tests {
             ]
         );
 
-        search.set_query("#ARCH");
-        let results = search.items(&store);
+        let issue_id = store.create_doc("Issue #123", DocMode::Page, None, 1_764_320_000_000);
+        let issue_summary = store
+            .get_doc(&issue_id)
+            .expect("issue doc")
+            .meta
+            .summary
+            .clone();
+        search.set_query("#123");
+        let literal_results = search.items(&store);
         assert_eq!(
-            results.first(),
-            Some(&QuickSearchItem::Tag {
-                tag_name: "architecture".into(),
-                doc_count: 2,
+            literal_results.first(),
+            Some(&QuickSearchItem::Doc {
+                doc_id: issue_id,
+                title: "Issue #123".into(),
+                summary: issue_summary,
+                is_edgeless: false,
+                recent: false,
             })
         );
-        let mut groups: Vec<_> = results.iter().map(QuickSearchItem::group).collect();
-        groups.dedup();
-        assert_eq!(groups, ["Tags", "Docs", "Actions"]);
+
+        search.set_query("#ARCH");
+        let results = search.items(&store);
+        assert!(
+            !results
+                .iter()
+                .any(|item| matches!(item, QuickSearchItem::Tag { .. }))
+        );
 
         search.set_query("#");
+        let results = search.items(&store);
+        assert!(
+            !results
+                .iter()
+                .any(|item| matches!(item, QuickSearchItem::Tag { .. }))
+        );
+
+        search.enter_tag_filter_mode();
         let results = search.items(&store);
         let tag_count = results
             .iter()
@@ -562,6 +610,29 @@ mod tests {
             results.get(tag_count),
             Some(QuickSearchItem::Doc { .. })
         ));
+        assert!(results.iter().all(|item| matches!(
+            item,
+            QuickSearchItem::Tag { .. } | QuickSearchItem::Doc { .. }
+        )));
+
+        for query in ["ARCH", "#ARCH"] {
+            search.set_query(query);
+            let results = search.items(&store);
+            assert_eq!(
+                results.first(),
+                Some(&QuickSearchItem::Tag {
+                    tag_name: "architecture".into(),
+                    doc_count: 2,
+                })
+            );
+            let mut groups: Vec<_> = results.iter().map(QuickSearchItem::group).collect();
+            groups.dedup();
+            assert_eq!(groups, ["Tags", "Docs"]);
+        }
+
+        search.exit_tag_filter_mode();
+        assert!(!search.tag_filter_mode);
+        assert!(search.query.is_empty());
     }
 
     fn recent_titles(store: &DesktopDocStore, split: &SplitLayout) -> Vec<String> {
