@@ -1,6 +1,7 @@
 //! Desktop interactive mouse, drag, keyboard, and IME wiring between [`PlaygroundView`]
 //! and `blocksuite_editor::database` authoring controllers.
 
+mod clipboard;
 mod date_cell;
 mod dnd;
 mod dnd_grouped;
@@ -10,6 +11,7 @@ mod hover;
 mod hover_ops;
 mod inline;
 mod inline_splice;
+mod inline_target;
 mod kanban_lane_drag;
 mod keys;
 mod paint;
@@ -50,6 +52,8 @@ mod tests_row_selection_scope;
 mod tests_scalar_edgeless_calendar;
 #[cfg(test)]
 mod tests_sideways_scroll_controls;
+#[cfg(test)]
+mod tests_title_menus_and_keys;
 #[cfg(test)]
 mod tests_view_controls;
 #[cfg(test)]
@@ -155,6 +159,8 @@ impl PlaygroundView {
             let st = self.flow.database_state.state_for(&id);
             let a = &st.authoring;
             if st.more_views_open
+                || a.title_editing
+                || a.view_menu.is_some()
                 || a.column_menu.is_some()
                 || a.row_menu.is_some()
                 || a.lane_menu.is_some()
@@ -381,7 +387,9 @@ impl PlaygroundView {
                 .active_cell
                 .as_ref()
                 .is_some_and(|ed| ed.calendar_day_index.is_some());
-            if st.authoring.column_menu.is_some()
+            if st.authoring.title_editing
+                || st.authoring.view_menu.is_some()
+                || st.authoring.column_menu.is_some()
                 || st.authoring.row_menu.is_some()
                 || st.authoring.lane_menu.is_some()
                 || st.authoring.calc_menu.is_some()

@@ -16,9 +16,10 @@ pub(super) use super::render_types::DbRenderCtx;
 pub use super::render_types::{DatabaseLayoutOutput, DatabasePrim};
 use super::view_tabs::{partition_desktop_view_tabs, tab_label_for};
 use super::{
-    DatabaseHitKind, DatabaseHitTarget, DatabasePopoverAnchor, DatabaseUiState, InlineAxis,
-    MOBILE_DATABASE_READONLY_NOTICE, filter_search_and_sort_view_rows, filter_sort_bar,
-    render_calendar, render_kanban, render_table, render_table_parts, table_selection,
+    DatabaseAuthoringHit, DatabaseAuthoringHitKind, DatabaseHitKind, DatabaseHitTarget,
+    DatabasePopoverAnchor, DatabaseUiState, InlineAxis, MOBILE_DATABASE_READONLY_NOTICE,
+    filter_search_and_sort_view_rows, filter_sort_bar, render_calendar, render_kanban,
+    render_table, render_table_parts, table_selection,
 };
 
 /// Lay out an `affine:database` block with its header, view-switcher tabs, optional mobile
@@ -42,64 +43,26 @@ pub fn layout_database_block(
     let mut prims = Vec::new();
     let mut hits = Vec::new();
 
-    // Resolve active view (fallback to first view, or synthesize a default Table view).
-    let fallback_view = DatabaseView {
-        id: "default-table".to_string(),
-        name: "Table View".to_string(),
-        mode: DatabaseViewMode::Table,
-        columns: Vec::new(),
-        filter: None,
-        sort: None,
-        group_by: None,
-        group_properties: Vec::new(),
-        header: None,
-        date: None,
-        card: None,
-        ui: None,
-        extra: Default::default(),
-    };
-    let active_view = ui_state
-        .active_view_id
-        .as_deref()
-        .and_then(|id| data.views.iter().find(|v| v.id == id))
-        .or_else(|| data.views.first())
-        .unwrap_or(&fallback_view);
+    let fallback_view = super::view_tabs::default_table_view();
+    let active_view =
+        super::view_tabs::active_render_view(data, ui_state.active_view_id.as_deref())
+            .unwrap_or(&fallback_view);
 
-    // 1. Database title row (`databaseTitleRowStyles`).
-    let mut y = 8.0_f32;
-    let title_text = if data.title.plain.trim().is_empty() {
-        "Untitled Database"
-    } else {
-        data.title.plain.trim()
-    };
-    let title_style = InlineStyle::new(
-        FONT_SANS,
-        TYPOGRAPHY.font_base_px + 2.0,
-        600.0,
-        palette.text_primary,
-    );
-    let title_align = if direction.is_rtl() {
-        InlineAlign::Right
-    } else {
-        InlineAlign::Left
-    };
-    let title_layout = Rc::new(layout_inline(
-        title_text,
-        &title_style,
-        (width - 16.0).max(1.0),
-        26.0,
-        InlineBaseline::Of(&title_style),
-        title_align,
-        window,
-    ));
-    prims.push(DatabasePrim::Text {
-        x: 8.0,
-        y,
-        layout: title_layout,
-        clip: Some(FlowRect::new(8.0, y, (width - 16.0).max(1.0), 26.0)),
-    });
-    y += 32.0;
-
+    let title_rect = FlowRect::new(0.0, 8.0, width, 28.0);
+    let title_text = super::title::display_text(&data.title.plain);
+    let title_align = super::title::text_align(direction);
+    let title_editing = ui_state.authoring.title_editing && !mobile_readonly;
+    if !title_editing {
+        super::title::paint_title(
+            title_text,
+            title_rect,
+            title_align,
+            &palette,
+            window,
+            &mut prims,
+        );
+    }
+    let mut y = 40.0_f32;
     // 2. View switcher tabs (single-row horizontal scroll on Phone/Tablet with fade hint;
     //    inline + `"N More"` overflow dropdown on Desktop). Zero CRDT writeback.
     let views_to_show: Vec<&DatabaseView> = if data.views.is_empty() {
@@ -128,6 +91,7 @@ pub fn layout_database_block(
     struct MeasuredTab<'a> {
         view: &'a DatabaseView,
         is_active: bool,
+        manage: bool,
         w: f32,
         layout: Rc<InlineLayout>,
     }
@@ -168,6 +132,7 @@ pub fn layout_database_block(
             InlineAlign::Left,
             window,
         );
+        let manage = is_active && !mobile_readonly && !data.views.is_empty();
         let tab_w = (measured.content_width().ceil() + 34.0).clamp(64.0, max_tab_w);
         let text_w = (tab_w - 34.0).max(1.0);
         let layout = if measured.content_width() <= text_w + 0.25 {
@@ -178,6 +143,7 @@ pub fn layout_database_block(
         measured_tabs.push(MeasuredTab {
             view,
             is_active,
+            manage,
             w: tab_w,
             layout,
         });
@@ -208,16 +174,22 @@ pub fn layout_database_block(
                     dashed: false,
                 });
             }
+            let (inset, icon_size) = if tab.manage { (3.0, 12.0) } else { (8.0, 14.0) };
             let icon_x = if direction.is_rtl() {
-                visual_rect.right() - 22.0
+                visual_rect.right() - inset - icon_size
             } else {
-                visual_rect.x + 8.0
+                visual_rect.x + inset
             };
             let icon_visible =
-                clip_strip.is_none_or(|c| icon_x >= c.x && icon_x + 14.0 <= c.right());
+                clip_strip.is_none_or(|c| icon_x >= c.x && icon_x + icon_size <= c.right());
             if icon_visible {
                 prims.push(DatabasePrim::Icon {
-                    rect: FlowRect::new(icon_x, visual_rect.y + (tab_h - 14.0) * 0.5, 14.0, 14.0),
+                    rect: FlowRect::new(
+                        icon_x,
+                        visual_rect.y + (tab_h - icon_size) * 0.5,
+                        icon_size,
+                        icon_size,
+                    ),
                     icon: IconPaint::named(icon_for(&tab.view.mode)),
                     color: if tab.is_active {
                         palette.text_primary
@@ -226,12 +198,24 @@ pub fn layout_database_block(
                     },
                 });
             }
-            let text_x = if direction.is_rtl() {
-                visual_rect.x + 8.0
+            let text_inset = if tab.manage {
+                17.0
+            } else if direction.is_rtl() {
+                8.0
             } else {
-                visual_rect.x + 26.0
+                26.0
             };
+            let text_x = visual_rect.x + text_inset;
             let text_w = (visual_rect.w - 34.0).max(1.0);
+            if tab.manage {
+                super::view_tabs::render_more_icon(
+                    visual_rect,
+                    clip_strip,
+                    direction,
+                    palette.icon,
+                    &mut prims,
+                );
+            }
             let raw_clip = FlowRect::new(text_x, visual_rect.y, text_w, tab_h);
             let text_clip = if let Some(clip) = clip_strip {
                 let cx0 = raw_clip.x.max(clip.x);
@@ -258,6 +242,13 @@ pub fn layout_database_block(
         };
 
     let mut authoring_hits = Vec::new();
+    if !mobile_readonly {
+        authoring_hits.push(DatabaseAuthoringHit {
+            rect: title_rect,
+            kind: DatabaseAuthoringHitKind::EditDatabaseTitle,
+            scrolls_x: false,
+        });
+    }
     let mut inline_toolbar_anchor: Option<FlowRect> = None;
     let mut more_views_anchor: Option<FlowRect> = None;
     let mut wrap_toolbar_below = false;
@@ -611,7 +602,15 @@ pub fn layout_database_block(
     hits.extend(view_hits);
     authoring_hits.extend(view_auth_hits);
 
-    let popover_anchor = if ui_state.authoring.column_menu.is_some()
+    let active_tab = super::view_tabs::view_menu_trigger(
+        &hits,
+        active_view,
+        !mobile_readonly && !data.views.is_empty(),
+        &mut authoring_hits,
+    );
+    let popover_anchor = if ui_state.authoring.view_menu.is_some() {
+        active_tab
+    } else if ui_state.authoring.column_menu.is_some()
         || ui_state.authoring.row_menu.is_some()
         || ui_state.authoring.lane_menu.is_some()
         || ui_state.authoring.calc_menu.is_some()
@@ -759,7 +758,15 @@ pub fn layout_database_block(
         hits,
         authoring_hits,
         popover_anchor,
-        active_cell,
+        active_cell: if title_editing {
+            Some(super::DatabaseActiveCellLayout {
+                rect: title_rect,
+                scrolls_x: false,
+                rich_hit: None,
+            })
+        } else {
+            active_cell
+        },
         overflow_tabs,
         view_tabs_scroll_px,
         view_tabs_max_scroll_px,

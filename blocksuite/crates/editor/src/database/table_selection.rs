@@ -30,6 +30,12 @@ pub enum DatabaseNavKey {
     Right,
     Tab,
     ShiftTab,
+    ExtendUp,
+    ExtendDown,
+    ExtendLeft,
+    ExtendRight,
+    InsertBelow,
+    SelectAll,
     Enter,
     Delete,
     Escape,
@@ -85,6 +91,7 @@ impl DatabaseFlowState {
             .is_some_and(|(row, _)| !shown.contains(row))
         {
             entry.focused_cell = None;
+            entry.cell_range = None;
             entry.focused_group = None;
         }
         if before != (entry.selected_rows.len(), entry.focused_cell.is_some()) {
@@ -102,6 +109,7 @@ impl DatabaseFlowState {
         }
         entry.selected_rows.clear();
         entry.focused_cell = None;
+        entry.cell_range = None;
         entry.focused_group = None;
         self.mark_dirty(block_id);
         true
@@ -129,9 +137,12 @@ impl DatabaseFlowState {
             return;
         };
         let cell = (ed.row_id.clone(), ed.column_id.clone());
-        if is_table && entry.focused_cell.as_ref() != Some(&cell) {
+        if is_table && (entry.focused_cell.as_ref() != Some(&cell) || entry.cell_range.is_some()) {
+            entry.cell_range = None;
+            if group_key.is_some() || entry.focused_cell.as_ref() != Some(&cell) {
+                entry.focused_group = group_key.map(str::to_string);
+            }
             entry.focused_cell = Some(cell);
-            entry.focused_group = group_key.map(str::to_string);
             self.mark_dirty(block_id);
         }
     }
@@ -147,6 +158,22 @@ impl DatabaseFlowState {
 /// One shown Table row: the group it shows in (`None` when the view is not grouped) and its
 /// row id. A multi-select grouping shows one row in each group of its tags.
 pub(super) type RowSlot = (Option<String>, String);
+type CellPosition = (RowSlot, String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellRange {
+    anchor: CellPosition,
+    rows: BTreeMap<String, BTreeSet<Option<String>>>,
+    pub(super) columns: BTreeSet<String>,
+}
+
+impl CellRange {
+    pub(super) fn contains_row(&self, group: Option<&str>, row: &str) -> bool {
+        self.rows
+            .get(row)
+            .is_some_and(|groups| groups.iter().any(|key| key.as_deref() == group))
+    }
+}
 
 /// The rows that the Table view `view` shows, in display order. `rows` are the rows that its
 /// filter and search let through. A grouped view shows only the rows of each group that
@@ -302,7 +329,7 @@ pub fn delete_rows(
 }
 
 /// Shown Table row slots and columns `(id, type)` in display order.
-fn table_grid(
+pub(super) fn table_grid(
     flow_state: &DatabaseFlowState,
     block_id: &str,
     data: &DatabaseData,
@@ -315,6 +342,23 @@ fn table_grid(
         .map(|c| (c.id, c.col_type))
         .collect();
     Some((slots, cols))
+}
+
+pub(super) fn grid_position(
+    rows: &[RowSlot],
+    cols: &[(String, String)],
+    ((group, row), col): &CellPosition,
+) -> Option<(usize, usize)> {
+    let index = rows
+        .iter()
+        .position(|(g, r)| r == row && g == group)
+        .or_else(|| rows.iter().position(|(_, r)| r == row))?;
+    Some((index, cols.iter().position(|(c, _)| c == col)?))
+}
+
+pub(super) fn focused_position(ui: &super::DatabaseUiState) -> Option<CellPosition> {
+    let (row, col) = ui.focused_cell.clone()?;
+    Some(((ui.focused_group.clone(), row), col))
 }
 
 /// Handle a navigation key for the focused Table cell of `block_id`: arrows and `Tab` move the
@@ -348,6 +392,10 @@ pub fn handle_navigation_key(
                 .ui_states
                 .entry(block_id.to_string())
                 .or_default();
+            if entry.cell_range.take().is_some() {
+                flow_state.mark_dirty(block_id);
+                return Ok(done(false));
+            }
             if entry.selected_rows.is_empty() {
                 entry.focused_cell = None;
                 entry.focused_group = None;
@@ -358,18 +406,23 @@ pub fn handle_navigation_key(
             return Ok(done(false));
         }
         DatabaseNavKey::Delete => {
-            let shown = shown_table_rows(flow_state, block_id, data, page_titles, offset_at_ms);
-            let rows: Vec<String> = ui
-                .selected_rows
-                .iter()
-                .filter(|id| shown.contains(*id))
-                .cloned()
-                .collect();
-            if rows.is_empty() {
-                return Ok(done(false));
+            if ui.selected_rows.is_empty() {
+                return super::table_clipboard::clear_table_cells(
+                    page,
+                    flow_state,
+                    block_id,
+                    data,
+                    page_titles,
+                    offset_at_ms,
+                    now_ms,
+                )
+                .map(done);
             }
+            let shown = shown_table_rows(flow_state, block_id, data, page_titles, offset_at_ms);
+            let rows: Vec<String> = ui.selected_rows.intersection(&shown).cloned().collect();
             return delete_rows(page, flow_state, block_id, data, &rows, now_ms).map(done);
         }
+        DatabaseNavKey::InsertBelow if !ui.selected_rows.is_empty() => return Ok(done(false)),
         _ => {}
     }
     let Some((rows, cols)) = table_grid(flow_state, block_id, data, page_titles, offset_at_ms)
@@ -379,16 +432,20 @@ pub fn handle_navigation_key(
     if rows.is_empty() || cols.is_empty() {
         return Ok(done(false));
     }
-    // The focused slot: the row in the focused group, else the first slot of the row.
-    let position = ui.focused_cell.as_ref().and_then(|(row, col)| {
-        let in_group = rows
-            .iter()
-            .position(|(g, r)| r == row && *g == ui.focused_group);
-        Some((
-            in_group.or_else(|| rows.iter().position(|(_, r)| r == row))?,
-            cols.iter().position(|(c, _)| c == col)?,
-        ))
-    });
+    if key == DatabaseNavKey::SelectAll {
+        let entry = flow_state
+            .ui_states
+            .entry(block_id.to_string())
+            .or_default();
+        entry.selected_rows = selectable_row_ids(&rows).into_iter().collect();
+        entry.cell_range = None;
+        flow_state.mark_dirty(block_id);
+        return Ok(done(false));
+    }
+    let focused = focused_position(&ui);
+    let position = focused
+        .as_ref()
+        .and_then(|cell| grid_position(&rows, &cols, cell));
     let Some((r, c)) = position else {
         let entry = flow_state
             .ui_states
@@ -399,13 +456,25 @@ pub fn handle_navigation_key(
         flow_state.mark_dirty(block_id);
         return Ok(done(false));
     };
+    if key == DatabaseNavKey::InsertBelow {
+        return super::row_ops::handle_row_menu_action(
+            page,
+            flow_state,
+            block_id,
+            data,
+            &DatabaseAuthoringHitKind::RowMenuInsertBelow {
+                row_id: rows[r].1.clone(),
+            },
+            now_ms,
+        );
+    }
     let last_c = cols.len() - 1;
     let last_r = rows.len() - 1;
     let (next_r, next_c) = match key {
-        DatabaseNavKey::Up => (r.saturating_sub(1), c),
-        DatabaseNavKey::Down => ((r + 1).min(last_r), c),
-        DatabaseNavKey::Left => (r, c.saturating_sub(1)),
-        DatabaseNavKey::Right => (r, (c + 1).min(last_c)),
+        DatabaseNavKey::Up | DatabaseNavKey::ExtendUp => (r.saturating_sub(1), c),
+        DatabaseNavKey::Down | DatabaseNavKey::ExtendDown => ((r + 1).min(last_r), c),
+        DatabaseNavKey::Left | DatabaseNavKey::ExtendLeft => (r, c.saturating_sub(1)),
+        DatabaseNavKey::Right | DatabaseNavKey::ExtendRight => (r, (c + 1).min(last_c)),
         DatabaseNavKey::Tab if c == last_c => {
             ((r + 1).min(last_r), if r == last_r { c } else { 0 })
         }
@@ -416,11 +485,46 @@ pub fn handle_navigation_key(
         DatabaseNavKey::ShiftTab => (r, c - 1),
         _ => (r, c),
     };
+    let extending = matches!(
+        key,
+        DatabaseNavKey::ExtendUp
+            | DatabaseNavKey::ExtendDown
+            | DatabaseNavKey::ExtendLeft
+            | DatabaseNavKey::ExtendRight
+    );
+    let range = if extending {
+        let anchor = ui.cell_range.map_or_else(
+            || (rows[r].clone(), cols[c].0.clone()),
+            |range| range.anchor,
+        );
+        let (ar, ac) = grid_position(&rows, &cols, &anchor).unwrap_or((r, c));
+        let mut selected_rows = BTreeMap::<_, BTreeSet<_>>::new();
+        for (group, row) in &rows[ar.min(next_r)..=ar.max(next_r)] {
+            selected_rows
+                .entry(row.clone())
+                .or_default()
+                .insert(group.clone());
+        }
+        Some(CellRange {
+            anchor,
+            rows: selected_rows,
+            columns: cols[ac.min(next_c)..=ac.max(next_c)]
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect(),
+        })
+    } else {
+        None
+    };
     if key != DatabaseNavKey::Enter {
         let entry = flow_state
             .ui_states
             .entry(block_id.to_string())
             .or_default();
+        entry.cell_range = range;
+        if extending {
+            entry.selected_rows.clear();
+        }
         entry.focused_cell = Some((rows[next_r].1.clone(), cols[next_c].0.clone()));
         entry.focused_group = rows[next_r].0.clone();
         flow_state.mark_dirty(block_id);

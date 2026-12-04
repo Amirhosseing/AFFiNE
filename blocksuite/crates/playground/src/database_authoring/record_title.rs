@@ -232,6 +232,7 @@ impl PlaygroundView {
             .is_some_and(|st| {
                 let a = &st.authoring;
                 st.more_views_open
+                    || a.view_menu.is_some()
                     || a.column_menu.is_some()
                     || a.row_menu.is_some()
                     || a.lane_menu.is_some()

@@ -226,13 +226,13 @@ pub fn insert_column_relative(
 }
 
 fn column_menu_rows(
-    ctx: &DbRenderCtx<'_>,
+    data: &DatabaseData,
     menu: &ColumnMenuState,
 ) -> (
     bool,
     Vec<(&'static str, &'static str, DatabaseAuthoringHitKind, bool)>,
 ) {
-    let col = ctx.data.columns.iter().find(|c| c.id == menu.column_id);
+    let col = data.columns.iter().find(|c| c.id == menu.column_id);
     let is_title = col.is_some_and(|c| c.column_type == "title") || menu.column_id == "title";
     let mut rows = Vec::new();
     if !is_title {
@@ -240,6 +240,34 @@ fn column_menu_rows(
             "ToggleTypeSubmenu",
             "Type",
             DatabaseAuthoringHitKind::ColumnMenuToggleTypeSubmenu,
+            false,
+        ));
+    }
+    if col.is_some_and(|col| col.column_type == "number") {
+        rows.push((
+            "NumberFormat",
+            "Number Format",
+            DatabaseAuthoringHitKind::ColumnAction(super::ColumnAction::ToggleNumberFormat),
+            false,
+        ));
+    }
+    for (tag, label, action) in [
+        ("Filter", "Filter", super::ColumnAction::Filter),
+        (
+            "SortAsc",
+            "Sort Ascending",
+            super::ColumnAction::Sort { descending: false },
+        ),
+        (
+            "SortDesc",
+            "Sort Descending",
+            super::ColumnAction::Sort { descending: true },
+        ),
+    ] {
+        rows.push((
+            tag,
+            label,
+            DatabaseAuthoringHitKind::ColumnAction(action),
             false,
         ));
     }
@@ -285,6 +313,12 @@ fn column_menu_rows(
             false,
         ));
         rows.push((
+            "Duplicate",
+            "Duplicate",
+            DatabaseAuthoringHitKind::ColumnAction(super::ColumnAction::Duplicate),
+            false,
+        ));
+        rows.push((
             "Delete",
             "Delete column",
             DatabaseAuthoringHitKind::ColumnMenuDelete {
@@ -296,17 +330,28 @@ fn column_menu_rows(
     (is_title, rows)
 }
 
-/// Compute screen-space `(width, height)` of the column header action menu popover.
+const COLUMN_MENU_ROW_HEIGHT: f32 = 28.0;
+const COLUMN_MENU_FIXED_HEIGHT: f32 = 48.0;
+
+fn column_menu_visible_rows(height: f32) -> usize {
+    ((height - COLUMN_MENU_FIXED_HEIGHT).max(0.0) / COLUMN_MENU_ROW_HEIGHT).floor() as usize
+}
+
 pub(super) fn measure_column_menu_size(
-    ctx: &DbRenderCtx<'_>,
+    data: &DatabaseData,
     menu: &ColumnMenuState,
+    viewport_height: f32,
 ) -> (f32, f32) {
-    let (_, rows) = column_menu_rows(ctx, menu);
-    let pad = 6.0_f32;
-    let input_h = 28.0_f32;
-    let row_h = 28.0_f32;
-    let menu_h = pad * 2.0 + input_h + 8.0 + rows.len() as f32 * row_h;
-    (216.0, menu_h)
+    let (_, rows) = column_menu_rows(data, menu);
+    let available = (viewport_height - 16.0).max(1.0);
+    let visible = rows.len().min(column_menu_visible_rows(available));
+    let height = COLUMN_MENU_FIXED_HEIGHT + visible as f32 * COLUMN_MENU_ROW_HEIGHT;
+    (216.0, height.min(available))
+}
+
+pub fn column_menu_scroll_limit(data: &DatabaseData, menu: &ColumnMenuState, height: f32) -> f32 {
+    let (_, rows) = column_menu_rows(data, menu);
+    rows.len().saturating_sub(column_menu_visible_rows(height)) as f32 * COLUMN_MENU_ROW_HEIGHT
 }
 
 /// Render the column header action menu (and optional type-picker submenu) at `menu_rect` in
@@ -321,10 +366,10 @@ pub(super) fn render_column_menu_at(
 ) -> (FlowRect, Option<(FlowRect, usize)>) {
     let col = ctx.data.columns.iter().find(|c| c.id == menu.column_id);
     let current_type = col.map_or("rich-text", |c| c.column_type.as_str());
-    let (is_title, rows) = column_menu_rows(ctx, menu);
+    let (is_title, rows) = column_menu_rows(ctx.data, menu);
 
     let pad = 6.0_f32;
-    let row_h = 28.0_f32;
+    let row_h = COLUMN_MENU_ROW_HEIGHT;
     let input_h = 28.0_f32;
 
     prims.push(DatabasePrim::Quad {
@@ -386,31 +431,40 @@ pub(super) fn render_column_menu_at(
     });
 
     let mut ry = div_y + 4.0;
-    let mut type_row_y = ry;
-    for (tag, label, hit_kind, is_danger) in rows {
+    let mut submenu_y = None;
+    let visible = column_menu_visible_rows(menu_rect.h);
+    let max_skip = rows.len().saturating_sub(visible);
+    let skip = (ctx.ui_state.authoring.toolbar_scroll_y / row_h).floor() as usize;
+    for (tag, label, hit_kind, is_danger) in rows.into_iter().skip(skip.min(max_skip)).take(visible)
+    {
         let row_rect = FlowRect::new(
             menu_rect.x + pad,
             ry,
             (menu_rect.w - 2.0 * pad).max(1.0),
             row_h,
         );
-        if tag == "ToggleTypeSubmenu" {
-            type_row_y = ry;
-            if menu.type_submenu_open {
-                prims.push(DatabasePrim::Quad {
-                    rect: row_rect,
-                    fill: Some(ctx.palette.hover),
-                    border: None,
-                    radius: 4.0,
-                    dashed: false,
-                });
-            }
+        if (tag == "ToggleTypeSubmenu" && menu.type_submenu_open)
+            || (tag == "NumberFormat" && ctx.ui_state.authoring.number_format_open)
+        {
+            submenu_y = Some(ry);
+            prims.push(DatabasePrim::Quad {
+                rect: row_rect,
+                fill: Some(ctx.palette.hover),
+                border: None,
+                radius: 4.0,
+                dashed: false,
+            });
         }
         let icon = match tag {
             "ToggleTypeSubmenu" => IconPaint::named(column_icon_name(current_type)),
             "InsertLeft" | "InsertRight" => IconPaint::from_def(&ui_tokens::icons::PLUS),
             "MoveLeft" => IconPaint::from_def(&ui_tokens::icons::MOVE_LEFT),
             "MoveRight" => IconPaint::from_def(&ui_tokens::icons::MOVE_RIGHT),
+            "Duplicate" => IconPaint::from_def(&ui_tokens::icons::DUPLICATE),
+            "NumberFormat" => IconPaint::named(column_icon_name("number")),
+            "Filter" => IconPaint::named("GroupingIcon"),
+            "SortAsc" => IconPaint::named("ArrowUpBigIcon"),
+            "SortDesc" => IconPaint::named("ArrowDownBigIcon"),
             "Hide" => IconPaint::from_def(&ui_tokens::icons::INVISIBLE),
             "Delete" => IconPaint::from_def(&ui_tokens::icons::DELETE),
             _ => IconPaint::from_def(&ui_tokens::icons::SQUARE),
@@ -441,6 +495,17 @@ pub(super) fn render_column_menu_at(
             row_h,
             InlineAlign::Left,
         ));
+        if tag == "NumberFormat" {
+            prims.push(ctx.single_line_clipped(
+                "›",
+                InlineStyle::new(FONT_SANS, 14.0, 500.0, ctx.palette.text_secondary),
+                row_rect.right() - 14.0,
+                row_rect.y,
+                12.0,
+                row_h,
+                InlineAlign::Left,
+            ));
+        }
         if tag == "ToggleTypeSubmenu" {
             let type_badge = format!("{} ›", column_type_label(current_type));
             prims.push(ctx.single_line_clipped(
@@ -467,21 +532,62 @@ pub(super) fn render_column_menu_at(
     }
 
     let mut submenu_rect = None;
-    if menu.type_submenu_open && !is_title {
+    let format_open = current_type == "number" && ctx.ui_state.authoring.number_format_open;
+    if let Some(submenu_y) = submenu_y
+        && (format_open || (menu.type_submenu_open && !is_title))
+    {
         let sub_w = 164.0_f32;
-        let sub_types: Vec<(&str, &str)> = COLUMN_TYPES
-            .iter()
-            .copied()
-            .filter(|(id, _)| *id != "title")
-            .collect();
-        let sub_h = pad * 2.0 + sub_types.len() as f32 * 26.0;
-        let right_x = menu_rect.right() + 4.0;
-        let sub_x = if right_x + sub_w <= viewport.right() - 8.0 {
-            right_x
+        let items: Vec<_> = if format_open {
+            let selected = ctx
+                .data
+                .columns
+                .iter()
+                .find(|col| col.id == menu.column_id)
+                .and_then(|col| col.data.get("format"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("number");
+            super::NumberFormat::ALL
+                .into_iter()
+                .map(|(format, label, symbol)| {
+                    (
+                        label,
+                        symbol,
+                        format.wire() == selected,
+                        DatabaseAuthoringHitKind::ColumnAction(
+                            super::ColumnAction::SetNumberFormat(format),
+                        ),
+                    )
+                })
+                .collect()
         } else {
-            (menu_rect.x - sub_w - 4.0).max(viewport.x + 8.0)
+            COLUMN_TYPES
+                .iter()
+                .copied()
+                .filter(|(id, _)| *id != "title")
+                .map(|(type_id, label)| {
+                    (
+                        label,
+                        column_icon_name(type_id),
+                        type_id == current_type,
+                        DatabaseAuthoringHitKind::ColumnMenuSelectType {
+                            column_id: menu.column_id.clone(),
+                            target_type: type_id.to_string(),
+                        },
+                    )
+                })
+                .collect()
         };
-        let sub_y = (type_row_y - 2.0)
+        let sub_h = pad * 2.0 + items.len() as f32 * 26.0;
+        let right_x = menu_rect.right() + 4.0;
+        let left_x = menu_rect.x - sub_w - 4.0;
+        let (sub_x, sub_top) = if right_x + sub_w <= viewport.right() - 8.0 {
+            (right_x, submenu_y - 2.0)
+        } else if left_x >= viewport.x + 8.0 {
+            (left_x, submenu_y - 2.0)
+        } else {
+            (viewport.x + 8.0, menu_rect.bottom() - sub_h)
+        };
+        let sub_y = sub_top
             .min((viewport.bottom() - 8.0 - sub_h).max(viewport.y + 8.0))
             .max(viewport.y + 8.0);
         let sub_rect = FlowRect::new(sub_x, sub_y, sub_w, sub_h);
@@ -494,8 +600,7 @@ pub(super) fn render_column_menu_at(
             dashed: false,
         });
         let mut sy = sub_rect.y + pad;
-        for (type_id, type_label) in sub_types {
-            let active = type_id == current_type;
+        for (label, icon, active, kind) in items {
             let item_rect = FlowRect::new(sub_rect.x + pad, sy, (sub_w - 2.0 * pad).max(1.0), 26.0);
             if active {
                 prims.push(DatabasePrim::Quad {
@@ -506,17 +611,30 @@ pub(super) fn render_column_menu_at(
                     dashed: false,
                 });
             }
-            prims.push(DatabasePrim::Icon {
-                rect: FlowRect::new(item_rect.x + 6.0, item_rect.y + 6.0, 14.0, 14.0),
-                icon: IconPaint::named(column_icon_name(type_id)),
-                color: if active {
-                    ctx.palette.brand
-                } else {
-                    ctx.palette.icon
-                },
-            });
+            let ink = if active {
+                ctx.palette.brand
+            } else {
+                ctx.palette.icon
+            };
+            if format_open {
+                prims.push(ctx.single_line_clipped(
+                    icon,
+                    InlineStyle::new(FONT_SANS, 14.0, 500.0, ink),
+                    item_rect.x + 6.0,
+                    item_rect.y,
+                    16.0,
+                    26.0,
+                    InlineAlign::Left,
+                ));
+            } else {
+                prims.push(DatabasePrim::Icon {
+                    rect: FlowRect::new(item_rect.x + 6.0, item_rect.y + 6.0, 14.0, 14.0),
+                    icon: IconPaint::named(icon),
+                    color: ink,
+                });
+            }
             prims.push(ctx.single_line_clipped(
-                type_label,
+                label,
                 InlineStyle::new(
                     FONT_SANS,
                     TYPOGRAPHY.font_xs_px + 1.0,
@@ -535,10 +653,7 @@ pub(super) fn render_column_menu_at(
             ));
             hits.push(DatabaseAuthoringHit {
                 rect: item_rect,
-                kind: DatabaseAuthoringHitKind::ColumnMenuSelectType {
-                    column_id: menu.column_id.clone(),
-                    target_type: type_id.to_string(),
-                },
+                kind,
                 scrolls_x: false,
             });
             sy += 26.0;

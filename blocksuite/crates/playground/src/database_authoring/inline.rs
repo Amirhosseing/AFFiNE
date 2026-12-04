@@ -10,238 +10,17 @@ use std::{
 use blocksuite_editor::{
     block_flow::InlineLayout,
     database::{
-        ActiveToolbarPanel, ParsedCellInput, filter_op_takes_no_arg,
+        self, ActiveToolbarPanel, ParsedCellInput, filter_op_takes_no_arg,
         normalize_operator_for_column_type, parse_cell_draft,
     },
     inline_input::{AnchoredInlineInput, TextSplice},
 };
 use blocksuite_playground_doc::read::BlockContent;
-use blocksuite_playground_doc::session::PageDocSession;
 use ui::{Context, Window};
-use y_octo::{RelativePosition, SessionReadValue, TypePath, TypeTarget};
 
 use crate::{PlaygroundView, overlays::InlineTargetEnd};
 
-/// Which database text field currently owns the unified [`AnchoredInlineInput`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DatabaseInlineTarget {
-    /// Live `Y.Text` cell (`title` or `rich-text`): incremental UTF-16 splice preserving marks
-    /// and `@reference` embeds, `Shift+Enter` newline, and 0 CRDT writes on no-op.
-    LiveRichCell {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        is_title: bool,
-    },
-    /// Validated scalar cell (`number`, `date`, `progress`, `link`).
-    ScalarCell {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-        col_type: String,
-        initial: String,
-    },
-    RecordBody {
-        block_id: String,
-        row_id: String,
-        child_id: String,
-    },
-    ColumnRename {
-        block_id: String,
-        column_id: String,
-        initial: String,
-    },
-    SelectFilter {
-        block_id: String,
-        row_id: String,
-        column_id: String,
-    },
-    FilterValue {
-        block_id: String,
-    },
-    /// Title of the row shown in the open record peek, edited in its live `Y.Text` like a
-    /// `LiveRichCell` title.
-    RecordTitle {
-        block_id: String,
-        row_id: String,
-    },
-    /// Text field of a toolbar popover that writes view state only.
-    ViewField {
-        block_id: String,
-        field: ViewTextField,
-    },
-}
-
-/// Field of a [`DatabaseInlineTarget::ViewField`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ViewTextField {
-    Search,
-    GroupName,
-}
-
-impl DatabaseInlineTarget {
-    pub(crate) fn block_id(&self) -> &str {
-        match self {
-            Self::LiveRichCell { block_id, .. }
-            | Self::RecordBody { block_id, .. }
-            | Self::ScalarCell { block_id, .. }
-            | Self::ColumnRename { block_id, .. }
-            | Self::SelectFilter { block_id, .. }
-            | Self::FilterValue { block_id }
-            | Self::RecordTitle { block_id, .. }
-            | Self::ViewField { block_id, .. } => block_id,
-        }
-    }
-
-    /// The live `Y.Text` that each keystroke splices into, as `(block_id, row_id, column_id,
-    /// is_title)`.
-    pub(crate) fn live_text(&self) -> Option<(&str, &str, &str, bool)> {
-        match self {
-            Self::LiveRichCell {
-                block_id,
-                row_id,
-                column_id,
-                is_title,
-            } => Some((block_id, row_id, column_id, *is_title)),
-            Self::RecordTitle { block_id, row_id } => Some((block_id, row_id, "", true)),
-            _ => None,
-        }
-    }
-
-    pub(super) fn tracks_text(&self) -> bool {
-        matches!(self, Self::RecordBody { .. }) || self.live_text().is_some()
-    }
-
-    fn paragraph_text(&self, page: &PageDocSession) -> Option<TypeTarget> {
-        let Self::RecordBody { child_id, .. } = self else {
-            return None;
-        };
-        let block = TypeTarget::Path(TypePath::root("blocks").key(child_id.as_str()));
-        match page.inner().get_map_value(&block, "prop:text").ok()?? {
-            SessionReadValue::Text(id) => Some(TypeTarget::Identity(id)),
-            _ => None,
-        }
-    }
-
-    pub(super) fn encode_anchor(
-        &self,
-        page: &PageDocSession,
-        offset: usize,
-    ) -> Option<RelativePosition> {
-        if let Some((block, row, col, title)) = self.live_text() {
-            return page
-                .encode_database_cell_relative_position(block, row, col, title, offset as u64)
-                .ok()
-                .flatten();
-        }
-        let target = self.paragraph_text(page)?;
-        let len = page.inner().read_text_len(&target).ok()?;
-        page.inner()
-            .create_relative_position(&target, len.min(offset as u64), -1)
-            .ok()
-    }
-
-    pub(super) fn resolve_anchor(
-        &self,
-        page: &PageDocSession,
-        pos: &RelativePosition,
-    ) -> Option<usize> {
-        if let Some((block, row, col, title)) = self.live_text() {
-            return page
-                .resolve_database_cell_relative_position(block, row, col, title, pos)
-                .ok()
-                .flatten()
-                .map(|i| i as usize);
-        }
-        let target = self.paragraph_text(page)?;
-        let absolute = page.inner().resolve_relative_position(pos, true)?;
-        (target == TypeTarget::Identity(absolute.r#type)).then_some(absolute.index as usize)
-    }
-    pub(crate) fn is_popover_field(&self) -> bool {
-        matches!(
-            self,
-            Self::ColumnRename { .. }
-                | Self::SelectFilter { .. }
-                | Self::FilterValue { .. }
-                | Self::RecordBody { .. }
-                | Self::RecordTitle { .. }
-                | Self::ViewField { .. }
-        )
-    }
-
-    pub(crate) fn same_slot(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::LiveRichCell {
-                    block_id: b1,
-                    row_id: r1,
-                    column_id: c1,
-                    is_title: t1,
-                },
-                Self::LiveRichCell {
-                    block_id: b2,
-                    row_id: r2,
-                    column_id: c2,
-                    is_title: t2,
-                },
-            ) => b1 == b2 && r1 == r2 && c1 == c2 && t1 == t2,
-            (
-                Self::ScalarCell {
-                    block_id: b1,
-                    row_id: r1,
-                    column_id: c1,
-                    col_type: ty1,
-                    ..
-                },
-                Self::ScalarCell {
-                    block_id: b2,
-                    row_id: r2,
-                    column_id: c2,
-                    col_type: ty2,
-                    ..
-                },
-            ) => b1 == b2 && r1 == r2 && c1 == c2 && ty1 == ty2,
-            (
-                Self::ColumnRename {
-                    block_id: b1,
-                    column_id: c1,
-                    ..
-                },
-                Self::ColumnRename {
-                    block_id: b2,
-                    column_id: c2,
-                    ..
-                },
-            ) => b1 == b2 && c1 == c2,
-            (
-                Self::SelectFilter {
-                    block_id: b1,
-                    row_id: r1,
-                    column_id: c1,
-                },
-                Self::SelectFilter {
-                    block_id: b2,
-                    row_id: r2,
-                    column_id: c2,
-                },
-            ) => b1 == b2 && r1 == r2 && c1 == c2,
-            (Self::FilterValue { block_id: b1 }, Self::FilterValue { block_id: b2 }) => b1 == b2,
-            (
-                Self::RecordTitle {
-                    block_id: b1,
-                    row_id: r1,
-                },
-                Self::RecordTitle {
-                    block_id: b2,
-                    row_id: r2,
-                },
-            ) => b1 == b2 && r1 == r2,
-            (Self::RecordBody { .. }, Self::RecordBody { .. })
-            | (Self::ViewField { .. }, Self::ViewField { .. }) => self == other,
-            _ => false,
-        }
-    }
-}
+pub(crate) use super::inline_target::{DatabaseInlineTarget, ViewTextField};
 
 pub(crate) type InlineLayoutCacheKey = (String, bool, u32, u32, u32, u32, [u32; 4]);
 
@@ -336,7 +115,9 @@ impl PlaygroundView {
         }
         for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
-            if a.column_menu.is_some()
+            if a.title_editing
+                || a.view_menu.is_some()
+                || a.column_menu.is_some()
                 || a.row_menu.is_some()
                 || a.lane_menu.is_some()
                 || a.calc_menu.is_some()
@@ -394,6 +175,34 @@ impl PlaygroundView {
         }
         for (block_id, st) in self.flow.database_state.states() {
             let a = &st.authoring;
+            if a.title_editing {
+                let title = self.database_data(block_id)?.title.plain.clone();
+                return Some((
+                    DatabaseInlineTarget::DatabaseTitle {
+                        block_id: block_id.clone(),
+                    },
+                    title,
+                    false,
+                ));
+            }
+            if let Some(menu) = &a.view_menu {
+                let name = self
+                    .database_data(block_id)?
+                    .views
+                    .iter()
+                    .find(|view| view.id == menu.view_id)?
+                    .name
+                    .clone();
+                return Some((
+                    DatabaseInlineTarget::ViewRename {
+                        block_id: block_id.clone(),
+                        view_id: menu.view_id.clone(),
+                        initial: name,
+                    },
+                    menu.name_draft.clone(),
+                    false,
+                ));
+            }
             if let Some(menu) = &a.column_menu {
                 return Some((
                     DatabaseInlineTarget::ColumnRename {
@@ -664,7 +473,20 @@ impl PlaygroundView {
                         .group_name_draft = display;
                 }
             },
-            DatabaseInlineTarget::RecordBody { .. } | DatabaseInlineTarget::RecordTitle { .. } => {}
+            DatabaseInlineTarget::ViewRename { block_id, .. } => {
+                if let Some(menu) = self
+                    .flow
+                    .database_state
+                    .authoring_mut(block_id)
+                    .view_menu
+                    .as_mut()
+                {
+                    menu.name_draft = display;
+                }
+            }
+            DatabaseInlineTarget::DatabaseTitle { .. }
+            | DatabaseInlineTarget::RecordBody { .. }
+            | DatabaseInlineTarget::RecordTitle { .. } => {}
         }
 
         self.reset_caret_blink(cx);
@@ -711,7 +533,8 @@ impl PlaygroundView {
                 .max(1);
             let offset_at = self.utc_offset_resolver();
             match &session.target {
-                DatabaseInlineTarget::LiveRichCell { .. }
+                DatabaseInlineTarget::DatabaseTitle { .. }
+                | DatabaseInlineTarget::LiveRichCell { .. }
                 | DatabaseInlineTarget::RecordBody { .. }
                 | DatabaseInlineTarget::RecordTitle { .. } => {
                     if let Some((start, del, insert)) = unmark_splice {
@@ -753,6 +576,28 @@ impl PlaygroundView {
                             self.sync_after_database_mutation(before_sv, cx_ref);
                         } else if mutated {
                             self.refresh_document();
+                        }
+                    }
+                }
+                DatabaseInlineTarget::ViewRename {
+                    block_id,
+                    view_id,
+                    initial,
+                } => {
+                    let name = session.anchored.input.text();
+                    if name != initial {
+                        let before = self
+                            .page()
+                            .and_then(|page| page.encode_state_vector_v1().ok());
+                        if self.page_mut().is_ok_and(|page| {
+                            database::rename_view(page, block_id, view_id, name, now_ms)
+                                .is_ok_and(|changed| changed)
+                        }) {
+                            if let Some(cx) = cx {
+                                self.sync_after_database_mutation(before, cx);
+                            } else {
+                                self.refresh_document();
+                            }
                         }
                     }
                 }

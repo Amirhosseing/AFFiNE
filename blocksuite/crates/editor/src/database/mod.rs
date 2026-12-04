@@ -5,14 +5,18 @@
 mod add_group;
 mod authoring;
 mod authoring_dispatch;
+mod authoring_hits;
 mod authoring_id;
 mod calculate;
 mod calendar;
 mod calendar_edit;
 mod cell_editor;
+mod column_actions;
 mod column_ops;
+pub use column_actions::{ColumnAction, NumberFormat};
 mod cursor;
 mod date_picker;
+mod filter_actions;
 mod filter_sort_bar;
 mod format;
 mod group;
@@ -30,9 +34,16 @@ mod search;
 mod select_popover;
 mod sort_key;
 mod table_selection;
+mod title;
+pub use title::DATABASE_TITLE_FONT;
+mod table_clipboard;
+pub use table_clipboard::{TableClipboardCell, copy_table_cells, paste_table_cells};
 mod view_action;
 mod view_config;
 mod view_tabs;
+mod wire_entries;
+pub use column_ops::column_menu_scroll_limit;
+pub use view_tabs::{ViewMenuAction, ViewMenuState, rename_view};
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -40,11 +51,12 @@ use crate::block_flow::FlowRect;
 
 pub use authoring::{
     ActiveCellEditor, ActiveToolbarPanel, AuthoringActionResult, CalendarDragState,
-    ColumnMenuState, ColumnResizePreview, DatabaseAuthoringHit, DatabaseAuthoringHitKind,
-    DatabaseAuthoringKey, DatabaseAuthoringState, DatabasePopoverAnchor, FilterDraftState,
-    KanbanDragState, ProgressScrubPreview, commit_column_resize, handle_authoring_key,
+    ColumnMenuState, ColumnResizePreview, DatabaseAuthoringKey, DatabaseAuthoringState,
+    DatabasePopoverAnchor, KanbanDragState, ProgressScrubPreview, commit_column_resize,
+    handle_authoring_key,
 };
 pub use authoring_dispatch::handle_authoring_hit;
+pub use authoring_hits::{DatabaseAuthoringHit, DatabaseAuthoringHitKind};
 pub use calculate::{STAT_CALC_TYPES, compute_stat, stat_calc_label};
 pub use calendar::{
     CalendarDayLayout, CalendarEntry, CalendarMonthLayout, CalendarRangeSegment,
@@ -66,11 +78,11 @@ pub use column_ops::{
 };
 pub use cursor::{database_authoring_hit_cursor, database_hit_cursor};
 pub use filter_sort_bar::{
-    FilterRuleItem, SortRuleItem, append_filter_rule_json, build_group_by_for_column,
-    default_operator_for_column_type, filter_op_label, filter_op_takes_no_arg,
-    normalize_operator_for_column_type, operators_for_column_type, panel_row_count,
-    parse_sort_rules, remove_filter_condition_json, remove_sort_rule_json, rule_to_condition_json,
-    toggle_sort_rule_dir_json, upsert_sort_rule_json,
+    FilterDraftState, FilterRuleItem, SortRuleItem, append_filter_rule_json,
+    build_group_by_for_column, default_operator_for_column_type, filter_op_label,
+    filter_op_takes_no_arg, normalize_operator_for_column_type, operators_for_column_type,
+    panel_row_count, parse_sort_rules, remove_filter_condition_json, remove_sort_rule_json,
+    rule_to_condition_json, toggle_sort_rule_dir_json, upsert_sort_rule_json,
 };
 pub use format::{
     BidiIsolation, column_icon_name, format_database_created_time, format_database_date,
@@ -88,7 +100,7 @@ pub use row_ops::{LaneMenuState, RowMenuState, resize_calendar_event_day};
 pub use search::row_matches_search;
 pub use select_popover::{SELECT_POPOVER_MAX_HEIGHT, select_popover_max_scroll};
 pub use table_selection::{
-    DatabaseNavKey, ROW_SELECT_GUTTER_W, delete_rows, handle_navigation_key,
+    CellRange, DatabaseNavKey, ROW_SELECT_GUTTER_W, delete_rows, handle_navigation_key,
 };
 pub use view_action::{DatabaseViewAction, handle_view_popover_key};
 pub use view_config::set_database_view_stat_calc;
@@ -185,6 +197,7 @@ pub struct DatabaseUiState {
     /// Group of [`Self::focused_cell`] in a grouped Table, where a multi-select row shows in
     /// each group of its tags. `None` stands for the first group that shows the row.
     pub focused_group: Option<String>,
+    pub cell_range: Option<table_selection::CellRange>,
     /// Live search query of the toolbar `Search` field. It filters the visible rows only.
     pub search_query: String,
     /// Transient desktop/writable authoring state (column menu, in-place cell editor, toolbar
@@ -260,6 +273,7 @@ impl DatabaseFlowState {
             entry.reveal_active_tab = true;
             entry.selected_rows.clear();
             entry.focused_cell = None;
+            entry.cell_range = None;
             entry.focused_group = None;
             entry.search_query.clear();
         }

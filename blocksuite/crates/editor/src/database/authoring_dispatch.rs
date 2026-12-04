@@ -11,16 +11,16 @@ use super::{
     DatabaseFlowState,
     authoring::{
         ActiveCellEditor, ActiveToolbarPanel, AuthoringActionResult, CalendarDragState,
-        ColumnMenuState, DatabaseAuthoringHit, DatabaseAuthoringHitKind, resolve_active_view,
+        DatabaseAuthoringHit, DatabaseAuthoringHitKind, resolve_active_view,
     },
     authoring_id::fresh_database_id,
     calendar_edit::{create_calendar_row_on_day, reschedule_calendar_row_to_day},
     cell_editor::{is_editable_column_type, progress_from_bar_x},
     column_ops::{insert_column_relative, make_new_column_spec, resolve_visible_columns},
     filter_sort_bar::{
-        FilterRuleItem, append_filter_rule_json, build_group_by_for_column,
-        default_operator_for_column_type, operators_for_column_type, remove_filter_condition_json,
-        remove_sort_rule_json, toggle_sort_rule_dir_json, upsert_sort_rule_json,
+        build_group_by_for_column, default_operator_for_column_type, operators_for_column_type,
+        remove_filter_condition_json, remove_sort_rule_json, toggle_sort_rule_dir_json,
+        upsert_sort_rule_json,
     },
 };
 
@@ -42,6 +42,16 @@ pub fn handle_authoring_hit(
             doc_mutated: false,
         });
     }
+    if hit.kind == DatabaseAuthoringHitKind::EditDatabaseTitle {
+        flow_state.clear_table_focus(block_id);
+        let auth = flow_state.authoring_mut(block_id);
+        auth.dismiss_popovers();
+        auth.title_editing = true;
+        return Ok(AuthoringActionResult {
+            handled: true,
+            doc_mutated: false,
+        });
+    }
     let Some(view) = resolve_active_view(data, flow_state, block_id).cloned() else {
         return Ok(AuthoringActionResult {
             handled: false,
@@ -50,6 +60,17 @@ pub fn handle_authoring_hit(
     };
 
     match &hit.kind {
+        DatabaseAuthoringHitKind::OpenViewMenu { view_id } => Ok(super::view_tabs::open_view_menu(
+            flow_state, block_id, data, view_id,
+        )),
+        DatabaseAuthoringHitKind::ViewMenu(action) => {
+            super::view_tabs::handle_view_menu(page, flow_state, block_id, data, action, now_ms)
+        }
+        DatabaseAuthoringHitKind::ColumnAction(action) => {
+            super::column_actions::handle_column_action(
+                page, flow_state, block_id, data, &view, action, now_ms,
+            )
+        }
         DatabaseAuthoringHitKind::AddColumn | DatabaseAuthoringHitKind::CreateProperty { .. } => {
             let column_type = match &hit.kind {
                 DatabaseAuthoringHitKind::CreateProperty { column_type } => column_type.as_str(),
@@ -65,35 +86,13 @@ pub fn handle_authoring_hit(
                 doc_mutated: commit.is_some(),
             })
         }
-        DatabaseAuthoringHitKind::OpenColumnMenu { column_id } => {
-            let col_name = data
-                .columns
-                .iter()
-                .find(|c| c.id == *column_id)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Title".to_string());
-            let auth = flow_state.authoring_mut(block_id);
-            if auth
-                .column_menu
-                .as_ref()
-                .is_some_and(|m| m.column_id == *column_id)
-            {
-                auth.column_menu = None;
-            } else {
-                auth.dismiss_popovers();
-                auth.column_menu = Some(ColumnMenuState {
-                    column_id: column_id.clone(),
-                    rename_draft: col_name,
-                    type_submenu_open: false,
-                });
-            }
-            Ok(AuthoringActionResult {
-                handled: true,
-                doc_mutated: false,
-            })
-        }
+        DatabaseAuthoringHitKind::OpenColumnMenu { column_id } => Ok(
+            super::column_actions::open_column_menu(flow_state, block_id, data, column_id),
+        ),
         DatabaseAuthoringHitKind::ColumnMenuToggleTypeSubmenu => {
-            if let Some(menu) = flow_state.authoring_mut(block_id).column_menu.as_mut() {
+            let auth = flow_state.authoring_mut(block_id);
+            auth.number_format_open = false;
+            if let Some(menu) = auth.column_menu.as_mut() {
                 menu.type_submenu_open = !menu.type_submenu_open;
             }
             Ok(AuthoringActionResult {
@@ -392,6 +391,7 @@ pub fn handle_authoring_hit(
             let auth = flow_state.authoring_mut(block_id);
             if auth.toolbar_panel == Some(ActiveToolbarPanel::Filter) {
                 auth.toolbar_panel = None;
+                auth.pending_filter = None;
             } else {
                 auth.dismiss_popovers();
                 auth.toolbar_panel = Some(ActiveToolbarPanel::Filter);
@@ -504,49 +504,15 @@ pub fn handle_authoring_hit(
                 doc_mutated: false,
             })
         }
-        DatabaseAuthoringHitKind::FilterDraftApply => {
-            let draft = flow_state.authoring_mut(block_id).filter_draft.clone();
-            let col_id = if draft.column_id.is_empty() {
-                data.columns
-                    .first()
-                    .map(|c| c.id.clone())
-                    .unwrap_or_else(|| "title".to_string())
-            } else {
-                draft.column_id
-            };
-            let col_type = data
-                .columns
-                .iter()
-                .find(|c| c.id == col_id)
-                .map_or("title", |c| c.column_type.as_str());
-            let norm_op =
-                super::normalize_operator_for_column_type(col_type, &draft.function, &draft.value);
-            if !super::filter_op_takes_no_arg(&norm_op) && draft.value.trim().is_empty() {
-                flow_state.authoring_mut(block_id).toolbar_panel = None;
-                return Ok(AuthoringActionResult {
-                    handled: true,
-                    doc_mutated: false,
-                });
-            }
-            let json = append_filter_rule_json(
-                view.filter.as_ref(),
-                &FilterRuleItem {
-                    column_id: col_id,
-                    function: draft.function,
-                    value: draft.value,
-                },
-                &data.columns,
-                offset_at_ms,
-            );
-            let commit = page.set_database_view_filter(block_id, &view.id, Some(json), now_ms)?;
-            let auth = flow_state.authoring_mut(block_id);
-            auth.filter_draft.value.clear();
-            auth.toolbar_panel = None;
-            Ok(AuthoringActionResult {
-                handled: true,
-                doc_mutated: commit.is_some(),
-            })
-        }
+        DatabaseAuthoringHitKind::FilterDraftApply => super::filter_actions::apply_filter_draft(
+            page,
+            flow_state.authoring_mut(block_id),
+            block_id,
+            data,
+            &view,
+            offset_at_ms,
+            now_ms,
+        ),
         DatabaseAuthoringHitKind::ToolbarRemoveFilter { index } => {
             if let Some(json) = remove_filter_condition_json(view.filter.as_ref(), *index) {
                 let commit =
@@ -764,7 +730,8 @@ pub fn handle_authoring_hit(
             offset_at_ms,
             now_ms,
         ),
-        DatabaseAuthoringHitKind::ColumnMenuRenameInput
+        DatabaseAuthoringHitKind::EditDatabaseTitle
+        | DatabaseAuthoringHitKind::ColumnMenuRenameInput
         | DatabaseAuthoringHitKind::ResizeColumnHandle { .. }
         | DatabaseAuthoringHitKind::OpenRowPeek { .. }
         | DatabaseAuthoringHitKind::OpenLinkUrl { .. }

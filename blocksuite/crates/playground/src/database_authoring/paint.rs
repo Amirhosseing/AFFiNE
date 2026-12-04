@@ -52,7 +52,7 @@ impl InlineBoxLayout {
         let display = buf.display_text();
         let style = InlineStyle::new(FONT_SANS, font_size, font_weight, palette.text_primary);
         let inner_w = (rect.w - 16.0).max(INLINE_CARET_WIDTH_PX);
-        let single_line = rect.h <= 34.5;
+        let single_line = !buf.multiline || rect.h <= 34.5;
         let lh = if single_line { rect.h } else { 20.0 };
         let wrap_w = if single_line { f32::INFINITY } else { inner_w };
         let c = palette.text_primary;
@@ -324,14 +324,17 @@ impl PlaygroundView {
             return out;
         }
         let clipped = FlowRect::new(left, cell_world.y, right - left, cell_world.h);
+        let title = matches!(
+            session.target,
+            super::inline::DatabaseInlineTarget::DatabaseTitle { .. }
+        );
         let mut ring = div()
             .absolute()
             .left(px(v.column_x + clipped.x))
             .top(px(clipped.y - v.scroll_y))
             .w(px(clipped.w))
             .h(px(clipped.h))
-            .border(px(1.5))
-            .border_color(palette.brand);
+            .when(!title, |el| el.border(px(1.5)).border_color(palette.brand));
         if v.fully_visible(&clipped) {
             ring = ring
                 .snapshot("page.database_cell_focus", Some(PAGE_SURFACE_ID))
@@ -421,7 +424,11 @@ impl PlaygroundView {
                     clipped.w,
                     cell_world.h,
                 );
-                let (font_px, weight) = inline_cell_font(&session.target, cell_world.h);
+                let (font_px, weight) = if title {
+                    blocksuite_editor::database::DATABASE_TITLE_FONT
+                } else {
+                    inline_cell_font(&session.target, cell_world.h)
+                };
                 out.extend(paint_inline_box_elements(
                     &session.anchored.input,
                     &session.scroll_x,
@@ -449,6 +456,28 @@ impl PlaygroundView {
     ) -> Vec<AnyElement> {
         if self.database_record_sheet.is_some() {
             return Vec::new();
+        }
+        if self.mode == crate::PlaygroundMode::Edgeless
+            && let Some(session) = self.database_input.as_ref()
+            && matches!(
+                session.target,
+                super::inline::DatabaseInlineTarget::DatabaseTitle { .. }
+            )
+            && let Some((rect, (font, weight))) = self.database_inline_screen_box(window)
+        {
+            let (dx, dy) = self.view_window_offset();
+            return paint_inline_box_elements(
+                &session.anchored.input,
+                &session.scroll_x,
+                &session.laid_cache,
+                rect.translated(-dx, -dy),
+                font,
+                weight,
+                &self.theme.palette(),
+                self.caret_blink_alpha(self.now_ms(cx)),
+                None,
+                window,
+            );
         }
         self.record_picker_elements(layout, window, cx)
     }

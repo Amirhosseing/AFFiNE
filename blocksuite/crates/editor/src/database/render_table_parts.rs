@@ -250,21 +250,27 @@ pub(super) fn render_selection_bar(
 /// Outline the focused cell `(row_id, column_id)` when no inline editor is open on it.
 pub(super) fn push_focus_outline(
     ctx: &DbRenderCtx<'_>,
-    row_id: &str,
-    column_id: &str,
+    (row_id, column_id): (&str, &str),
+    group_key: Option<&str>,
+    focus_slot: bool,
     cell_rect: FlowRect,
     prims: &mut Vec<DatabasePrim>,
 ) {
-    let focused = ctx
-        .ui_state
-        .focused_cell
-        .as_ref()
-        .is_some_and(|(r, c)| r == row_id && c == column_id);
-    if focused && ctx.ui_state.authoring.active_cell.is_none() && !ctx.mobile_readonly {
+    let focused = focus_slot
+        && ctx
+            .ui_state
+            .focused_cell
+            .as_ref()
+            .is_some_and(|(r, c)| r == row_id && c == column_id);
+    let selected = ctx.ui_state.cell_range.as_ref().is_some_and(|range| {
+        range.columns.contains(column_id) && range.contains_row(group_key, row_id)
+    });
+    if (focused || selected) && ctx.ui_state.authoring.active_cell.is_none() && !ctx.mobile_readonly
+    {
         prims.push(DatabasePrim::Quad {
             rect: cell_rect,
-            fill: None,
-            border: Some(ctx.palette.brand),
+            fill: selected.then(|| ctx.palette.brand.opacity(0.16)),
+            border: focused.then_some(ctx.palette.brand),
             radius: 0.0,
             dashed: false,
         });

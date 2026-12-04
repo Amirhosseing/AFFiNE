@@ -61,17 +61,24 @@ impl PlaygroundView {
         {
             return self.database_authoring_input_edit(window, cx, |a| a.input.replace(None, "\n"));
         }
-        if cmd && key == "a" {
+        if cmd && key == "a" && self.database_input.is_some() {
             return self.database_authoring_input_edit(window, cx, |a| {
                 a.input.select_all();
                 None
             });
         }
-        if self.database_input.is_none()
-            && let Some(nav) = navigation_key(key, m.shift)
-            && self.database_navigation_ready(&block_id)
-        {
-            return self.dispatch_database_navigation(&block_id, nav, window, cx);
+        if self.database_input.is_none() && self.database_navigation_ready(&block_id) {
+            if cmd && matches!(key, "c" | "v") && self.database_focused_cell(&block_id).is_some() {
+                return self.database_clipboard_key(&block_id, key, cx);
+            }
+            let nav = if cmd && key == "a" {
+                Some(DatabaseNavKey::SelectAll)
+            } else {
+                navigation_key(key, m.shift)
+            };
+            if let Some(nav) = nav {
+                return self.dispatch_database_navigation(&block_id, nav, window, cx);
+            }
         }
         if matches!(
             key,
@@ -96,9 +103,11 @@ impl PlaygroundView {
         if self.database_input.as_ref().is_some_and(|d| {
             matches!(
                 d.target,
-                DatabaseInlineTarget::LiveRichCell { .. }
+                DatabaseInlineTarget::DatabaseTitle { .. }
+                    | DatabaseInlineTarget::LiveRichCell { .. }
                     | DatabaseInlineTarget::RecordBody { .. }
                     | DatabaseInlineTarget::RecordTitle { .. }
+                    | DatabaseInlineTarget::ViewRename { .. }
             )
         }) && auth_key == DatabaseAuthoringKey::Enter
         {
@@ -171,9 +180,11 @@ impl PlaygroundView {
         if self.database_input.as_ref().is_some_and(|d| {
             matches!(
                 d.target,
-                DatabaseInlineTarget::LiveRichCell { .. }
+                DatabaseInlineTarget::DatabaseTitle { .. }
+                    | DatabaseInlineTarget::LiveRichCell { .. }
                     | DatabaseInlineTarget::RecordBody { .. }
                     | DatabaseInlineTarget::RecordTitle { .. }
+                    | DatabaseInlineTarget::ViewRename { .. }
             )
         }) {
             return self.finish_inline_targets(
@@ -280,6 +291,8 @@ impl PlaygroundView {
         let a = &st.authoring;
         self.flow.database_state.has_table_focus(block_id)
             && !st.more_views_open
+            && !a.title_editing
+            && a.view_menu.is_none()
             && a.column_menu.is_none()
             && a.row_menu.is_none()
             && a.lane_menu.is_none()
@@ -385,6 +398,12 @@ impl PlaygroundView {
                 .database_state
                 .prune_row_selection(&bid, &db, &self.page_titles, &offset_at);
             let a = self.flow.database_state.authoring_mut(&bid);
+            if a.view_menu
+                .as_ref()
+                .is_some_and(|menu| !db.views.iter().any(|view| view.id == menu.view_id))
+            {
+                a.view_menu = None;
+            }
             if let Some(cm) = &a.column_menu
                 && cm.column_id != "title"
                 && !db.columns.iter().any(|c| c.id == cm.column_id)
@@ -463,12 +482,17 @@ impl PlaygroundView {
 /// The Table navigation key that `key` (with `shift`) stands for.
 fn navigation_key(key: &str, shift: bool) -> Option<DatabaseNavKey> {
     Some(match key {
+        "up" if shift => DatabaseNavKey::ExtendUp,
         "up" => DatabaseNavKey::Up,
+        "down" if shift => DatabaseNavKey::ExtendDown,
         "down" => DatabaseNavKey::Down,
+        "left" if shift => DatabaseNavKey::ExtendLeft,
         "left" => DatabaseNavKey::Left,
+        "right" if shift => DatabaseNavKey::ExtendRight,
         "right" => DatabaseNavKey::Right,
         "tab" if shift => DatabaseNavKey::ShiftTab,
         "tab" => DatabaseNavKey::Tab,
+        "enter" if shift => DatabaseNavKey::InsertBelow,
         "enter" => DatabaseNavKey::Enter,
         "backspace" | "delete" => DatabaseNavKey::Delete,
         "escape" => DatabaseNavKey::Escape,

@@ -20,6 +20,7 @@ use super::{
     resolve_tag_color,
 };
 
+pub(super) use json_ops::insert_filter_condition;
 use json_ops::parse_filter_chips;
 pub use json_ops::{
     FilterRuleItem, SortRuleItem, append_filter_rule_json, build_group_by_for_column,
@@ -29,6 +30,24 @@ pub use json_ops::{
     toggle_sort_rule_dir_json, upsert_sort_rule_json,
 };
 use panels::{column_name_for, toolbar_buttons};
+
+/// Transient draft rule inside the Filter panel before clicking Apply.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FilterDraftState {
+    pub column_id: String,
+    pub function: String,
+    pub value: String,
+}
+
+impl Default for FilterDraftState {
+    fn default() -> Self {
+        Self {
+            column_id: String::new(),
+            function: "is".to_string(),
+            value: String::new(),
+        }
+    }
+}
 
 /// Render right-aligned borderless `Filter` / `Sort` / `Group by` triggers on the same horizontal
 /// toolbar row as the desktop view-switcher tabs (`databaseToolbarRowStyles`).

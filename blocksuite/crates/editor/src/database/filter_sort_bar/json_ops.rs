@@ -347,7 +347,18 @@ pub fn append_filter_rule_json(
     columns: &[DatabaseColumn],
     offset_at_ms: &dyn Fn(i64) -> i32,
 ) -> JsonValue {
-    let new_cond = rule_to_condition_json(rule, columns, offset_at_ms);
+    insert_filter_condition(
+        existing,
+        rule_to_condition_json(rule, columns, offset_at_ms),
+        false,
+    )
+}
+
+pub(in crate::database) fn insert_filter_condition(
+    existing: Option<&JsonValue>,
+    new_cond: JsonValue,
+    prepend: bool,
+) -> JsonValue {
     if let Some(JsonValue::Object(map)) = existing {
         let op = map.get("op").and_then(JsonValue::as_str).unwrap_or("and");
         let existing_conds = map
@@ -365,15 +376,22 @@ pub fn append_filter_rule_json(
             return JsonValue::Object(next);
         }
         if op == "or" {
+            let group = JsonValue::Object(map.clone());
+            let conditions = if prepend {
+                [new_cond, group]
+            } else {
+                [group, new_cond]
+            };
             return json!({
                 "type": "group",
                 "op": "and",
-                "conditions": [JsonValue::Object(map.clone()), new_cond],
+                "conditions": conditions,
             });
         }
         let mut next = map.clone();
         let mut conds = existing_conds;
-        conds.push(new_cond);
+        let index = if prepend { 0 } else { conds.len() };
+        conds.insert(index, new_cond);
         next.insert("conditions".to_string(), JsonValue::Array(conds));
         return JsonValue::Object(next);
     }

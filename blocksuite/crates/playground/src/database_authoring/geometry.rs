@@ -326,6 +326,17 @@ impl PlaygroundView {
     /// scroll.
     pub(crate) fn database_inline_screen_box(&self, w: &Window) -> Option<(FlowRect, (f32, f32))> {
         let session = self.database_input.as_ref()?;
+        if matches!(session.target, DatabaseInlineTarget::DatabaseTitle { .. }) {
+            let block_id = session.target.block_id();
+            let hit = self
+                .flow
+                .database_authoring_hits(block_id)
+                .iter()
+                .find(|hit| hit.kind == database::DatabaseAuthoringHitKind::EditDatabaseTitle)?;
+            let rect = self.database_local_rect_to_screen(block_id, hit.rect, false, w)?;
+            let (font, weight) = database::DATABASE_TITLE_FONT;
+            return Some((rect, (font * rect.h / hit.rect.h, weight)));
+        }
         if matches!(session.target, DatabaseInlineTarget::RecordTitle { .. }) {
             return self.record_title_screen_box(w);
         }

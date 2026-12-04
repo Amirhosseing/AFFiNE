@@ -69,11 +69,21 @@ pub fn database_authoring_hit_cursor(
                 CursorStyle::PointingHand
             }
         }
-        DatabaseAuthoringHitKind::ColumnMenuRenameInput => CursorStyle::IBeam,
+        DatabaseAuthoringHitKind::ColumnMenuRenameInput
+        | DatabaseAuthoringHitKind::EditDatabaseTitle => {
+            if readonly {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            }
+        }
         DatabaseAuthoringHitKind::OpenLinkUrl { .. }
         | DatabaseAuthoringHitKind::OpenRowPeek { .. }
         | DatabaseAuthoringHitKind::SwitchView { .. } => CursorStyle::PointingHand,
-        DatabaseAuthoringHitKind::AddColumn
+        DatabaseAuthoringHitKind::OpenViewMenu { .. }
+        | DatabaseAuthoringHitKind::ViewMenu(_)
+        | DatabaseAuthoringHitKind::ColumnAction(_)
+        | DatabaseAuthoringHitKind::AddColumn
         | DatabaseAuthoringHitKind::View(_)
         | DatabaseAuthoringHitKind::CreateProperty { .. }
         | DatabaseAuthoringHitKind::ToolbarProperties

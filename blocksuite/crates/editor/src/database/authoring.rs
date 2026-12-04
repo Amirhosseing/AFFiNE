@@ -11,11 +11,15 @@ use blocksuite_playground_doc::{
 
 use crate::block_flow::FlowRect;
 
+pub(super) use super::authoring_hits::{DatabaseAuthoringHit, DatabaseAuthoringHitKind};
+
 use super::{
     DatabaseFlowState,
     authoring_dispatch::handle_authoring_hit,
     cell_editor::{ParsedCellInput, next_editable_cell, next_tag_color, parse_cell_draft},
-    column_ops, eval_database_filter_with_titles, sort_database_rows_with_titles,
+    column_ops, eval_database_filter_with_titles,
+    filter_sort_bar::FilterDraftState,
+    sort_database_rows_with_titles,
 };
 
 /// Block-local anchor rectangle for an open floating database popover, translated into screen
@@ -76,24 +80,6 @@ pub enum ActiveToolbarPanel {
     AddGroup,
 }
 
-/// Transient draft rule inside the Filter panel before clicking Apply.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FilterDraftState {
-    pub column_id: String,
-    pub function: String,
-    pub value: String,
-}
-
-impl Default for FilterDraftState {
-    fn default() -> Self {
-        Self {
-            column_id: String::new(),
-            function: "is".to_string(),
-            value: String::new(),
-        }
-    }
-}
-
 /// Active Calendar cross-day event reschedule drag preview.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CalendarDragState {
@@ -113,6 +99,9 @@ pub struct KanbanDragState {
 /// All transient authoring UI state for one `affine:database` block.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DatabaseAuthoringState {
+    pub number_format_open: bool,
+    pub title_editing: bool,
+    pub view_menu: Option<super::ViewMenuState>,
     pub column_menu: Option<ColumnMenuState>,
     pub row_menu: Option<super::RowMenuState>,
     pub lane_menu: Option<super::LaneMenuState>,
@@ -126,6 +115,7 @@ pub struct DatabaseAuthoringState {
     pub toolbar_scroll_y: f32,
     pub toolbar_panel: Option<ActiveToolbarPanel>,
     pub filter_draft: FilterDraftState,
+    pub(super) pending_filter: Option<serde_json::Value>,
     pub calendar_drag: Option<CalendarDragState>,
     pub calendar_resize_end: Option<bool>,
     pub kanban_drag: Option<KanbanDragState>,
@@ -139,6 +129,9 @@ pub struct DatabaseAuthoringState {
 
 impl DatabaseAuthoringState {
     pub fn dismiss_popovers(&mut self) {
+        self.number_format_open = false;
+        self.title_editing = false;
+        self.view_menu = None;
         self.column_menu = None;
         self.row_menu = None;
         self.lane_menu = None;
@@ -147,198 +140,11 @@ impl DatabaseAuthoringState {
         self.select_scroll_y = 0.0;
         self.toolbar_scroll_y = 0.0;
         self.toolbar_panel = None;
+        self.pending_filter = None;
         self.date_picker_month = None;
         self.calc_menu = None;
         self.group_name_draft.clear();
     }
-}
-
-/// Interactive authoring hit target emitted by Table / Kanban / Calendar renderers.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DatabaseAuthoringHitKind {
-    AddColumn,
-    CreateProperty {
-        column_type: String,
-    },
-    OpenColumnMenu {
-        column_id: String,
-    },
-    ResizeColumnHandle {
-        column_id: String,
-        current_width_px: i32,
-    },
-    ColumnMenuRenameInput,
-    ColumnMenuToggleTypeSubmenu,
-    ColumnMenuSelectType {
-        column_id: String,
-        target_type: String,
-    },
-    ColumnMenuInsertLeft {
-        column_id: String,
-    },
-    ColumnMenuInsertRight {
-        column_id: String,
-    },
-    ColumnMenuMoveLeft {
-        column_id: String,
-    },
-    ColumnMenuMoveRight {
-        column_id: String,
-    },
-    ColumnMenuHide {
-        column_id: String,
-    },
-    ColumnMenuDelete {
-        column_id: String,
-    },
-    EditCell {
-        row_id: String,
-        column_id: String,
-        col_type: String,
-    },
-    SetProgress {
-        row_id: String,
-        column_id: String,
-    },
-    SelectToggleOption {
-        row_id: String,
-        column_id: String,
-        option_id: String,
-    },
-    SelectCreateOption {
-        row_id: String,
-        column_id: String,
-        label: String,
-        color: String,
-    },
-    SelectOptionMenu {
-        option_id: String,
-    },
-    SelectSaveOption {
-        color: Option<String>,
-    },
-    SelectDeleteOption {
-        column_id: String,
-        option_id: String,
-    },
-    ToolbarToggleFilter,
-    ToolbarToggleSort,
-    ToolbarToggleGroupBy,
-    ToolbarRemoveFilter {
-        index: usize,
-    },
-    ToolbarToggleSortDir {
-        index: usize,
-    },
-    ToolbarRemoveSort {
-        index: usize,
-    },
-    ToolbarAddOrFlipSort {
-        column_id: String,
-    },
-    ToolbarSetGroupBy {
-        column_id: Option<String>,
-    },
-    FilterDraftCycleColumn,
-    FilterDraftCycleOp,
-    FilterDraftToggleOption {
-        option_id: String,
-    },
-    FilterDraftApply,
-    KanbanAddRowInGroup {
-        column_id: String,
-        seed_value: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
-    },
-    KanbanCardDragRegion {
-        row_id: String,
-        column_id: String,
-        origin_bucket_key: String,
-    },
-    KanbanLaneDropTarget {
-        column_id: String,
-        bucket_key: String,
-        seed_value: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
-    },
-    CalendarAddRowOnDay {
-        day_index: i64,
-    },
-    CalendarDragEventStart {
-        row_id: String,
-        day_index: i64,
-    },
-    CalendarDayDropTarget {
-        day_index: i64,
-    },
-    SwitchView {
-        view_id: String,
-    },
-    AddView,
-    CreateView {
-        mode: blocksuite_playground_doc::read::DatabaseViewMode,
-    },
-    ToolbarProperties,
-    SetColumnHidden {
-        column_id: String,
-        hidden: bool,
-    },
-    ReorderProperty {
-        column_id: String,
-        to_index: usize,
-    },
-    OpenRowPeek {
-        row_id: String,
-    },
-    OpenRowMenu {
-        row_id: String,
-        is_kanban: bool,
-    },
-    RowMenuInsertAbove {
-        row_id: String,
-    },
-    RowMenuInsertBelow {
-        row_id: String,
-    },
-    RowMenuDuplicate {
-        row_id: String,
-    },
-    RowMenuDelete {
-        row_id: String,
-    },
-    OpenLinkUrl {
-        url: String,
-    },
-    KanbanAddRowAtStart {
-        column_id: String,
-        seed_value: Option<blocksuite_playground_doc::schema::DatabaseCellSpec>,
-    },
-    KanbanLaneMenu {
-        column_id: String,
-        bucket_key: String,
-    },
-    KanbanLaneMenuAddCard {
-        column_id: String,
-        bucket_key: String,
-    },
-    KanbanLaneCards {
-        column_id: String,
-        bucket_key: String,
-        rows: Vec<String>,
-        delete: bool,
-    },
-    CalendarResizeEvent {
-        row_id: String,
-        day_index: i64,
-        is_end: bool,
-    },
-    View(super::DatabaseViewAction),
-}
-
-/// One positioned authoring hit target in block-local coordinates.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DatabaseAuthoringHit {
-    pub rect: FlowRect,
-    pub kind: DatabaseAuthoringHitKind,
-    pub scrolls_x: bool,
 }
 
 /// Keyboard input routed to an active database authoring target.
@@ -365,11 +171,7 @@ pub(super) fn resolve_active_view<'a>(
     block_id: &str,
 ) -> Option<&'a DatabaseView> {
     let ui_state = flow_state.state_for(block_id);
-    ui_state
-        .active_view_id
-        .as_deref()
-        .and_then(|id| data.views.iter().find(|v| v.id == id))
-        .or_else(|| data.views.first())
+    super::view_tabs::active_render_view(data, ui_state.active_view_id.as_deref())
 }
 
 /// Handle a keyboard event while a database column menu, in-place cell editor, or filter panel
@@ -701,7 +503,9 @@ pub fn handle_authoring_key(
     if flow_state.state_for(block_id).authoring.toolbar_panel == Some(ActiveToolbarPanel::Filter) {
         match key {
             DatabaseAuthoringKey::Escape => {
-                flow_state.authoring_mut(block_id).toolbar_panel = None;
+                let auth = flow_state.authoring_mut(block_id);
+                auth.toolbar_panel = None;
+                auth.pending_filter = None;
                 return Ok(AuthoringActionResult {
                     handled: true,
                     doc_mutated: false,

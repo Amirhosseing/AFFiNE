@@ -20,11 +20,8 @@ impl PlaygroundView {
             return false;
         };
         let state = self.flow.database_state.state_for(&block_id);
-        let Some(panel) = state.authoring.toolbar_panel else {
+        if state.authoring.column_menu.is_none() && state.authoring.toolbar_panel.is_none() {
             return self.scroll_open_select_popover(dy, cx);
-        };
-        if panel == database::ActiveToolbarPanel::Filter {
-            return false;
         }
         let snap = self.snapshot.clone();
         let Some(db) = snap
@@ -33,13 +30,24 @@ impl PlaygroundView {
         else {
             return false;
         };
-        let max = (36.0 + 28.0 * database::panel_row_count(db.columns.len(), panel) as f32
-            - height)
-            .max(0.0);
+        let max = if let Some(menu) = &state.authoring.column_menu {
+            database::column_menu_scroll_limit(db, menu, height)
+        } else if let Some(panel) = state.authoring.toolbar_panel
+            && panel != database::ActiveToolbarPanel::Filter
+        {
+            (36.0 + 28.0 * database::panel_row_count(db.columns.len(), panel) as f32 - height)
+                .max(0.0)
+        } else {
+            return false;
+        };
         let auth = self.flow.database_state.authoring_mut(&block_id);
         let mut axis = blocksuite_editor::scroll::ScrollAxis::new(auth.toolbar_scroll_y, max);
         if axis.apply(dy) {
             auth.toolbar_scroll_y = axis.offset;
+            if let Some(menu) = &mut auth.column_menu {
+                menu.type_submenu_open = false;
+                auth.number_format_open = false;
+            }
             cx.notify();
             return true;
         }
@@ -331,6 +339,16 @@ impl PlaygroundView {
         };
 
         let hit = &overlay.hits[index];
+        if matches!(
+            hit.kind,
+            DatabaseAuthoringHitKind::ViewMenu(
+                database::ViewMenuAction::MoveLeft
+                    | database::ViewMenuAction::MoveRight
+                    | database::ViewMenuAction::Duplicate
+            )
+        ) {
+            let _ = self.database_authoring_input_edit(window, cx, |a| a.input.unmark());
+        }
         if let database::DatabaseAuthoringHitKind::SwitchView { view_id } = &hit.kind {
             self.set_database_active_view(&block_id, view_id, cx);
             self.editor_focus.focus(window, cx);

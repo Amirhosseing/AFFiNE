@@ -233,6 +233,7 @@ pub(super) fn render_table_view(
                         &ordered_col_indices,
                         row,
                         focus_slot,
+                        Some(bucket.key.as_str()),
                         start_x,
                         y,
                         &mut prims,
@@ -287,6 +288,7 @@ pub(super) fn render_table_view(
                 &ordered_col_indices,
                 row,
                 true,
+                None,
                 start_x,
                 y,
                 &mut prims,
@@ -380,6 +382,7 @@ fn render_table_row(
     ordered_col_indices: &[usize],
     row: &DatabaseRow,
     focus_slot: bool,
+    group_key: Option<&str>,
     start_x: f32,
     y: f32,
     prims: &mut Vec<DatabasePrim>,
@@ -755,9 +758,14 @@ fn render_table_row(
                 scrolls_x: true,
             });
         }
-        if focus_slot {
-            push_focus_outline(ctx, &row.row_id, &col.id, cell_rect, prims);
-        }
+        push_focus_outline(
+            ctx,
+            (&row.row_id, &col.id),
+            group_key,
+            focus_slot,
+            cell_rect,
+            prims,
+        );
         cell_x += col.width;
     }
     if ctx.mobile_readonly {

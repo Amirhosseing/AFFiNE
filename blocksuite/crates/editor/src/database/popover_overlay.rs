@@ -102,7 +102,8 @@ pub fn layout_database_popover_overlay(
         .as_ref()
         .is_some_and(|e| matches!(e.col_type.as_str(), "select" | "multi-select" | "date"));
     let has_writable_popover = !mobile_readonly
-        && (auth.column_menu.is_some()
+        && (auth.view_menu.is_some()
+            || auth.column_menu.is_some()
             || auth.row_menu.is_some()
             || auth.lane_menu.is_some()
             || auth.calc_menu.is_some()
@@ -190,9 +191,13 @@ pub fn layout_database_popover_overlay(
     };
 
     let (bounds, submenu_bounds, text_input_rect) = if !mobile_readonly
-        && let Some(menu) = &auth.column_menu
+        && let Some(menu) = &auth.view_menu
     {
-        let size = column_ops::measure_column_menu_size(&ctx, menu);
+        let bounds = place(super::view_tabs::measure_view_menu(data, menu));
+        let input = super::view_tabs::render_view_menu(&ctx, menu, bounds, &mut prims, &mut hits);
+        (bounds, None, Some(input))
+    } else if !mobile_readonly && let Some(menu) = &auth.column_menu {
+        let size = column_ops::measure_column_menu_size(data, menu, viewport.h);
         let placed = place_popover(
             anchor_screen,
             size,
