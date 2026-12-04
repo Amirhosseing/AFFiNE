@@ -158,6 +158,7 @@ pub(crate) use touch_interaction::{ModalTouchTarget, PopoverFlingTarget, TouchSt
 pub struct PlaygroundView {
     pub(crate) mode: PlaygroundMode,
     pub(crate) theme: PlaygroundTheme,
+    theme_follows_system: bool,
     pub(crate) origin_time: ui::scheduler::Instant,
     pub(crate) pill_motion: Option<Motion>,
     pub(crate) editor: editor_session::EditorSession,
@@ -357,6 +358,7 @@ impl PlaygroundView {
         let mut view = Self {
             mode: options.mode,
             theme: options.theme,
+            theme_follows_system: false,
             origin_time: cx.background_executor().now(),
             pill_motion: None,
             state,
@@ -750,7 +752,12 @@ impl PlaygroundView {
     }
 
     pub fn set_theme(&mut self, theme: PlaygroundTheme, cx: &mut Context<Self>) {
-        if self.theme != theme {
+        self.theme_follows_system = false;
+        self.update_theme(theme, false, cx);
+    }
+
+    fn update_theme(&mut self, theme: PlaygroundTheme, system: bool, cx: &mut Context<Self>) {
+        if (!system || self.theme_follows_system) && self.theme != theme {
             self.theme = theme;
             cx.notify();
         }

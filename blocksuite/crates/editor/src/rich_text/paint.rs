@@ -2,8 +2,8 @@ use std::{ops::Range, sync::Arc};
 
 use ui::gpui_util::ResultExt as _;
 use ui::{
-    App, Bounds, Hsla, IntoElement, Pixels, Point, Styled, TextAlign, Window, canvas, fill, point,
-    px, size,
+    App, Bounds, Hsla, IntoElement, Pixels, Point, Styled, TextAlign, UnderlineStyle, Window,
+    canvas, fill, point, px, size,
 };
 
 use super::{CaretPosition, DecorationKind, IconPaint, LaidOutRichParagraph};
@@ -81,11 +81,19 @@ impl LaidOutRichParagraph {
             }
         }
         for d in &self.decorations {
-            if matches!(
+            if matches!(d.kind, DecorationKind::ReferenceDivider) {
+                window.paint_underline(
+                    origin + d.bounds.origin,
+                    d.bounds.size.width,
+                    &UnderlineStyle {
+                        thickness: d.bounds.size.height,
+                        color: Some(d.color),
+                        wavy: false,
+                    },
+                );
+            } else if matches!(
                 d.kind,
-                DecorationKind::Underline
-                    | DecorationKind::Strikethrough
-                    | DecorationKind::ReferenceDivider
+                DecorationKind::Underline | DecorationKind::Strikethrough
             ) {
                 window.paint_quad(fill(translated(d.bounds), d.color));
             } else if matches!(d.kind, DecorationKind::Link(_))
@@ -202,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_pills_links_selections_carets_and_italic_slant_paint_from_layout() {
+    fn inline_pills_reference_divider_links_selections_carets_and_italic_slant_paint_from_layout() {
         let platform = HeadlessPlatform::new(320, 64, 1.);
         let app = Application::with_platform(platform.clone()).run_embedded(|cx| {
             crate::register_bundled_fonts(cx).unwrap();
@@ -281,6 +289,11 @@ mod tests {
             view.update(cx, |_, window, _| {
                 let scene = window.rendered_scene();
                 assert!(scene.monochrome_sprites.len() >= 8);
+                let [divider] = scene.underlines.as_slice() else {
+                    panic!("expected one reference divider");
+                };
+                assert_eq!(divider.bounds.size.height.0, 1.0);
+                assert!(divider.bounds.size.width.0 > 0.0);
                 let image = window.render_to_image().unwrap();
                 assert!(
                     image.pixels().any(|p| p.0 == [255, 0, 0, 255]),

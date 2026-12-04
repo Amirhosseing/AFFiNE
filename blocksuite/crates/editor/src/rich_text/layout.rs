@@ -9,7 +9,7 @@ use unicode_linebreak::linebreaks;
 
 use super::{
     CaretPosition, DecorationKind, InlineDecoration, PAGE_PREFIX, RichParagraph,
-    RichParagraphStyle, RichSpan, TextBiIndex, WrapAffinity, span_color,
+    RichParagraphStyle, RichSpan, TextBiIndex, WrapAffinity, reference_trailing_inset, span_color,
 };
 
 #[derive(Debug)]
@@ -367,7 +367,10 @@ impl ParagraphLayout<'_> {
                 )
             };
             let (inset_start, inset_end) = if first.chip && first.marks.reference.is_some() {
-                (px(font_size + 4.), px(2.))
+                (
+                    px(font_size + 4.),
+                    reference_trailing_inset(&p.source[bytes.end..]),
+                )
             } else if is_code {
                 let inset = px(style.code_padding_x + style.code_border_width);
                 (inset, inset)
@@ -514,10 +517,7 @@ impl ParagraphLayout<'_> {
                             DecorationKind::ReferenceDivider,
                             Bounds::new(
                                 point(text_x, baseline_y + px(2.)),
-                                size(
-                                    (right - fragment.inset_end - text_x).max(Pixels::ZERO),
-                                    px(0.5),
-                                ),
+                                size(fragment.shaped.width().min(right - text_x), px(0.5)),
                             ),
                             style.reference_divider,
                         );
@@ -804,6 +804,62 @@ mod tests {
             insert: TextInsert::Text(text.into()),
             format,
         }
+    }
+
+    #[test]
+    fn reference_title_stroke_and_caret_end_at_adjacent_punctuation() {
+        let platform = HeadlessPlatform::new(320, 64, 1.);
+        let app = Application::with_platform(platform)
+            .run_embedded(|cx| crate::register_bundled_fonts(cx).unwrap());
+        app.update(|cx| {
+            let ts = WindowTextSystem::new(cx.text_system().clone());
+            let style = RichParagraphStyle::default();
+            let reference = Any::Object(Box::new(
+                [
+                    ("type".into(), Any::String("LinkedPage".into())),
+                    ("pageId".into(), Any::String("doc".into())),
+                    (
+                        "title".into(),
+                        Any::String("Desktop Shell Architecture".into()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ));
+            for (suffix, gap) in [(".", 0.0), ("。", 0.0), (" and", 2.0)] {
+                let paragraph = RichParagraph::from_delta(vec![
+                    insert("See ", None),
+                    insert(" ", Some([("reference".into(), reference.clone())].into())),
+                    insert(suffix, None),
+                ])
+                .unwrap();
+                let layout = paragraph.layout(&ts, &style, 320.);
+                let line = &layout.lines[0];
+                let title = &line.fragments[1];
+                let following = &line.fragments[2];
+                let title_end = title.x + title.shaped.width();
+                let decorations = layout.inline_decorations();
+                let chip = decorations
+                    .iter()
+                    .find(|d| matches!(d.kind, DecorationKind::ReferenceChip(_)))
+                    .unwrap();
+                let stroke = decorations
+                    .iter()
+                    .find(|d| d.kind == DecorationKind::ReferenceDivider)
+                    .unwrap();
+                assert_eq!(stroke.bounds.origin.x, title.x);
+                assert!((stroke.bounds.right() - title_end).abs() <= px(0.001));
+                assert_eq!(chip.bounds.right(), following.x);
+                assert!((following.x - title_end - px(gap)).abs() <= px(0.001));
+                let caret = layout.caret_rect(CaretPosition {
+                    utf16_offset: 5,
+                    affinity: WrapAffinity::Downstream,
+                });
+                assert_eq!(caret.origin.x, following.x);
+                assert_eq!(layout.hit_test(caret.origin).utf16_offset, 5);
+                assert_eq!(layout.selection_rects(4, 5)[0], chip.bounds);
+            }
+        });
     }
 
     /// Runs every layout, wrapping, alignment, mark, oracle, kerning, and bidi assertion

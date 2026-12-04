@@ -323,6 +323,20 @@ impl RichParagraph {
 // paragraph so a platform's font fallback cannot substitute a color emoji.
 const PAGE_PREFIX: &str = "▤ ";
 
+fn reference_trailing_inset(following: &str) -> Pixels {
+    use unicode_linebreak::{BreakClass, break_property};
+
+    match following.chars().next().map(|ch| break_property(ch.into())) {
+        Some(
+            BreakClass::ClosePunctuation
+            | BreakClass::CloseParenthesis
+            | BreakClass::Exclamation
+            | BreakClass::InfixSeparator,
+        ) => Pixels::ZERO,
+        _ => ui::px(2.0),
+    }
+}
+
 /// Ink of a span: reference and link colors win, then code, then a custom `color` mark.
 pub(super) fn span_color(style: &RichParagraphStyle, span: &RichSpan) -> Hsla {
     if span.chip {

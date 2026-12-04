@@ -188,12 +188,7 @@ fn empty_journal_waits_for_create_and_never_writes_on_readonly() {
         let clock = state.logical_clock_ms;
         let shell = TestShell::open(state, 1280);
         shell.click("desktop.sidebar.journals");
-        assert!(
-            shell
-                .frame()
-                .elements
-                .contains_key("desktop.topbar.journal_week")
-        );
+        assert_week_picker_centered(&shell.frame(), "desktop.topbar");
         shell.state(|state| {
             assert_eq!(state.split.active().active_route(), &DesktopRoute::Journals);
             assert_eq!(state.store.docs.len(), count);
@@ -552,6 +547,7 @@ fn assert_journal_header(
             && inner.y >= outer.y - 0.5
             && inner.bottom() <= outer.bottom() + 0.5
     };
+    assert_week_picker_centered(frame, prefix);
     let week = elements[&format!("{prefix}.journal_week")].bounds;
     let mode = elements[&format!("{prefix}.mode_switch")].bounds;
     let mut controls = Vec::new();
@@ -604,6 +600,29 @@ fn assert_journal_header(
             pair[0].id,
             pair[1].id,
         );
+    }
+}
+
+fn assert_week_picker_centered(frame: &FrameSnapshot, prefix: &str) {
+    let elements = &frame.elements;
+    let header_id = if prefix == "desktop.topbar" {
+        "desktop.workbench.topbar"
+    } else {
+        prefix
+    };
+    let header = elements[header_id].bounds;
+    let week = elements[&format!("{prefix}.journal_week")].bounds;
+    let top = week.y - header.y;
+    let bottom = header.bottom() - week.bottom();
+    assert!(top >= 4.0 && bottom >= 4.0, "{header:?}, {week:?}");
+    assert!((top - bottom).abs() <= 1.0, "{header:?}, {week:?}");
+    let day_prefix = format!("{prefix}.day.");
+    for day in elements
+        .values()
+        .filter(|element| element.id.starts_with(&day_prefix))
+    {
+        assert_eq!(day.bounds.y, week.y);
+        assert_eq!(day.bounds.height, week.height);
     }
 }
 

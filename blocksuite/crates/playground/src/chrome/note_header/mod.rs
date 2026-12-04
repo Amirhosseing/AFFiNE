@@ -22,6 +22,23 @@ const HEADER_GAP: f32 = 4.0;
 const HEADER_BTN_SIZE: f32 = 24.0;
 const MORE_BTN_SIZE: f32 = 28.0;
 
+// Keep the shifted header inside the card when the UI snaps its absolute bounds.
+fn shifted_header_span(
+    note_left: f32,
+    note_width: f32,
+    header_left: f32,
+    min_width: f32,
+    dpr: f32,
+) -> (f32, f32) {
+    let right = ((note_left + note_width) * dpr).floor() / dpr;
+    let left = (header_left * dpr).ceil() / dpr;
+    if right - left >= min_width {
+        (left, right - left)
+    } else {
+        (note_left, right - note_left)
+    }
+}
+
 impl PlaygroundView {
     /// BlockSuite `0.27.5` Active Note expanded outer frame padding (`20px` unscaled world units).
     pub(crate) const ACTIVE_NOTE_EXTRA_PADDING: f32 = 20.0;
@@ -96,13 +113,16 @@ impl PlaygroundView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (folded_only, is_active, _) = flags;
-        let (hx, hy, hw, hh) = Self::compute_page_note_header_bounds(
+        let (mut hx, hy, mut hw, hh) = Self::compute_page_note_header_bounds(
             (geom.sx, geom.sy, geom.sw, geom.sh),
             geom.scale,
             geom.zoom,
             flags,
             frame_pills,
         )?;
+        if hx > geom.sx {
+            (hx, hw) = shifted_header_span(geom.sx, geom.sw, hx, hh, self.last_scale_factor);
+        }
 
         let vis = hx >= 0.0 && hy >= 0.0 && hx + hw <= vp.0 && hy + hh <= vp.1;
         let scale = hh / Self::PAGE_NOTE_HEADER_HEIGHT;
@@ -472,5 +492,50 @@ impl PlaygroundView {
             }
         }
         elements
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shifted_note_header_stays_inside_the_card_after_pixel_snapping() {
+        let (note_left, note_top, note_width, note_height) = (30.25, 100.0, 210.5, 125.0);
+        let note = (note_left, note_top, note_width, note_height);
+        for dpr in [1.0, 1.25, 2.0] {
+            for pill_width in [55.0, 80.0, 150.0] {
+                let ((left, _, width, height), pill_right) = {
+                    let pill = (note_left, 60.0, pill_width, 32.0);
+                    (
+                        PlaygroundView::compute_page_note_header_bounds(
+                            note,
+                            1.0,
+                            1.0,
+                            (false, false, false),
+                            &[pill],
+                        )
+                        .unwrap(),
+                        pill.0 + pill.2,
+                    )
+                };
+                assert!(left > pill_right);
+                assert!(left + width <= note_left + note_width);
+                let (x, w) = shifted_header_span(note_left, note_width, left, height, dpr);
+                assert!(x >= left);
+                assert!(w >= height);
+                assert!(x + w <= note_left + note_width);
+            }
+
+            let (x, w) = shifted_header_span(
+                note_left,
+                note_width,
+                note_left + note_width - 48.0,
+                48.0,
+                dpr,
+            );
+            assert_eq!(x, note_left);
+            assert!(x + w <= note_left + note_width);
+        }
     }
 }

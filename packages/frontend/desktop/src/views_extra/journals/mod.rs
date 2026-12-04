@@ -235,14 +235,16 @@ impl DesktopShellView {
         pane_idx: usize,
         width: f32,
         show_doc_today: bool,
-        split_visible: bool,
+        _split_visible: bool,
         palette: DesktopPalette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        // Keep one pixel between the split indicator and the calendar after layout snapping.
         div()
             .min_w_0()
-            .pt(px(if split_visible { 2.0 } else { 0.0 }))
+            .flex()
+            .items_center()
+            // Keep equal gaps after the header divider and the layout snap.
+            .pt(px(2.0))
             .overflow_hidden()
             .child(ui::ViewElement::new(CalendarView {
                 kind: CalendarKind::Week {
@@ -391,7 +393,7 @@ impl RenderOnce for CalendarView {
                         palette,
                     )
                     .w(px(cell_width))
-                    .h(px(38.0))
+                    .h(px(36.0))
                     .child(div().text_size(px(10.0)).child(label))
                     .child(date.to_string())
                     .on_click(select(target))

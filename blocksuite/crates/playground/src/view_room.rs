@@ -450,10 +450,10 @@ pub(crate) fn web_is_touch_modality(window: &web_sys::Window, viewport_width: f3
 }
 
 #[cfg(target_family = "wasm")]
-fn web_options() -> PlaygroundOptions {
+fn web_options() -> (PlaygroundOptions, Option<PlaygroundTheme>) {
     let mut options = PlaygroundOptions::default();
     let Some(window) = web_sys::window() else {
-        return options;
+        return (options, None);
     };
     let inner_w = window
         .inner_width()
@@ -469,11 +469,9 @@ fn web_options() -> PlaygroundOptions {
         .ok()
         .and_then(|search| web_sys::UrlSearchParams::new_with_str(&search).ok())
     else {
-        return options;
+        return (options, None);
     };
-    if let Some(theme) = params.get("theme").and_then(|v| PlaygroundTheme::parse(&v)) {
-        options.theme = theme;
-    }
+    let theme_override = params.get("theme").and_then(|v| PlaygroundTheme::parse(&v));
     if let Some(mode) = params.get("mode").and_then(|v| PlaygroundMode::parse(&v)) {
         options.mode = mode;
     }
@@ -504,7 +502,7 @@ fn web_options() -> PlaygroundOptions {
         });
         options.room = Some(RoomConfig::new(&room, relay.as_deref()));
     }
-    options
+    (options, theme_override)
 }
 
 #[cfg(target_family = "wasm")]
@@ -539,6 +537,14 @@ pub(crate) fn fresh_client_id() -> u64 {
     )
 }
 
+#[cfg(target_family = "wasm")]
+fn system_theme(appearance: ui::WindowAppearance) -> PlaygroundTheme {
+    match appearance {
+        ui::WindowAppearance::Light | ui::WindowAppearance::VibrantLight => PlaygroundTheme::Light,
+        ui::WindowAppearance::Dark | ui::WindowAppearance::VibrantDark => PlaygroundTheme::Dark,
+    }
+}
+
 /// Opens the fullscreen playground window on the page canvas.
 ///
 /// The standalone playground page calls this after it registered its fonts with
@@ -555,9 +561,20 @@ pub fn wasm_main() -> Result<(), wasm_bindgen::JsError> {
         if let Err(err) = register_bundled_fonts(cx) {
             panic!("failed to register bundled fonts on web: {err:#}");
         }
-        let options = web_options();
-        if let Err(err) = cx.open_window(ui::WindowOptions::default(), |_, cx| {
-            let view = cx.new(|cx| PlaygroundView::with_options(options, cx));
+        let (mut options, theme_override) = web_options();
+        if let Err(err) = cx.open_window(ui::WindowOptions::default(), |window, cx| {
+            options.theme = theme_override.unwrap_or_else(|| system_theme(window.appearance()));
+            let view = cx.new(|cx| {
+                let mut view = PlaygroundView::with_options(options, cx);
+                if theme_override.is_none() {
+                    view.theme_follows_system = true;
+                    cx.observe_window_appearance(window, |view, window, cx| {
+                        view.update_theme(system_theme(window.appearance()), true, cx);
+                    })
+                    .detach();
+                }
+                view
+            });
             crate::wasm_preview::set_standalone_pdf_target(view.downgrade(), cx);
             view
         }) {
@@ -565,4 +582,33 @@ pub fn wasm_main() -> Result<(), wasm_bindgen::JsError> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playground_appearance_follows_system_until_the_user_toggles() {
+        let session = crate::tests::open(
+            1280,
+            800,
+            PlaygroundOptions {
+                theme: PlaygroundTheme::Dark,
+                ..Default::default()
+            },
+        );
+        session.view(|view, cx| {
+            assert_eq!(view.theme, PlaygroundTheme::Dark);
+            view.theme_follows_system = true;
+            for theme in [PlaygroundTheme::Light, PlaygroundTheme::Dark] {
+                view.update_theme(theme, true, cx);
+                assert_eq!(view.theme, theme);
+            }
+            view.set_theme(view.theme.toggled(), cx);
+            assert_eq!(view.theme, PlaygroundTheme::Light);
+            view.update_theme(PlaygroundTheme::Dark, true, cx);
+            assert_eq!(view.theme, PlaygroundTheme::Light);
+        });
+    }
 }
