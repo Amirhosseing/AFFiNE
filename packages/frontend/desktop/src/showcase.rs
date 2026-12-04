@@ -471,6 +471,27 @@ impl DesktopDocStore {
         )?;
         s.add_block("p-board", BlockSpec::Paragraph { paragraph_type: ParagraphType::Text, text: "Edgeless whiteboard elements render alongside live Page notes on a shared GPU canvas.".into() }, Some("note-board"), None, 14)?;
         seed_surface_diagram(&mut s, "surface-board", 20);
+        for (id, title, xywh, index) in [
+            (
+                "frame-workbench",
+                "Workbench flow",
+                "[580,55,300,335]",
+                "a1",
+            ),
+            ("frame-notes", "Spatial notes", "[0,40,520,340]", "a0"),
+        ] {
+            s.add_block(
+                id,
+                BlockSpec::Frame {
+                    title: title.into(),
+                    xywh: Some(xywh.into()),
+                    presentation_index: Some(index.into()),
+                },
+                Some("surface-board"),
+                None,
+                36,
+            )?;
+        }
 
         self.register_seeded(
             DesktopDocMeta {

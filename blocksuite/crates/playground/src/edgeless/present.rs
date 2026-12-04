@@ -192,7 +192,9 @@ impl PlaygroundView {
 
     pub(crate) fn update_presentation_camera(&mut self, viewport: Size<Pixels>) {
         self.sync_presentation_frames();
-        if self.edgeless_presentation.viewport != Some(viewport) {
+        if !self.edgeless.camera_initialized
+            || self.edgeless_presentation.viewport != Some(viewport)
+        {
             self.center_presentation_frame(viewport);
         }
     }

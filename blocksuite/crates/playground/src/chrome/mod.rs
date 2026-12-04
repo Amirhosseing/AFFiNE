@@ -382,12 +382,12 @@ impl PlaygroundView {
 
         let vp_origin = point(px(0.0), px(self.topbar_height()));
         let vp_size = size(px(viewport_width.max(1.0)), px(viewport_height.max(1.0)));
-        if viewport_width > 0.0 && viewport_height > 0.0 {
-            self.edgeless.ensure_camera_initialized(&snapshot, vp_size);
-        }
         let presenting = self.edgeless.authoring.tool == edgeless::EdgelessTool::Present;
         if presenting {
             self.update_presentation_camera(vp_size);
+        }
+        if viewport_width > 0.0 && viewport_height > 0.0 {
+            self.edgeless.ensure_camera_initialized(&snapshot, vp_size);
         }
         let now_ms = self.now_ms(cx);
         self.edgeless.authoring.last_frame_now_ms = now_ms;

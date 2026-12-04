@@ -25,6 +25,7 @@ mod doc_width;
 pub enum DocInspectorTab {
     Outline,
     Info,
+    Frame,
     Journal,
 }
 

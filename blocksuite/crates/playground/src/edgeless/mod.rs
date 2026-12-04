@@ -64,6 +64,12 @@ use commands::{
     find_block, max_spatial_index, next_index_after, next_spatial_index, prev_index_before,
 };
 
+impl crate::PlaygroundView {
+    pub fn edgeless_selection(&self) -> &std::collections::BTreeSet<String> {
+        &self.edgeless.authoring.selection
+    }
+}
+
 impl EdgelessToolbarHost for crate::PlaygroundView {
     fn edgeless_present_icon() -> &'static [u8] {
         PRESENTATION_ICON

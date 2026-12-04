@@ -398,6 +398,7 @@ impl DesktopEditorHost {
         let last_mode_obs = last_synced_mode.clone();
         let observed_workspace = workspace_id.clone();
         let was_presenting = Cell::new(false);
+        let mut last_frame_selection = std::collections::BTreeSet::new();
         let subscription = cx.observe(&entity, move |this: &mut DesktopShellView, view, cx| {
             if pane_id.is_some() {
                 use blocksuite_editor::edgeless::{EdgelessTool, EdgelessToolbarHost};
@@ -405,6 +406,17 @@ impl DesktopEditorHost {
                 if presenting != was_presenting.replace(presenting) && presenting {
                     view.update(cx, |view, cx| view.set_presentation_fullscreen(true, cx));
                     cx.notify();
+                }
+            }
+            if pane_id.is_some() {
+                let selection = view.read(cx).edgeless_selection();
+                if &last_frame_selection != selection {
+                    last_frame_selection.clone_from(selection);
+                    if pane_id == Some(this.state.split.active().id)
+                        && this.state.inspector_tab == Some(crate::DocInspectorTab::Frame)
+                    {
+                        cx.notify();
+                    }
                 }
             }
             if fullscreen_changed.replace(false) {
@@ -2493,6 +2505,10 @@ pub(crate) mod tests {
     ) {
         view.edit_document(cx, |doc| {
             let page = doc.workspace.page_mut("doc-board").unwrap();
+            for id in ["frame-notes", "frame-workbench"] {
+                page.delete_block_subtree("surface-board", id, 4_998)
+                    .unwrap();
+            }
             page.add_surface_element(
                 "surface-board",
                 "shape-overview",
@@ -2772,7 +2788,7 @@ pub(crate) mod tests {
     fn escape_stops_presentation_before_closing_center_peek() {
         let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
         state.open_doc_in_active_pane("doc-arch");
-        state.open_peek_view("doc-board");
+        state.open_peek_view_with_mode("doc-sync", Some(crate::DocViewMode::Edgeless));
         let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
         window.request_frame();
         platform.run_until_parked();

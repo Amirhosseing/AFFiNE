@@ -1,3 +1,4 @@
+mod frame_panel;
 mod outline;
 mod properties;
 #[cfg(test)]
@@ -6,10 +7,13 @@ mod tests;
 pub(crate) use properties::render_doc_info_body;
 
 use ui::{
-    Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div, px, svg,
+    AppContext as _, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Stateful, StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
-use ui_tokens::{FONT_SANS, ThemeMode, icons::BULLETED_LIST};
+use ui_tokens::{
+    FONT_SANS, ThemeMode,
+    icons::{BULLETED_LIST, FRAME},
+};
 
 #[cfg(test)]
 pub(super) use super::FALLBACK_TAG_RGB;
@@ -31,8 +35,6 @@ struct SwitcherStyle {
     track_bg: Hsla,
     active_bg: Hsla,
     hover_bg: Hsla,
-    active_text: Hsla,
-    inactive_text: Hsla,
     active_icon: Hsla,
     inactive_icon: Hsla,
 }
@@ -61,16 +63,6 @@ impl SwitcherStyle {
                 tokens,
                 "--affine-v2-switch-buttonBackground-hover",
                 tokens.hover,
-            ),
-            active_text: crate::theme_color(
-                tokens,
-                "--affine-v2-switch-fontColor-primary",
-                tokens.text_primary,
-            ),
-            inactive_text: crate::theme_color(
-                tokens,
-                "--affine-v2-switch-fontColor-tertiary",
-                tokens.text_secondary,
             ),
             active_icon: crate::theme_color(
                 tokens,
@@ -115,6 +107,14 @@ pub(crate) fn render_doc_inspector(
             palette,
         })
         .into_any_element(),
+        (DocInspectorTab::Frame, Some(id)) => ui::ViewElement::new(frame_panel::FramePanel {
+            shell: cx.entity(),
+            doc: id.to_owned(),
+            workspace: store.active_workspace().id.clone(),
+            scroll_key: key.into(),
+            palette,
+        })
+        .into_any_element(),
         _ => {
             let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
             if let (DocInspectorTab::Journal, _) = (tab, doc_id) {
@@ -149,8 +149,8 @@ pub(crate) fn render_doc_inspector(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
-                        .p(px(2.0))
+                        .gap(px(8.0))
+                        .p(px(4.0))
                         .rounded(px(8.0))
                         .bg(switcher.track_bg)
                         .child(inspector_tab_btn(
@@ -168,6 +168,15 @@ pub(crate) fn render_doc_inspector(
                             INFO_ICON_SVG,
                             tab,
                             DocInspectorTab::Info,
+                            switcher,
+                            cx,
+                        ))
+                        .child(inspector_tab_btn(
+                            "desktop.inspector.tab.frame",
+                            "Frame",
+                            FRAME.svg.as_bytes(),
+                            tab,
+                            DocInspectorTab::Frame,
                             switcher,
                             cx,
                         ))
@@ -215,34 +224,47 @@ fn inspector_tab_btn(
         .tab_stop(true)
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .h(px(28.0))
-        .px(px(6.0))
+        .justify_center()
+        .size(px(28.0))
         .rounded(px(6.0))
-        .text_size(px(13.0))
         .cursor_pointer();
     if active {
         btn = btn
             .bg(style.active_bg)
-            .shadow(crate::theme_shadow(style.mode, "--affine-button-shadow"))
-            .text_color(style.active_text);
+            .shadow(crate::theme_shadow(style.mode, "--affine-button-shadow"));
     } else {
         let hover_bg = style.hover_bg;
         btn = btn
             .bg(ui::transparent_black())
-            .text_color(style.inactive_text)
             .hover(move |s| s.bg(hover_bg));
     }
-    btn.child(svg().data(icon).size(px(16.0)).text_color(if active {
+    btn.interactivity()
+        .tooltip(move |_, app| app.new(|_| TabTooltip(label, style.mode)).into());
+    btn.child(svg().data(icon).size(px(20.0)).text_color(if active {
         style.active_icon
     } else {
         style.inactive_icon
     }))
-    .child(label)
     .on_click(cx.listener(move |this, _, _, cx| {
         this.state.inspector_tab = Some(target);
         cx.notify();
     }))
+}
+
+struct TabTooltip(&'static str, ThemeMode);
+
+impl ui::Render for TabTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let palette = crate::palette_for(self.1);
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(4.0))
+            .bg(palette.bg_elevated)
+            .text_color(palette.text_primary)
+            .text_size(px(12.0))
+            .child(self.0)
+    }
 }
 
 pub(super) fn section_title(label: &'static str, palette: DesktopPalette) -> Div {

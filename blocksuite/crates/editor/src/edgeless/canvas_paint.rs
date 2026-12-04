@@ -647,6 +647,83 @@ pub fn build_edgeless_layer_prepared(
         .into_any_element()
 }
 
+impl PreparedEdgelessScene {
+    /// Paint the frame contents in scene order under the caller's preview transform and clip.
+    pub fn paint_frame_contents(
+        &self,
+        viewport: Bounds<ui::Pixels>,
+        window: &mut Window,
+        cx: &mut ui::App,
+    ) {
+        let visible = world_rect(viewport);
+        for item in self.order.iter().copied() {
+            let (rect, scale, degrees, layout, padding) = match item {
+                PaintItem::Note(i) => {
+                    let note = &self.notes[i];
+                    if !note.rect.intersects(visible) {
+                        continue;
+                    }
+                    let bounds = Bounds::new(
+                        point(px(note.rect.x), px(note.rect.y)),
+                        size(px(note.rect.w), px(note.rect.h)),
+                    );
+                    window.paint_quad(
+                        ui::fill(bounds, note.fill).corner_radii(px(note.border_radius)),
+                    );
+                    (note.rect, note.scale, 0.0, &note.layout, NOTE_CARD_PADDING)
+                }
+                PaintItem::Text(i) => {
+                    let text = &self.texts[i];
+                    if !text.world_aabb.intersects(visible) {
+                        continue;
+                    }
+                    (text.rect, text.scale, text.rotate_deg, &text.layout, 0.0)
+                }
+                PaintItem::Surface(layer, index) => {
+                    self.surfaces[layer].paint_item(index, viewport, None, window, cx);
+                    continue;
+                }
+                PaintItem::Frame(_) | PaintItem::SurfaceBlock(_) => continue,
+            };
+            let scale_from_origin = TransformationMatrix::unit()
+                .translate(point(ScaledPixels(rect.x), ScaledPixels(rect.y)))
+                .scale(size(scale, scale))
+                .translate(point(ScaledPixels(-rect.x), ScaledPixels(-rect.y)));
+            let (x, y) = rect.center();
+            let transform = TransformationMatrix::unit()
+                .translate(point(ScaledPixels(x), ScaledPixels(y)))
+                .rotate(ui::radians(degrees.to_radians()))
+                .translate(point(ScaledPixels(-x), ScaledPixels(-y)))
+                .compose(scale_from_origin);
+            let origin = point(px(rect.x + padding), px(rect.y + padding));
+            window.with_paint_transformation(transform, |window| {
+                let mut paint = |window: &mut Window| {
+                    for block in &layout.blocks {
+                        block.body.paint_content(
+                            origin + point(px(block.x), px(block.y)),
+                            BlockPaint::default(),
+                            window,
+                            cx,
+                        );
+                    }
+                };
+                if padding > 0.0 {
+                    let bounds = Bounds::new(
+                        origin,
+                        size(
+                            px((rect.w / scale - 2.0 * padding).max(0.0)),
+                            px((rect.h / scale - 2.0 * padding).max(0.0)),
+                        ),
+                    );
+                    window.with_local_paint_mask(ContentMask { bounds }, paint);
+                } else {
+                    paint(window);
+                }
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ShapePreset;
