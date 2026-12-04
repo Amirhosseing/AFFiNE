@@ -2,6 +2,7 @@
 //! permanent delete, and WAL flush queue management). Journal binding, favorites, and folder
 //! placement live in `organize`.
 
+mod custom_properties;
 mod organize;
 mod persist;
 mod remote_apply;

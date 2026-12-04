@@ -3,19 +3,19 @@
 use std::ops::Range;
 
 use blocksuite_editor::{
-    inline_input::{Utf16ImeBuffer, utf16_len, utf16_to_byte},
+    inline_input::Utf16ImeBuffer,
     scroll::{ScrollAxis, wheel_delta},
 };
 use ui::{
     App, AppContext as _, Bounds, ClipboardItem, Context, Div, ElementInputHandler, Entity,
     EntityInputHandler, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Pixels, Point, Render, ScrollEvent, ShapedLine, Stateful, StatefulInteractiveElement, Styled,
-    TextAlign, TextRun, UTF16Selection, WeakEntity, Window, canvas, div, fill, point, px, size,
+    Pixels, Point, Render, ScrollEvent, Stateful, StatefulInteractiveElement, Styled,
+    UTF16Selection, WeakEntity, Window, canvas, div, px,
 };
 
 use super::{
     Properties, PropertiesLocation, PropertiesScrollState, PropertyFocusStop, TagEdit, Tags,
-    apply_tag_edit, button,
+    apply_tag_edit, button, input_line::InputLine,
 };
 use crate::{DesktopPalette, doc_store::DesktopDocStore, workbench::DesktopShellView};
 
@@ -405,83 +405,7 @@ impl TagInput {
     }
 
     fn line(&self, bounds: Bounds<Pixels>, palette: DesktopPalette, window: &Window) -> InputLine {
-        let shown = self.buffer.display_text();
-        let (selection, reversed) = self.buffer.shown_selection();
-        let caret = if reversed {
-            selection.start
-        } else {
-            selection.end
-        };
-        let mut font = ui::font(ui_tokens::FONT_SANS);
-        font.fallbacks = Some(blocksuite_editor::default_font_fallbacks());
-        let empty = shown.is_empty();
-        let text = if empty { PLACEHOLDER.to_owned() } else { shown };
-        let run = TextRun {
-            len: text.len(),
-            font,
-            color: if empty {
-                palette.text_muted
-            } else {
-                palette.text_primary
-            },
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window
-            .text_system()
-            .shape_line(text.into(), px(13.0), &[run], None);
-        let x = if empty {
-            px(0.0)
-        } else {
-            line.x_for_index(utf16_to_byte(&line.text, caret))
-        };
-        let scroll = (x - (bounds.size.width - px(1.0)).max(px(0.0))).max(px(0.0));
-        let origin = point(bounds.origin.x - scroll, bounds.origin.y);
-        InputLine {
-            line,
-            origin,
-            bounds,
-            empty,
-        }
-    }
-}
-
-struct InputLine {
-    line: ShapedLine,
-    origin: Point<Pixels>,
-    bounds: Bounds<Pixels>,
-    empty: bool,
-}
-
-impl InputLine {
-    fn index_at_x(&self, x: Pixels) -> usize {
-        if self.empty {
-            return 0;
-        }
-        let index = self.line.closest_index_for_x(x - self.origin.x);
-        utf16_len(&self.line.text[..index])
-    }
-
-    fn range_bounds(&self, range: Range<usize>) -> Bounds<Pixels> {
-        let x_at = |index| {
-            if self.empty {
-                self.origin.x
-            } else {
-                self.origin.x + self.line.x_for_index(utf16_to_byte(&self.line.text, index))
-            }
-        };
-        let (start, end) = (x_at(range.start), x_at(range.end));
-        let right = self.bounds.right();
-        let left = start.min(end).clamp(
-            self.bounds.origin.x,
-            (right - px(1.0)).max(self.bounds.origin.x),
-        );
-        let width = end.max(start).max(left + px(1.0)).min(right) - left;
-        Bounds::new(
-            point(left, self.bounds.origin.y),
-            size(width, self.bounds.size.height),
-        )
+        InputLine::new(&self.buffer, PLACEHOLDER, bounds, palette, window)
     }
 }
 
@@ -526,40 +450,14 @@ impl Render for TagInput {
                     move |bounds, layout, window, cx| {
                         entity.update(cx, |field, _| field.bounds = Some(bounds));
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
-                        if !selection.is_empty() {
-                            let bytes = utf16_to_byte(&layout.line.text, selection.start)
-                                ..utf16_to_byte(&layout.line.text, selection.end);
-                            for rect in layout.line.selection_rects_for_range(bytes) {
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(layout.origin.x + rect.origin.x, bounds.origin.y),
-                                        size(rect.size.width, bounds.size.height),
-                                    ),
-                                    palette.accent_soft,
-                                ));
-                            }
-                        }
-                        let _ = layout.line.paint(
-                            layout.origin,
-                            bounds.size.height,
-                            TextAlign::Left,
-                            None,
+                        layout.paint(
+                            selection.clone(),
+                            marked.clone(),
+                            focus.is_focused(window),
+                            palette,
                             window,
                             cx,
                         );
-                        if let Some(range) = marked {
-                            let mark = layout.range_bounds(range);
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(mark.origin.x, mark.bottom() - px(1.0)),
-                                    size(mark.size.width, px(1.0)),
-                                ),
-                                palette.accent,
-                            ));
-                        }
-                        if selection.is_empty() && focus.is_focused(window) {
-                            window.paint_quad(fill(layout.range_bounds(selection), palette.accent));
-                        }
                     },
                 )
                 .absolute()

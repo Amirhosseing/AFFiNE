@@ -1,13 +1,19 @@
+mod custom_rows;
+mod focus;
+mod input_line;
 mod links;
+mod menu_scroll;
+mod property_input;
+mod row_order;
 mod tag_input;
 
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 
 use blocksuite_editor::scroll::{ScrollAxis, wheel_delta};
 use ui::{
-    App, Context, Div, ElementId, Entity, EntityId, FocusHandle, Global, InteractiveElement,
-    IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, canvas, div, px, svg,
+    App, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, canvas, div, px, svg,
 };
 use ui_kit::VirtualList;
 
@@ -18,6 +24,7 @@ use crate::{
     DesktopFlexExt, DesktopPalette, settings_modal::page_width_picker, state::DesktopAppState,
     workbench::DesktopShellView,
 };
+use focus::{PropertyFocusStop, mount_properties_focus};
 use links::{LinkSection, backlinks_height};
 use tag_input::{TAG_ROW_GAP, TAG_ROW_HEIGHT, TAG_ROW_STRIDE, TagInput, TagOption, tag_options};
 
@@ -175,87 +182,6 @@ fn create_doc_tag(state: &mut DesktopAppState, doc: &str, name: &str) -> bool {
     created.is_some_and(|id| update_tag(state, doc, &id, true))
 }
 
-#[derive(Clone)]
-struct PropertyFocusStop {
-    handle: FocusHandle,
-    bounds: Rc<Cell<(f32, f32)>>,
-}
-
-impl PropertyFocusStop {
-    const BORDER_WIDTH: f32 = 1.0;
-
-    fn new(app: &App) -> Self {
-        Self {
-            handle: app.focus_handle().tab_stop(true),
-            bounds: Rc::default(),
-        }
-    }
-
-    fn measure(&self) -> impl IntoElement + use<> {
-        let position = self.bounds.clone();
-        canvas(
-            move |bounds, _, _| position.set((bounds.origin.y.into(), bounds.size.height.into())),
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .inset_0()
-        // The probe starts inside the control border. Measure its outer edges.
-        .top(px(-Self::BORDER_WIDTH))
-        .bottom(px(-Self::BORDER_WIDTH))
-    }
-}
-
-struct MountedProperties {
-    scroll: WeakEntity<PropertiesScrollState>,
-    stops: Vec<PropertyFocusStop>,
-}
-
-#[derive(Default)]
-struct PropertiesFocus(HashMap<(EntityId, bool), MountedProperties>);
-
-impl Global for PropertiesFocus {}
-
-impl DesktopShellView {
-    pub(crate) fn move_properties_focus(
-        &self,
-        anchor: &FocusHandle,
-        dialog: bool,
-        reverse: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !cx.has_global::<PropertiesFocus>() {
-            return false;
-        }
-        let Some(properties) = cx
-            .global::<PropertiesFocus>()
-            .0
-            .get(&(cx.entity_id(), dialog))
-        else {
-            return false;
-        };
-        let stops = &properties.stops;
-        // Check the current frame so a closed dialog cannot keep its old stops.
-        if stops.is_empty() || !anchor.contains(&stops[0].handle, window) {
-            return false;
-        }
-        let current = dialog
-            .then(|| stops.iter().position(|stop| stop.handle.is_focused(window)))
-            .flatten();
-        let target = match (current, reverse) {
-            (Some(index), false) => stops.get(index + 1),
-            (Some(index), true) => index.checked_sub(1).and_then(|index| stops.get(index)),
-            (None, false) => stops.first(),
-            (None, true) => stops.last(),
-        };
-        target
-            .map_or(anchor, |stop| &stop.handle)
-            .clone()
-            .focus(window, cx);
-        true
-    }
-}
-
 pub(super) struct PropertiesScrollState {
     pub(super) offset: f32,
     focused_stop: Cell<Option<FocusHandle>>,
@@ -331,6 +257,34 @@ impl RenderOnce for Properties {
             |_, cx| PropertiesScrollState::new(cx),
         );
         let palette = self.palette;
+        let custom_rows = self.shell.update(app, |shell, _| {
+            shell.state.store.custom_property_rows(&self.doc)
+        });
+        let state_ref = self.shell.read(app);
+        let store = &state_ref.state.store;
+        let Some(entry) = store.get_doc(&self.doc) else {
+            return div().flex_1().min_h_0().w_full().into_any_element();
+        };
+        let meta = &entry.meta;
+        let writable = !store.is_readonly_sqlite() && !meta.trashed;
+        let created = created_at(store, &self.doc);
+        let builtins = row_order::builtins(
+            &custom_rows,
+            !meta.tags.is_empty(),
+            created.is_some(),
+            meta.page_width.is_some(),
+            meta.journal_date.is_some(),
+        );
+        let tag_stop = writable.then(|| {
+            picker
+                .read(app)
+                .input
+                .as_ref()
+                .map_or(&scroll.read(app).add_tag, |input| &input.read(app).focus)
+                .clone()
+        });
+        let (ordered, custom, mut stops) =
+            self.custom_rows(&custom_rows, writable, &builtins, tag_stop, window, app);
         let state_ref = self.shell.read(app);
         let theme = state_ref.state.theme;
         let store = &state_ref.state.store;
@@ -338,7 +292,6 @@ impl RenderOnce for Properties {
             return div().flex_1().min_h_0().w_full().into_any_element();
         };
         let meta = &entry.meta;
-        let writable = !store.is_readonly_sqlite() && !meta.trashed;
         let mut tags = div().flex().flex_wrap().items_center().gap(px(4.0));
         let focused_tag = picker
             .read(app)
@@ -419,15 +372,10 @@ impl RenderOnce for Properties {
         let content_y = Rc::clone(&scroll_read.content_y);
 
         let state = picker.read(app);
-        let input = state.input.as_ref().filter(|_| writable);
-        let mut stops = Vec::with_capacity(3);
-        if writable {
-            stops.push(
-                input
-                    .map_or(&scroll_read.add_tag, |input| &input.read(app).focus)
-                    .clone(),
-            );
-        }
+        let tag_visible = ordered.iter().any(
+            |row| matches!(row, row_order::RenderedRow::Builtin(builtin) if builtin.id == "tags"),
+        );
+        let input = state.input.as_ref().filter(|_| writable && tag_visible);
         if !outgoing.is_empty() {
             stops.push(scroll_read.outgoing.focus.clone());
         }
@@ -445,8 +393,13 @@ impl RenderOnce for Properties {
         let offset = focused
             .filter(|stop| Some(&stop.handle) != previous.as_ref())
             .map_or(offset, |stop| {
-                let (y, height) = stop.bounds.get();
-                scroll_read.offset_to_reveal(offset, y - content_y.get(), height)
+                stop.bounds.get().map_or(offset, |bounds| {
+                    scroll_read.offset_to_reveal(
+                        offset,
+                        f32::from(bounds.origin.y) - content_y.get(),
+                        bounds.size.height.into(),
+                    )
+                })
             });
         let viewport_height = measured_viewport
             .unwrap_or_else(|| f32::from(window.viewport_size().height).max(800.0));
@@ -457,41 +410,25 @@ impl RenderOnce for Properties {
             .flex_col()
             .gap(px(10.0))
             .w_full()
-            .child(section_title("Workspace properties", palette))
-            .child(property(
-                "Created",
-                div().child(display_time(created_at(store, &self.doc))),
-                palette,
-            ))
-            .child(property(
-                "Updated",
-                div().child(display_time(Some(meta.updated_at_ms))),
-                palette,
-            ))
-            .child(property("Tags", tags, palette));
-        if let Some(input) = input {
-            properties = properties.child(self.tag_picker(
-                input,
-                &meta.tags,
-                offset,
-                &viewport_cell,
-                &tag_list_top_cell,
-                app,
-            ));
-        } else {
+            .child(section_title("Workspace properties", palette));
+        let mut tags = Some(tags);
+        if input.is_none() {
             tag_list_top_cell.set(None);
         }
-        if state.error {
-            properties = properties.child(
-                div()
-                    .text_color(palette.danger)
-                    .child("Could not update tags."),
-            );
-        }
-        properties = properties.child(
-            property(
-                "Page width",
-                div().child(page_width_picker(
+        for row in ordered {
+            let builtin = match row {
+                row_order::RenderedRow::Custom(row) => {
+                    properties = properties.child(row);
+                    continue;
+                }
+                row_order::RenderedRow::Builtin(builtin) => builtin,
+            };
+            let id = builtin.id;
+            let value = match id {
+                "createdAt" => div().child(display_time(created)),
+                "updatedAt" => div().child(display_time(Some(meta.updated_at_ms))),
+                "tags" => tags.take().unwrap_or_else(div),
+                "pageWidth" => div().child(page_width_picker(
                     &self.shell,
                     &self.doc,
                     &self.workspace,
@@ -500,10 +437,40 @@ impl RenderOnce for Properties {
                     writable,
                     palette,
                 )),
-                palette,
-            )
-            .items_center(),
-        );
+                "docPrimaryMode" => div().child(match meta.default_mode {
+                    affine_store::directory::DocMode::Page => "Page",
+                    affine_store::directory::DocMode::Edgeless => "Edgeless",
+                }),
+                "journal" => {
+                    div().child(meta.journal_date.clone().unwrap_or_else(|| "Empty".into()))
+                }
+                _ => continue,
+            };
+            properties = properties.child(
+                property(builtin.label, value, palette)
+                    .snapshot(ui::snap_id!("{prefix}.builtin.{id}"), parent_snapshot),
+            );
+            if id == "tags" {
+                if let Some(input) = input {
+                    properties = properties.child(self.tag_picker(
+                        input,
+                        &meta.tags,
+                        offset,
+                        &viewport_cell,
+                        &tag_list_top_cell,
+                        app,
+                    ));
+                }
+                if state.error {
+                    properties = properties.child(
+                        div()
+                            .text_color(palette.danger)
+                            .child("Could not update tags."),
+                    );
+                }
+            }
+        }
+        properties = properties.child(custom);
         if matches!(self.location, PropertiesLocation::Inspector) {
             properties = properties.p(px(16.0));
         }
@@ -521,15 +488,7 @@ impl RenderOnce for Properties {
             ));
 
         let dialog = matches!(self.location, PropertiesLocation::PageInformation(_));
-        let mounted = &mut app.default_global::<PropertiesFocus>().0;
-        mounted.retain(|_, properties| properties.scroll.upgrade().is_some());
-        mounted.insert(
-            (self.shell.entity_id(), dialog),
-            MountedProperties {
-                scroll: scroll.downgrade(),
-                stops,
-            },
-        );
+        mount_properties_focus(self.shell.entity_id(), dialog, &scroll, stops, app);
 
         let measured_limit = Rc::new(Cell::new(0.0_f32));
         let wheel_scroll = scroll.clone();
@@ -757,7 +716,7 @@ impl Properties {
     }
 }
 
-fn property(label: &'static str, value: Div, palette: DesktopPalette) -> Div {
+fn property(label: &str, value: Div, palette: DesktopPalette) -> Div {
     div()
         .flex()
         .items_start()
@@ -770,7 +729,7 @@ fn property(label: &'static str, value: Div, palette: DesktopPalette) -> Div {
                 .flex_shrink(0.0)
                 .whitespace_nowrap()
                 .text_color(palette.text_muted)
-                .child(label),
+                .child(label.to_owned()),
         )
         .child(value.flex_1().min_w_0().text_color(palette.text_primary))
 }
