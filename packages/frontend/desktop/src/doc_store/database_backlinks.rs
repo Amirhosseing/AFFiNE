@@ -7,21 +7,23 @@
 //! for them, once per revision of the row's document.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::Deref,
     rc::Rc,
+    slice,
     sync::{TryLockError, Weak},
 };
 
 use affine_store::workspace_db::{WorkspaceDb, WorkspaceDbTableName};
 use blocksuite_editor::database::TAG_COLOR_PALETTE;
 use blocksuite_playground_doc::{
-    read::{BlockContent, DatabaseCellValue, DatabaseColumn, DatabaseData},
+    read::{BlockContent, BlockNode, DatabaseCellValue, DatabaseColumn, DatabaseData},
     schema::DatabaseCellSpec,
     try_random_client_id,
 };
-use serde::Deserialize;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 use super::{DesktopDocStore, navigation::resolve_tag_color};
 
@@ -38,7 +40,7 @@ pub(crate) const DATABASE_BACKLINK_CELL_TYPES: [&str; 8] = [
 ];
 
 /// Search limit of `0.27.5` `DocsSearchService::watchDatabasesTo`.
-const DATABASE_BACKLINK_LIMIT: usize = 100;
+const MAX_DATABASE_BACKLINK_CANDIDATES: usize = 100;
 
 /// One row of an `affine:database` block in another document that links to a document.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,15 +138,7 @@ struct Built {
     rows: Rc<[DatabaseBacklink]>,
 }
 
-#[derive(Deserialize)]
-struct TemplateFlag {
-    #[serde(rename = "isTemplate")]
-    is_template: Option<bool>,
-}
-
-/// A sort key that orders names as `String.prototype.localeCompare` does for Latin text in
-/// the default locale: first by letters without accents or case, then by accents, then with
-/// lowercase before uppercase.
+/// A sort key for Latin names. It compares base letters, accents, and case in that order.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct NameKey {
     base: String,
@@ -154,6 +148,11 @@ struct NameKey {
 
 impl NameKey {
     fn new(name: &str) -> Self {
+        let name = if is_nfc(name) {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(name.nfc().collect::<String>())
+        };
         let accents = name.to_lowercase();
         let mut base = String::with_capacity(accents.len());
         for c in accents.chars() {
@@ -206,9 +205,8 @@ fn push_base_letters(out: &mut String, c: char) {
 
 fn is_template(db: &WorkspaceDb, doc_id: &str) -> bool {
     db.db_table(WorkspaceDbTableName::DocProperties)
-        .and_then(|table| table.get_row::<TemplateFlag>(doc_id).ok().flatten())
-        .and_then(|flag| flag.is_template)
-        == Some(true)
+        .and_then(|table| table.get_row_bool(doc_id, "isTemplate"))
+        .unwrap_or(false)
 }
 
 fn template_revision(db: &WorkspaceDb) -> Option<u64> {
@@ -242,8 +240,8 @@ impl DesktopDocStore {
 
     /// Rows of `affine:database` blocks in other documents that link to `doc_id`, as `0.27.5` `DocDatabaseBacklinksService` finds them: a row block whose own
     /// text or embed references the document, with or without a `?` or `#` part after the
-    /// document ID. Trashed and template documents and rows without a shown column are left
-    /// out, and at most the first 100 rows by database name are kept.
+    /// document ID. The search keeps up to 100 candidates before it removes self-references
+    /// and templates and sorts by database name.
     ///
     /// The flag is `false` while another thread holds the document properties of the
     /// connected session. The rows are then the previous rows of `doc_id` in `cache`, or,
@@ -297,13 +295,7 @@ impl DesktopDocStore {
             .filter(|row| !flags.contains(&row.doc_id))
             .map(|row| (NameKey::new(&row.database_name), row))
             .collect();
-        rows.sort_by(|(a_key, a), (b_key, b)| {
-            a_key
-                .cmp(b_key)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-                .then_with(|| a.row_id.cmp(&b.row_id))
-        });
-        rows.truncate(DATABASE_BACKLINK_LIMIT);
+        rows.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
         let rows: Rc<[DatabaseBacklink]> = rows.into_iter().map(|(_, row)| row).collect();
         let keys: BTreeSet<&str> = rows.iter().map(|row| row.key.as_str()).collect();
         cache.cells.retain(|key, _| keys.contains(key.as_str()));
@@ -369,54 +361,76 @@ impl DesktopDocStore {
         cells
     }
 
-    /// The linked rows of `target` before the template filter, the sort, and the limit, and
-    /// the documents that link to `target` with their revisions.
+    /// Collect candidates in document ID and block tree order. Keep source revisions for the
+    /// cache even when a candidate has no shown columns.
     fn collect_database_backlinks(
         &self,
         target: &str,
     ) -> (Vec<DatabaseBacklink>, Vec<(String, u64)>) {
         let mut found = Vec::new();
         let mut sources = Vec::new();
+        let mut candidates = 0;
         for entry in self.docs.values() {
-            if entry.meta.trashed || entry.meta.id == target {
+            if entry.meta.trashed {
                 continue;
             }
-            let rows: BTreeSet<&str> = self
+            let roots = entry.snapshot.root.iter().chain(&entry.snapshot.detached);
+            if entry.meta.id == target {
+                // The link graph omits links to the same document. Track the snapshot
+                // revision even when the document has no self-references.
+                sources.push((entry.meta.id.clone(), entry.revision));
+                candidates += blocks_with_parents(roots)
+                    .filter(|(row, parent)| {
+                        parent.is_some_and(|node| matches!(node.content, BlockContent::Database(_)))
+                            && is_self_referencing_row(row, target)
+                    })
+                    .take(MAX_DATABASE_BACKLINK_CANDIDATES - candidates)
+                    .count();
+                if candidates == MAX_DATABASE_BACKLINK_CANDIDATES {
+                    return (found, sources);
+                }
+                continue;
+            }
+            // The link graph keeps the order in which the snapshot traversal found the edges.
+            let mut links = self
                 .link_graph
                 .outbound_edges(&entry.meta.id)
                 .iter()
                 .filter(|edge| edge.target_doc_id.split(['?', '#']).next() == Some(target))
                 .map(|edge| edge.source_block_id.as_str())
-                .collect();
-            if rows.is_empty() {
+                .peekable();
+            if links.peek().is_none() {
                 continue;
             }
             sources.push((entry.meta.id.clone(), entry.revision));
-            let nodes = entry.snapshot.root.iter().chain(&entry.snapshot.detached);
-            for node in nodes.flat_map(|root| root.walk()) {
-                let BlockContent::Database(data) = &node.content else {
-                    continue;
+            for (row, parent) in blocks_with_parents(roots) {
+                let Some(linked_id) = links.peek() else {
+                    break;
                 };
-                let shown = data.columns.iter().any(|column| {
-                    DATABASE_BACKLINK_CELL_TYPES.contains(&column.column_type.as_str())
-                });
-                if !shown {
+                if *linked_id != row.id.as_str() {
                     continue;
                 }
-                for row in node
-                    .children
-                    .iter()
-                    .filter(|row| rows.contains(row.id.as_str()))
+                if let Some(database) = parent
+                    && let BlockContent::Database(data) = &database.content
                 {
-                    found.push(DatabaseBacklink {
-                        doc_id: entry.meta.id.clone(),
-                        doc_title: entry.meta.title.clone(),
-                        database_id: node.id.clone(),
-                        database_name: data.title.plain.clone(),
-                        row_id: row.id.clone(),
-                        key: format!("{}/{}/{}", entry.meta.id, node.id, row.id),
-                    });
+                    candidates += 1;
+                    if data.columns.iter().any(|column| {
+                        DATABASE_BACKLINK_CELL_TYPES.contains(&column.column_type.as_str())
+                    }) {
+                        found.push(DatabaseBacklink {
+                            doc_id: entry.meta.id.clone(),
+                            doc_title: entry.meta.title.clone(),
+                            database_id: database.id.clone(),
+                            database_name: data.title.plain.clone(),
+                            row_id: row.id.clone(),
+                            key: format!("{}/{}/{}", entry.meta.id, database.id, row.id),
+                        });
+                    }
+                    if candidates == MAX_DATABASE_BACKLINK_CANDIDATES {
+                        return (found, sources);
+                    }
                 }
+                while links.next_if_eq(&row.id.as_str()).is_some() {}
             }
         }
         (found, sources)
@@ -545,6 +559,48 @@ impl DesktopDocStore {
     }
 }
 
+/// Check the row text and document embeds that the Web block index reads.
+fn is_self_referencing_row(row: &BlockNode, target: &str) -> bool {
+    let matches_target = |id: &str| id.trim().split(['?', '#']).next() == Some(target);
+    match &row.content {
+        BlockContent::EmbedLinkedDoc { page_id, .. }
+        | BlockContent::EmbedSyncedDoc { page_id, .. } => matches_target(page_id),
+        BlockContent::Paragraph { .. } | BlockContent::List { .. } | BlockContent::Code { .. } => {
+            row.props
+                .get("prop:text")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|ops| {
+                    ops.iter().any(|op| {
+                        op.pointer("/attributes/reference/pageId")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(matches_target)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Walk blocks in depth-first order with their parents and retain one iterator per level.
+fn blocks_with_parents<'a>(
+    mut roots: impl Iterator<Item = &'a BlockNode>,
+) -> impl Iterator<Item = (&'a BlockNode, Option<&'a BlockNode>)> {
+    let mut stack: Vec<(&BlockNode, slice::Iter<'_, BlockNode>)> = Vec::new();
+    std::iter::from_fn(move || {
+        while let Some((parent, children)) = stack.last_mut() {
+            if let Some(child) = children.next() {
+                let parent = *parent;
+                stack.push((child, child.children.iter()));
+                return Some((child, Some(parent)));
+            }
+            stack.pop();
+        }
+        let root = roots.next()?;
+        stack.push((root, root.children.iter()));
+        Some((root, None))
+    })
+}
+
 fn column_of<'a>(data: &'a DatabaseData, column_id: &str) -> Option<&'a DatabaseColumn> {
     data.columns.iter().find(|column| column.id == column_id)
 }
@@ -566,4 +622,14 @@ fn utf16_splice(old: &str, new: &str) -> (u64, u64, String) {
         utf16(&old[prefix..old.len() - suffix]),
         new[prefix..new.len() - suffix].iter().collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NameKey;
+
+    #[test]
+    fn canonically_equivalent_names_have_equal_keys() {
+        assert_eq!(NameKey::new("Å"), NameKey::new("A\u{030a}"));
+    }
 }

@@ -86,6 +86,7 @@ dependencies = [
  "ui",
  "ui-kit",
  "ui-tokens",
+ "unicode-normalization",
  "wasm-bindgen",
  "y-octo",
 ]

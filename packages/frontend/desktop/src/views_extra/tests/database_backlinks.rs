@@ -272,10 +272,10 @@ fn database_backlinks_match_references_with_a_query_or_fragment_after_the_docume
 }
 
 #[test]
-fn database_backlinks_sort_before_the_limit_and_skip_templates_and_rows_without_columns() {
+fn database_backlinks_limit_candidates_before_sorting_and_filtering_templates() {
     let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
     let store = &mut state.store;
-    let many: Vec<String> = (0..100).map(|i| format!("zeta-{i:03}")).collect();
+    let many: Vec<String> = (0..99).map(|i| format!("zeta-{i:03}")).collect();
     add_database_rows(
         store,
         PARENT,
@@ -297,20 +297,17 @@ fn database_backlinks_sort_before_the_limit_and_skip_templates_and_rows_without_
     add_database_rows(
         store,
         "doc-journal-today",
-        "db-bare",
-        "Bare",
-        vec![
-            column("col-title", "title", "Title", json!({})),
-            column("col-cover", "image", "Cover", json!({})),
-        ],
+        "db-beta",
+        "Beta",
+        roadmap_columns(),
         BTreeMap::new(),
-        (TARGET, &["bare-0".into()]),
+        (TARGET, &["beta-0".into()]),
     );
     let rows = store.database_backlinks(TARGET);
     assert_eq!(rows.len(), 100);
     assert_eq!(rows[0].database_name, "Alpha");
     assert_eq!(rows[1].row_id, "zeta-000");
-    assert!(rows.iter().all(|row| row.database_name != "Bare"));
+    assert_eq!(rows.last().map(|row| row.row_id.as_str()), Some("zeta-098"));
 
     let db = store.directory.db_mut();
     let template = [("isTemplate", Some(json!(true)))];
@@ -326,8 +323,35 @@ fn database_backlinks_sort_before_the_limit_and_skip_templates_and_rows_without_
         .unwrap();
     }
     let rows = store.database_backlinks(TARGET);
-    assert_eq!(rows.len(), 100);
+    assert_eq!(rows.len(), 99);
     assert!(rows.iter().all(|row| row.database_name == "Zeta"));
+}
+
+#[test]
+fn database_backlinks_keep_discovery_order_for_equal_database_names() {
+    for names in [["Å", "A\u{030a}"], ["A\u{030a}", "Å"]] {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let store = &mut state.store;
+        for (id, name, doc, rows) in [
+            ("db-z", names[0], PARENT, &["row-z", "row-y"][..]),
+            ("db-a", names[1], PARENT, &["row-b"][..]),
+            ("db-board", names[0], "doc-board", &["row-a"][..]),
+        ] {
+            let rows: Vec<_> = rows.iter().map(|row| (*row).to_owned()).collect();
+            add_database_rows(
+                store,
+                doc,
+                id,
+                name,
+                roadmap_columns(),
+                BTreeMap::new(),
+                (TARGET, &rows),
+            );
+        }
+        let rows = store.database_backlinks(TARGET);
+        let actual: Vec<_> = rows.iter().map(|row| row.row_id.as_str()).collect();
+        assert_eq!(actual, ["row-z", "row-y", "row-b", "row-a"], "{names:?}");
+    }
 }
 
 #[test]

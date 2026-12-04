@@ -1,8 +1,10 @@
 //! Database backlink rows in the inspector: the row cache and its rebuild triggers, the
 //! template read that never waits for a held session directory, the 100-row limit, the
-//! `localeCompare` order, and the Web `0.27.5` name column and reference tab stop.
+//! cold read allocations, the `localeCompare` order, and the Web `0.27.5` name column and reference tab stop.
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
@@ -57,10 +59,11 @@ fn shown_columns() -> Vec<DatabaseColumnSpec> {
 fn remote_edit(
     store: &mut DesktopDocStore,
     doc: &str,
+    client_id: u64,
     edit: impl FnOnce(&mut PageDocSession, &str),
 ) -> Result<()> {
     let entry = store.docs.get_mut(doc).context("document")?;
-    let mut replica = PageDocSession::new(doc, 0x7e57)?;
+    let mut replica = PageDocSession::new(doc, client_id)?;
     replica.apply_remote_update_v1(&entry.session.encode_update_v1()?)?;
     edit(&mut replica, &entry.note_id.clone());
     let diff = replica.encode_diff_v1(&entry.session.encode_state_vector_v1()?)?;
@@ -68,17 +71,17 @@ fn remote_edit(
     Ok(())
 }
 
-/// Add a database named `title` to `doc` whose `rows` reference `TARGET`.
+/// Add a database to `doc` whose rows reference `target`.
 fn add_database(
     store: &mut DesktopDocStore,
     doc: &str,
     (db, title): (&str, &str),
     columns: Vec<DatabaseColumnSpec>,
-    rows: &[String],
+    (target, rows): (&str, &[String]),
 ) -> Result<()> {
     let mut reference = AHashMap::default();
     reference.insert("type".to_owned(), Any::String("LinkedPage".into()));
-    reference.insert("pageId".to_owned(), Any::String(TARGET.into()));
+    reference.insert("pageId".to_owned(), Any::String(target.into()));
     let format = BTreeMap::from([("reference".to_owned(), Any::Object(Box::new(reference)))]);
     let cells = rows
         .iter()
@@ -88,7 +91,7 @@ fn add_database(
             (row.clone(), values)
         })
         .collect();
-    remote_edit(store, doc, |replica, note| {
+    remote_edit(store, doc, 0x7e57, |replica, note| {
         let spec = DatabaseSpec {
             title: title.into(),
             columns,
@@ -137,7 +140,7 @@ fn workspace(parents: usize, rows_each: usize) -> Result<(DesktopAppState, Vec<S
             &doc,
             (&db, &title),
             shown_columns(),
-            &rows,
+            (TARGET, &rows),
         )?;
         docs.push(doc);
     }
@@ -163,23 +166,134 @@ fn builds() -> (u64, u64) {
 }
 
 #[test]
-fn database_backlink_rows_keep_the_first_100_after_the_template_filter() -> Result<()> {
-    // One database per parent; `Database 000` belongs to a template document.
-    for (candidates, kept, last) in [
-        (100, 99, "Database 099"),
-        (101, 100, "Database 100"),
-        (102, 100, "Database 100"),
-    ] {
+fn database_backlink_rows_limit_candidates_before_filtering_templates() -> Result<()> {
+    // One database per parent. Mark the first candidate in document ID order as a template.
+    for candidates in [100, 101, 102] {
         let (mut state, docs) = workspace(candidates, 1)?;
-        set_template(&mut state.store, &docs[0], true)?;
+        let mut ordered: Vec<_> = docs.iter().enumerate().collect();
+        ordered.sort_by_key(|&(_, doc)| doc);
+        set_template(&mut state.store, ordered[0].1, true)?;
+        let mut expected: Vec<_> = ordered[1..100]
+            .iter()
+            .map(|(i, _)| format!("Database {i:03}"))
+            .collect();
+        expected.sort();
         let rows = state.store.database_backlinks(TARGET);
-        assert_eq!(rows.len(), kept, "{candidates}");
-        assert_eq!(rows[0].database_name, "Database 001", "{candidates}");
         let names: Vec<_> = rows.iter().map(|row| row.database_name.as_str()).collect();
-        assert_eq!(names.last(), Some(&last), "{candidates}");
+        assert_eq!(names, expected, "{candidates}");
         let cells: Vec<_> = rows[0].cells.iter().map(|(c, _)| c.name.as_str()).collect();
         assert_eq!(cells, ["Done", "Estimate", "Notes"], "{candidates}");
     }
+    Ok(())
+}
+
+#[test]
+fn database_backlink_rows_count_self_references_and_refresh_after_edits() -> Result<()> {
+    let target = "doc-arch";
+    for (count, remaining) in [(99, 1), (100, 0)] {
+        let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+        let store = &mut state.store;
+        let external = ["row-first", "row-second"];
+        add_database(
+            store,
+            "doc-board",
+            ("db-external", "External"),
+            shown_columns(),
+            (target, &external.map(str::to_owned)),
+        )?;
+
+        let mut cache = Default::default();
+        let mut assert_rows = |store: &DesktopDocStore, expected: &[&str]| {
+            let (rows, settled) = store.database_backlink_rows(target, &mut cache);
+            assert!(settled);
+            let ids: Vec<_> = rows.iter().map(|row| row.row_id.as_str()).collect();
+            assert_eq!(ids, expected);
+        };
+
+        assert_rows(store, &external);
+        let self_rows: Vec<_> = (0..count)
+            .map(|index| format!("self-row-{index}"))
+            .collect();
+        add_database(
+            store,
+            target,
+            ("db-self", "Self"),
+            shown_columns(),
+            (target, &self_rows),
+        )?;
+        assert_rows(store, &external[..remaining]);
+        let link_updates = store.derived_work().link_index_updates;
+        remote_edit(store, target, 0x7e58, |replica, note| {
+            replica.delete_block_subtree(note, "db-self", 200).unwrap();
+        })?;
+        assert_eq!(store.derived_work().link_index_updates, link_updates);
+        assert_rows(store, &external);
+    }
+    Ok(())
+}
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+struct CountingAllocator;
+
+fn record(bytes: usize) {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = BYTES.try_with(|total| total.set(total.get() + bytes as u64));
+    }
+}
+
+// SAFETY: Delegates directly to `System` while counting allocated bytes per thread in TLS.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record(new_size);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn allocated_bytes<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    BYTES.with(|total| total.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    let output = run();
+    COUNTING.with(|counting| counting.set(false));
+    (output, BYTES.with(Cell::get))
+}
+
+#[test]
+fn database_backlink_cold_reads_do_not_copy_unrelated_properties() -> Result<()> {
+    let (mut state, docs) = workspace(1, 1)?;
+    let store = &mut state.store;
+    let parent = &docs[0];
+    let property = store
+        .create_custom_property(parent, "Notes", "text")
+        .context("create unrelated property")?;
+    assert!(store.set_custom_property_value(parent, &property, "short"));
+    let (small, small_bytes) = allocated_bytes(|| store.database_backlinks(TARGET));
+    assert!(store.set_custom_property_value(parent, &property, &"x".repeat(1024 * 1024)));
+    let (large, large_bytes) = allocated_bytes(|| store.database_backlinks(TARGET));
+    println!("Cold read: short property {small_bytes} B, 1 MiB property {large_bytes} B");
+    assert_eq!(small.len(), 1);
+    assert_eq!(small, large);
+    assert!(large_bytes.abs_diff(small_bytes) < 4096);
     Ok(())
 }
 
@@ -203,7 +317,7 @@ fn database_backlink_rows_and_cells_rebuild_only_when_their_sources_change() -> 
     }
     assert_eq!(builds(), built, "idle reads build nothing");
 
-    remote_edit(&mut state.store, &unrelated, |replica, note| {
+    remote_edit(&mut state.store, &unrelated, 0x7e57, |replica, note| {
         let text = BlockSpec::Paragraph {
             paragraph_type: ParagraphType::Text,
             text: "Typing elsewhere".into(),
@@ -350,7 +464,7 @@ fn database_backlink_rows_and_columns_follow_locale_compare_order() -> Result<()
             &doc,
             (&format!("db-{i}"), name),
             columns.clone(),
-            &row,
+            (TARGET, &row),
         )?;
     }
     let rows = state.store.database_backlinks(TARGET);
@@ -449,10 +563,14 @@ impl Shell {
 #[test]
 fn database_backlink_panel_idle_frames_rebuild_nothing_and_tab_reaches_the_reference() -> Result<()>
 {
-    let (state, docs) = workspace(32, 4)?;
+    let (state, _) = workspace(32, 4)?;
+    let (rows, _) = state
+        .store
+        .database_backlink_rows(TARGET, &mut Default::default());
+    let row = rows.first().context("first backlink row")?;
+    let parent = row.doc_id.clone();
+    let header = format!("desktop.inspector.database.{}", row.key);
     let shell = Shell::new(state)?;
-    let key = format!("{}/db-000/row-000-0", docs[0]);
-    let header = format!("desktop.inspector.database.{key}");
     shell.element(&header)?;
     let idle = builds();
     for _ in 0..3 {
@@ -502,6 +620,6 @@ fn database_backlink_panel_idle_frames_rebuild_nothing_and_tab_reaches_the_refer
     assert!(shell.element(&header)?.focused);
     shell.key("tab")?;
     shell.key("enter")?;
-    assert_eq!(shell.route()?, DesktopRoute::Doc(docs[0].clone()));
+    assert_eq!(shell.route()?, DesktopRoute::Doc(parent));
     Ok(())
 }

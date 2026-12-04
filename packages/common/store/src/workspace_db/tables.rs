@@ -527,6 +527,28 @@ impl YjsTableDoc {
         Ok(Some(serde_json::from_value(json)?))
     }
 
+    /// Read a boolean field of a live row.
+    pub fn get_row_bool(&self, primary_key: &str, field: &str) -> Option<bool> {
+        if field == DELETED_FLAG_KEY {
+            return None;
+        }
+        let map = self.doc.get_map(primary_key).ok()?;
+        self.doc
+            .transact(|tx| {
+                let row = tx.map(&map).ok()?;
+                if matches!(row.get(DELETED_FLAG_KEY), Some(Value::Any(Any::True))) {
+                    return None;
+                }
+                match row.get(field) {
+                    Some(Value::Any(Any::True)) => Some(true),
+                    Some(Value::Any(Any::False)) => Some(false),
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Read raw JSON fields of a non-deleted row (including unknown extension keys).
     pub fn get_raw_row(&self, primary_key: &str) -> Option<JsonValue> {
         let map = self.doc.get_map(primary_key).ok()?;
@@ -690,6 +712,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn get_row_bool_reads_only_booleans_from_live_rows() {
+        let name = WorkspaceDbTableName::DocProperties;
+        let mut table = YjsTableDoc::new(
+            name.local_doc_id(),
+            name.primary_key_field(),
+            name.known_fields(),
+            1,
+        );
+        assert_eq!(table.get_row_bool("doc", "isTemplate"), None);
+        for (value, expected) in [
+            (json!(true), Some(true)),
+            (json!(false), Some(false)),
+            (json!("true"), None),
+            (JsonValue::Null, None),
+        ] {
+            table
+                .upsert_row(&json!({"id": "doc", "isTemplate": value}))
+                .unwrap();
+            assert_eq!(table.get_row_bool("doc", "isTemplate"), expected);
+            assert_eq!(table.get_row_bool("doc", "absent"), None);
+        }
+        table
+            .upsert_row(&json!({"id": "doc", "isTemplate": true}))
+            .unwrap();
+        table.soft_delete("doc").unwrap();
+        assert_eq!(table.get_row_bool("doc", "isTemplate"), None);
+    }
 
     #[test]
     fn all_eight_tables_support_typed_upsert_soft_delete_reinsert_and_zero_writeback() {

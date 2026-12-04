@@ -74,6 +74,7 @@ const CORE_ICONS = [
   ['PLUS', 'PlusIcon'],
   ['MINUS', 'MinusIcon'],
   // Database column menu & record peek
+  ['DATABASE_TABLE_VIEW', 'DatabaseTableViewIcon'],
   ['CENTER_PEEK', 'CenterPeekIcon'],
   ['MOVE_LEFT', 'MoveLeftIcon'],
   ['ARROW_UP_BIG_TOP', 'ArrowUpBigTopIcon'],

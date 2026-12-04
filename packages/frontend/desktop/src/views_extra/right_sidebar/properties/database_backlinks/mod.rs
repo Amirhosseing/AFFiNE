@@ -193,8 +193,7 @@ impl Panel<'_> {
             .border_color(ui::transparent_black())
             .cursor_pointer()
             .focus_visible(move |style| style.border_color(palette.text_primary))
-            // `0.27.5` shows `DatabaseTableViewIcon` here, which `ui_tokens` does not carry.
-            .child(icon(icons::SQUARE, palette.text_primary))
+            .child(icon(icons::DATABASE_TABLE_VIEW, palette.text_primary))
             .child(
                 div()
                     .flex()
