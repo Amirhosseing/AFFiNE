@@ -11,6 +11,8 @@ use wgpu::TextureFormat;
 
 #[derive(Clone)]
 pub struct WgpuContext {
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "harness")))]
+    pub(crate) headless_pipelines: Arc<super::wgpu_renderer::pipelines::PipelineCache>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
@@ -294,6 +296,8 @@ impl WgpuContext {
         let backend = WgpuBackend::Native(adapter.get_info().backend);
 
         Self {
+            #[cfg(any(test, feature = "harness"))]
+            headless_pipelines: Arc::default(),
             instance,
             adapter,
             device: Arc::new(device),
