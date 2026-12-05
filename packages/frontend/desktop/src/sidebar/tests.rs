@@ -341,6 +341,75 @@ fn web_sidebar_starts_at_the_top_and_has_one_collapse_control() {
 }
 
 #[test]
+fn favorite_folder_documents_expand_linked_rows_independently() {
+    use affine_store::workspace_db::{FavoriteKind, FavoriteRef};
+
+    let app = TestShell::new();
+    app.shell(|view, _, cx| {
+        for id in ["f-desktop", "f-eng"] {
+            assert!(
+                view.state
+                    .store
+                    .toggle_favorite_target(&FavoriteRef::new(FavoriteKind::Folder, id))
+            );
+        }
+        view.state.sidebar.set_show_linked_doc_in_sidebar(true);
+        cx.notify();
+    });
+    app.frame();
+
+    let parent = "desktop.sidebar.fav_folder.f-eng";
+    let nested = "desktop.sidebar.fav_folder.f-eng.f-desktop";
+    let top = "desktop.sidebar.fav_folder.f-desktop";
+    let next = "desktop.sidebar.fav.doc-arch";
+    let bounds = |id: &str| app.shell(|_, window, _| window.frame_snapshot().elements[id].bounds);
+    let click_doc_arrow = |folder: &str, depth: f32| {
+        let row = bounds(folder);
+        app.window.simulate_click(point(
+            px(row.x + 16.0 + depth * 20.0),
+            px(row.y + 32.0 + row.height / 2.0),
+        ));
+        app.frame();
+    };
+
+    app.click(parent);
+    app.click(nested);
+    click_doc_arrow(nested, 2.0);
+    app.click(top);
+    assert_eq!(bounds(next).y - bounds(top).y, 96.0);
+
+    let assert_linked_rows = |nested_open: bool, top_open: bool| {
+        app.shell(|_, window, _| {
+            let frame = window.frame_snapshot();
+            for (folder_path, expanded) in
+                [("f-eng/f-desktop", nested_open), ("f-desktop", top_open)]
+            {
+                let path = format!("fav-fdoc/{folder_path}:link-arch-1/doc-arch");
+                assert!(
+                    frame
+                        .elements
+                        .contains_key(&format!("desktop.sidebar.fav_doc.{path}"))
+                );
+                for doc in ["doc-sync", "doc-board"] {
+                    let id = format!("desktop.sidebar.linked_doc.{path}/{doc}");
+                    assert_eq!(frame.elements.contains_key(&id), expanded, "{id}");
+                }
+            }
+        });
+    };
+    assert_linked_rows(true, false);
+    for (folder, depth, nested_open, top_open) in [
+        (top, 1.0, true, true),
+        (nested, 2.0, false, true),
+        (nested, 2.0, true, true),
+        (top, 1.0, true, false),
+    ] {
+        click_doc_arrow(folder, depth);
+        assert_linked_rows(nested_open, top_open);
+    }
+}
+
+#[test]
 fn sidebar_menus_anchor_below_their_triggers_and_dismiss_in_each_layout() {
     for (width, web_chrome) in [(1280, false), (1280, true), (390, true)] {
         let app = TestShell::at_width(width, web_chrome);

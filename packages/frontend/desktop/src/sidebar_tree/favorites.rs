@@ -60,7 +60,10 @@ impl Builder<'_> {
             match child {
                 FolderChild::Folder(child) => self.push_folder(child, ancestors),
                 FolderChild::Doc { link, doc } => {
-                    let root = DocRoot::InFavorites(Box::new(DocRoot::Folder(link.clone())));
+                    let root = DocRoot::FavoriteFolder {
+                        ancestors: ancestors.clone(),
+                        link: link.clone(),
+                    };
                     self.push_doc(root, doc, Some(id), depth + 1);
                 }
             }
@@ -229,15 +232,21 @@ mod tests {
             .insert(FavoriteExpansion::Group(collection_ref.clone()));
         assert_eq!(sidebar.expanded_folders, organize);
         let doc = |root: DocRoot, id: &str, folder: Option<&str>, depth| SidebarRow::FavoriteDoc {
-            path: DocPath::new(DocRoot::InFavorites(Box::new(root)), id),
+            path: DocPath::new(root, id),
             folder_id: folder.map(str::to_owned),
             depth,
         };
+        let collection_root =
+            DocRoot::InFavorites(Box::new(DocRoot::Collection(collection.clone())));
         let members: Vec<SidebarRow> = store
             .docs_for_collection(&collection)
             .iter()
-            .map(|meta| doc(DocRoot::Collection(collection.clone()), &meta.id, None, 1))
+            .map(|meta| doc(collection_root.clone(), &meta.id, None, 1))
             .collect();
+        let folder_root = |link: &str| DocRoot::FavoriteFolder {
+            ancestors: vec!["f-eng".into(), "f-desktop".into()],
+            link: link.into(),
+        };
         let mut expected = vec![
             SidebarRow::FavoriteGroup(tag_ref.clone()),
             SidebarRow::FavoriteFolder {
@@ -250,18 +259,8 @@ mod tests {
                 ancestors: vec!["f-eng".into()],
                 depth: 1,
             },
-            doc(
-                DocRoot::Folder("link-arch-1".into()),
-                "doc-arch",
-                Some("f-desktop"),
-                2,
-            ),
-            doc(
-                DocRoot::Folder("link-sync-1".into()),
-                "doc-sync",
-                Some("f-desktop"),
-                2,
-            ),
+            doc(folder_root("link-arch-1"), "doc-arch", Some("f-desktop"), 2),
+            doc(folder_root("link-sync-1"), "doc-sync", Some("f-desktop"), 2),
             SidebarRow::FavoriteGroup(collection_ref.clone()),
         ];
         expected.extend(members);

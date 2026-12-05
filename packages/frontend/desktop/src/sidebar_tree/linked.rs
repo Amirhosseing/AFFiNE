@@ -13,8 +13,26 @@ pub(crate) enum DocRoot {
     Folder(String),
     Collection(String),
     Tag(String),
-    /// A placement below a folder, collection, or tag of the Favorites section.
+    FavoriteFolder {
+        ancestors: Vec<String>,
+        link: String,
+    },
+    /// A placement below a collection or tag of the Favorites section.
     InFavorites(Box<DocRoot>),
+}
+
+fn write_path_segment(f: &mut fmt::Formatter<'_>, id: &str) -> fmt::Result {
+    let mut start = 0;
+    for (index, separator) in id.match_indices(['%', '/', ':']) {
+        f.write_str(&id[start..index])?;
+        f.write_str(match separator {
+            "%" => "%25",
+            "/" => "%2F",
+            _ => "%3A",
+        })?;
+        start = index + 1;
+    }
+    f.write_str(&id[start..])
 }
 
 impl fmt::Display for DocRoot {
@@ -24,6 +42,15 @@ impl fmt::Display for DocRoot {
             Self::Folder(link) => write!(f, "fdoc:{link}"),
             Self::Collection(id) => write!(f, "col:{id}"),
             Self::Tag(id) => write!(f, "tag:{id}"),
+            Self::FavoriteFolder { ancestors, link } => {
+                f.write_str("fav-fdoc")?;
+                for id in ancestors {
+                    f.write_str("/")?;
+                    write_path_segment(f, id)?;
+                }
+                f.write_str(":")?;
+                write_path_segment(f, link)
+            }
             Self::InFavorites(root) => write!(f, "fav-{root}"),
         }
     }
@@ -72,9 +99,43 @@ impl fmt::Display for DocPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.root)?;
         for doc in &self.docs {
-            write!(f, "/{doc}")?;
+            f.write_str("/")?;
+            if matches!(self.root, DocRoot::FavoriteFolder { .. }) {
+                write_path_segment(f, doc)?;
+            } else {
+                f.write_str(doc)?;
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn favorite_folder_doc_ids_keep_path_segments_distinct() {
+        let path = |ancestors: &[&str], link: &str, doc: &str| {
+            DocPath::new(
+                DocRoot::FavoriteFolder {
+                    ancestors: ancestors.iter().map(|id| (*id).into()).collect(),
+                    link: link.into(),
+                },
+                doc,
+            )
+        };
+        let paths = [
+            path(&["a/b"], "c", "d"),
+            path(&["a%2Fb"], "c", "d"),
+            path(&["a", "b"], "c", "d"),
+            path(&["a"], "b:c", "d"),
+            path(&["a:b"], "c", "d"),
+            path(&["a"], "b", "c/d"),
+            path(&["a"], "b", "c").child("d"),
+        ];
+        let ids: std::collections::BTreeSet<_> = paths.iter().map(ToString::to_string).collect();
+        assert_eq!(ids.len(), paths.len());
     }
 }
 
