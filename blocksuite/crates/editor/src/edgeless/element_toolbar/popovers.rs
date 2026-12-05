@@ -13,6 +13,9 @@ use ui::{
 
 use crate::{
     block_flow::FlowRect,
+    edgeless::toolbar::mindmap_menu::{
+        MINDMAP_PREVIEW_SIZE, MINDMAP_STYLES, mindmap_style_preview,
+    },
     overlays::{PlacedPopover, Placement, align_glyph, place_popover},
     theme::{IconPaint, Palette, PlaygroundTheme, TYPOGRAPHY},
 };
@@ -99,15 +102,21 @@ pub(super) fn place_toolbar_rect(
     placed
 }
 
+enum StripIcon {
+    Glyph(&'static str),
+    Mindmap(MindmapStyle),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_icon_strip_menu<V: EdgelessElementToolbarHost>(
     items: Vec<(
         &'static str,
         &'static str,
-        &'static str,
+        StripIcon,
         bool,
         EdgelessElementAction,
     )>,
+    button_size: (f32, f32),
     trigger_rect: FlowRect,
     viewport_width: f32,
     viewport_height: f32,
@@ -116,12 +125,14 @@ fn build_icon_strip_menu<V: EdgelessElementToolbarHost>(
     cx: &mut Context<V>,
 ) -> (AnyElement, FlowRect) {
     let (panel_bg, border_col, shadows) = toolbar_chrome_tokens(palette, theme);
-    const BTN: f32 = 28.0;
     const GAP: f32 = 4.0;
     const PAD: f32 = 6.0;
-    let sub_w =
-        items.len() as f32 * BTN + items.len().saturating_sub(1) as f32 * GAP + 2.0 * PAD + 2.0;
-    let sub_h = BTN + 2.0 * PAD + 2.0;
+    let (button_width, button_height) = button_size;
+    let available = (viewport_width - 20.0 - 2.0 * PAD - 2.0).max(button_width);
+    let columns = (((available + GAP) / (button_width + GAP)).floor() as usize).min(items.len());
+    let rows = items.len().div_ceil(columns);
+    let sub_w = columns as f32 * (button_width + GAP) - GAP + 2.0 * PAD + 2.0;
+    let sub_h = rows as f32 * (button_height + GAP) - GAP + 2.0 * PAD + 2.0;
     let vp_rect = FlowRect::new(0.0, 0.0, viewport_width, viewport_height);
     let placed = place_popover(
         trigger_rect,
@@ -143,6 +154,7 @@ fn build_icon_strip_menu<V: EdgelessElementToolbarHost>(
             .border(px(0.5))
             .border_color(border_col)
             .flex()
+            .when(rows > 1, |panel| panel.w(px(sub_w)).flex_wrap())
             .items_center()
             .gap(px(GAP)),
     )
@@ -151,19 +163,35 @@ fn build_icon_strip_menu<V: EdgelessElementToolbarHost>(
         Some(EDGELESS_VIEWPORT_ID),
     );
 
-    for (id, label, icon_name, active, action) in items {
+    for (id, label, icon, active, action) in items {
         let icon_col = if active { palette.brand } else { palette.icon };
+        let art = match icon {
+            StripIcon::Glyph(name) => canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    IconPaint::named(name).paint(bounds, icon_col, window, cx);
+                },
+            )
+            .size(px(20.0))
+            .into_any_element(),
+            StripIcon::Mindmap(style) => mindmap_style_preview(style, palette).into_any_element(),
+        };
+        let selected_bg = match icon {
+            StripIcon::Glyph(_) => hover_bg,
+            StripIcon::Mindmap(_) => palette.brand.opacity(0.14),
+        };
         let btn = div()
             .id(SharedString::from(format!("el-tb-strip-{id}")))
-            .w(px(BTN))
-            .h(px(BTN))
+            .w(px(button_width))
+            .h(px(button_height))
+            .flex_shrink(0.0)
             .rounded(px(4.0))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .when(active, |el| el.bg(hover_bg))
+            .when(active, |el| el.bg(selected_bg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -174,16 +202,7 @@ fn build_icon_strip_menu<V: EdgelessElementToolbarHost>(
                 Some("chrome.edgeless_element_toolbar.sub_menu"),
             )
             .snapshot_text(label)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        IconPaint::named(icon_name).paint(bounds, icon_col, window, cx);
-                    },
-                )
-                .w(px(20.0))
-                .h(px(20.0)),
-            );
+            .child(art);
         sub = sub.child(attach_tooltip(btn, label, palette));
     }
     if !shadows.is_empty() {
@@ -299,46 +318,72 @@ pub(super) fn build_sub_menu_pill<V: EdgelessElementToolbarHost>(
             theme,
             cx,
         )),
+        ElementSubMenu::MindmapStyle => {
+            let active = summary.mindmap.as_ref()?.style;
+            let items = MINDMAP_STYLES
+                .into_iter()
+                .map(|(style, _, id, label)| {
+                    (
+                        id,
+                        label,
+                        StripIcon::Mindmap(style),
+                        active == style,
+                        EdgelessElementAction::SetMindmapStyle(style),
+                    )
+                })
+                .collect();
+            Some(build_icon_strip_menu(
+                items,
+                MINDMAP_PREVIEW_SIZE,
+                trigger_rect,
+                viewport_width,
+                viewport_height,
+                palette,
+                theme,
+                cx,
+            ))
+        }
         ElementSubMenu::ShapeType if summary.has_shape_type => {
             let items = vec![
                 (
                     "rect",
                     "Rectangle",
-                    "SquareIcon",
+                    StripIcon::Glyph("SquareIcon"),
                     summary.shape_preset == ShapePreset::Rect,
                     EdgelessElementAction::SetShapeType(ShapePreset::Rect),
                 ),
                 (
                     "ellipse",
                     "Ellipse",
-                    "ShapeIcon",
+                    StripIcon::Glyph("ShapeIcon"),
                     summary.shape_preset == ShapePreset::Ellipse,
                     EdgelessElementAction::SetShapeType(ShapePreset::Ellipse),
                 ),
                 (
                     "diamond",
                     "Diamond",
-                    "DiamondIcon",
+                    StripIcon::Glyph("DiamondIcon"),
                     summary.shape_preset == ShapePreset::Diamond,
                     EdgelessElementAction::SetShapeType(ShapePreset::Diamond),
                 ),
                 (
                     "triangle",
                     "Triangle",
-                    "TriangleIcon",
+                    StripIcon::Glyph("TriangleIcon"),
                     summary.shape_preset == ShapePreset::Triangle,
                     EdgelessElementAction::SetShapeType(ShapePreset::Triangle),
                 ),
                 (
                     "rounded_rect",
                     "Rounded rectangle",
-                    "RoundedRectangleIcon",
+                    StripIcon::Glyph("RoundedRectangleIcon"),
                     summary.shape_preset == ShapePreset::RoundedRect,
                     EdgelessElementAction::SetShapeType(ShapePreset::RoundedRect),
                 ),
             ];
             Some(build_icon_strip_menu(
                 items,
+                (28.0, 28.0),
                 trigger_rect,
                 viewport_width,
                 viewport_height,
@@ -352,27 +397,28 @@ pub(super) fn build_sub_menu_pill<V: EdgelessElementToolbarHost>(
                 (
                     "curve",
                     "Curve",
-                    "ConnectorCIcon",
+                    StripIcon::Glyph("ConnectorCIcon"),
                     summary.connector_mode == ConnectorMode::Curve,
                     EdgelessElementAction::SetConnectorMode(ConnectorMode::Curve),
                 ),
                 (
                     "elbowed",
                     "Elbowed",
-                    "ConnectorEIcon",
+                    StripIcon::Glyph("ConnectorEIcon"),
                     summary.connector_mode == ConnectorMode::Orthogonal,
                     EdgelessElementAction::SetConnectorMode(ConnectorMode::Orthogonal),
                 ),
                 (
                     "straight",
                     "Straight",
-                    "ConnectorLIcon",
+                    StripIcon::Glyph("ConnectorLIcon"),
                     summary.connector_mode == ConnectorMode::Straight,
                     EdgelessElementAction::SetConnectorMode(ConnectorMode::Straight),
                 ),
             ];
             Some(build_icon_strip_menu(
                 items,
+                (28.0, 28.0),
                 trigger_rect,
                 viewport_width,
                 viewport_height,
@@ -508,36 +554,6 @@ fn build_text_chip_submenu<V: EdgelessElementToolbarHost>(
                     "End",
                     summary.rear_endpoint != EndpointStyle::None,
                     EdgelessElementAction::SetConnectorRearEndpoint(next_ep(summary.rear_endpoint)),
-                ),
-            ]
-        }
-        ElementSubMenu::MindmapStyle => {
-            let mm = summary.mindmap.as_ref()?;
-            let cur = mm.style;
-            vec![
-                (
-                    "s1",
-                    "Style 1",
-                    cur == MindmapStyle::One,
-                    EdgelessElementAction::SetMindmapStyle(MindmapStyle::One),
-                ),
-                (
-                    "s4",
-                    "Style 4",
-                    cur == MindmapStyle::Four,
-                    EdgelessElementAction::SetMindmapStyle(MindmapStyle::Four),
-                ),
-                (
-                    "s3",
-                    "Style 3",
-                    cur == MindmapStyle::Three,
-                    EdgelessElementAction::SetMindmapStyle(MindmapStyle::Three),
-                ),
-                (
-                    "s2",
-                    "Style 2",
-                    cur == MindmapStyle::Two,
-                    EdgelessElementAction::SetMindmapStyle(MindmapStyle::Two),
                 ),
             ]
         }

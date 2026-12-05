@@ -9,9 +9,12 @@ pub(super) use menu::{HeaderOverlay, render_header_overlay};
 pub(super) use tabs::{SavedTabs, ThreePaneDrag, render_app_tabs, render_split_dividers};
 pub(super) use title::TitleEdit;
 
+use std::{cell::Cell, rc::Rc};
+
 use ui::{
     Context, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, svg,
+    Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, prelude::FluentBuilder, px,
+    svg,
 };
 
 use super::{DesktopShellView, backdrop, interaction};
@@ -608,13 +611,61 @@ pub(super) fn render_detail_header(
             }),
         );
     }
+    if show_doc_actions {
+        let target = target.clone();
+        header = header.child(icon_button(
+            id("doc_info"),
+            INFO_ICON_SVG,
+            false,
+            palette,
+            cx.listener(move |this, _, window, cx| {
+                if target.activate(this) {
+                    this.show_header_overlay(HeaderOverlay::info(target.clone()), window, cx);
+                }
+            }),
+        ));
+    }
+    let menu_target = target.clone();
+    let menu_right = Rc::new(Cell::new(right - inset));
+    let more_bounds = menu_right.clone();
+    header = header.child(
+        icon_button(
+            id("more"),
+            ui_tokens::icons::MORE_HORIZONTAL.svg.as_bytes(),
+            false,
+            palette,
+            cx.listener(move |this, _, window, cx| {
+                if menu_target.activate(this) {
+                    this.show_header_overlay(
+                        HeaderOverlay::menu(
+                            menu_target.clone(),
+                            menu_right.get(),
+                            bottom,
+                            hide_share,
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            }),
+        )
+        .w(px(icon_width))
+        .relative()
+        .child(
+            canvas(
+                move |bounds, _, _| more_bounds.set(f32::from(bounds.right())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        ),
+    );
     if !journal {
         header = header.child(div().flex_1().min_w_0());
     }
-    if !journal && !hide_share {
-        header = header.child(share_button(id("share"), target.clone(), palette, cx));
-    }
-    if !journal && !entry.meta.trashed && mode == DocViewMode::Edgeless && width >= 400.0 {
+    let show_present =
+        !journal && !entry.meta.trashed && mode == DocViewMode::Edgeless && width >= 400.0;
+    if show_present {
         let present_target = target.clone();
         let present_id = if index == 0 {
             id("present")
@@ -650,49 +701,25 @@ pub(super) fn render_detail_header(
             ),
         );
     }
-    let menu_target = target.clone();
-    let controls_from_more = u8::from(show_doc_actions) + u8::from(last) + u8::from(split_visible);
-    let menu_offset = f32::from(controls_from_more) * control_width
-        + if journal && !hide_share {
-            share_width + gap
-        } else {
-            0.0
-        };
-    let menu_right = right - inset - menu_offset;
-    header = header.child(
-        icon_button(
-            id("more"),
-            ui_tokens::icons::MORE_HORIZONTAL.svg.as_bytes(),
-            false,
-            palette,
-            cx.listener(move |this, _, window, cx| {
-                if menu_target.activate(this) {
-                    this.show_header_overlay(
-                        HeaderOverlay::menu(menu_target.clone(), menu_right, bottom, hide_share),
-                        window,
-                        cx,
-                    );
-                }
-            }),
-        )
-        .w(px(icon_width)),
-    );
-    if journal && !hide_share {
-        header =
-            header.child(share_button(id("share"), target.clone(), palette, cx).w(px(share_width)));
+    if !hide_share {
+        header = header.child(
+            share_button(id("share"), target, palette, cx)
+                .when(journal, |button| button.w(px(share_width))),
+        );
     }
-    if show_doc_actions {
-        header = header.child(icon_button(
-            id("doc_info"),
-            INFO_ICON_SVG,
-            false,
-            palette,
-            cx.listener(move |this, _, window, cx| {
-                if target.activate(this) {
-                    this.show_header_overlay(HeaderOverlay::info(target.clone()), window, cx);
-                }
-            }),
-        ));
+    if !journal
+        && last
+        && shell.state.web_chrome
+        && shell.state.inspector_tab.is_none()
+        && (show_present || !hide_share)
+    {
+        header = header.child(
+            div()
+                .w(px(1.0))
+                .h(px(20.0))
+                .flex_shrink(0.0)
+                .bg(palette.border),
+        );
     }
     header
         .children(inspector_toggle)
@@ -800,6 +827,57 @@ mod tests {
                 .update(cx, |_, window, _| window.frame_snapshot().clone())
                 .unwrap()
         })
+    }
+
+    #[test]
+    fn document_header_orders_actions_around_the_spacer() {
+        for (mode, width, controls) in [
+            (
+                DocViewMode::Page,
+                640,
+                &["favorite", "doc_info", "more", "share", "inspector_toggle"][..],
+            ),
+            (
+                DocViewMode::Edgeless,
+                640,
+                &[
+                    "favorite",
+                    "doc_info",
+                    "more",
+                    "present",
+                    "share",
+                    "inspector_toggle",
+                ][..],
+            ),
+            (
+                DocViewMode::Edgeless,
+                499,
+                &[
+                    "favorite",
+                    "doc_info",
+                    "more",
+                    "present",
+                    "inspector_toggle",
+                ][..],
+            ),
+        ] {
+            let mut state = DesktopAppState::seed_showcase(ThemeMode::Light, "2026-12-02");
+            state.navigate_active_pane(DesktopRoute::Doc("doc-board".into()));
+            state.split.active_mut().set_mode(mode);
+            let frame = render_header(state, width);
+            let title = frame.elements["desktop.topbar.title"].bounds;
+            let mut right = title.x + title.width;
+            for control in controls {
+                let button = &frame.elements[&format!("desktop.topbar.{control}")];
+                assert!(button.interactive, "{control}");
+                assert!(button.bounds.x >= right, "{control}");
+                right = button.bounds.x + button.bounds.width;
+            }
+            assert!(right <= width as f32);
+            if width < 500 {
+                assert!(!frame.elements.contains_key("desktop.topbar.share"));
+            }
+        }
     }
 
     #[test]

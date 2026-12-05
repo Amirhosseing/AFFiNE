@@ -1,6 +1,6 @@
 //! Screen-space Edgeless authoring toolbar, shape picker popover, and zoom controls.
 
-mod mindmap_menu;
+pub(super) mod mindmap_menu;
 mod motion;
 mod presets;
 mod zoom_bar;

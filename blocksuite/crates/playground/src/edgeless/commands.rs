@@ -118,15 +118,16 @@ impl PlaygroundView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if tool == EdgelessTool::Present {
+        let present = tool == EdgelessTool::Present;
+        if self.edgeless_readonly && !present {
+            return;
+        }
+        let open_link = tool == EdgelessTool::Link;
+        if !open_link {
+            self.edgeless_close_link_picker(window, cx);
+        }
+        if present {
             self.toggle_presentation(window, cx);
-            return;
-        }
-        if tool == EdgelessTool::Link {
-            self.edgeless_open_link_picker(cx);
-            return;
-        }
-        if self.edgeless_readonly {
             return;
         }
         let now_ms = self.now_ms(cx);
@@ -139,21 +140,29 @@ impl PlaygroundView {
             });
         } else {
             self.edgeless.authoring.shape_picker_open = false;
-            if let Some(p) = self.edgeless_shape_picker_presence.as_mut() {
+            if open_link {
+                self.edgeless_shape_picker_presence = None;
+            } else if let Some(p) = self.edgeless_shape_picker_presence.as_mut() {
                 p.close(now_ms);
             }
         }
-        self.edgeless_commit_inline_edit(window, cx);
-        self.set_edgeless_authoring_tool(tool);
+        if open_link {
+            self.edgeless_open_link_picker_with_window(window, cx);
+            self.set_edgeless_authoring_tool(EdgelessTool::Select);
+        } else {
+            self.edgeless_commit_inline_edit(window, cx);
+            self.set_edgeless_authoring_tool(tool);
+        }
         self.edgeless.authoring.gesture = None;
         cx.notify();
     }
 
     /// Toggle the Edgeless Shape subpanel visibility without altering the active shape preset.
-    pub fn edgeless_toggle_shape_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn edgeless_toggle_shape_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.edgeless_readonly {
             return;
         }
+        self.edgeless_close_link_picker(window, cx);
         let now_ms = self.now_ms(cx);
         let next = !self.edgeless.authoring.shape_picker_open;
         self.edgeless.authoring.shape_picker_open = next;
@@ -777,6 +786,176 @@ mod tests {
         schema::{BlockSpec, SurfaceElementSpec},
         session::PageDocSession,
     };
+
+    #[test]
+    fn link_tool_replaces_creation_panels_and_commits_inline_edit() {
+        use crate::edgeless::{
+            edgeless_canvas_media_tests::{click, frame},
+            edgeless_toolbar_tests::start_edgeless_toolbar_view,
+        };
+
+        for (tool, panel) in [("mindmap", "mindmap_menu"), ("shape", "shape_picker")] {
+            let (platform, app, win, hw) = start_edgeless_toolbar_view();
+            let panel = format!("chrome.edgeless_toolbar.{panel}");
+            click(
+                &app,
+                win,
+                &hw,
+                &platform,
+                &format!("chrome.edgeless_toolbar.{tool}"),
+            );
+            let open = frame(&app, win, &hw);
+            assert!(open.elements.contains_key(&panel));
+            if tool == "mindmap" {
+                let mut right = 0.0;
+                for style in [1, 4, 3, 2] {
+                    let id = format!("chrome.edgeless_toolbar.mindmap.style_{style}");
+                    let item = &open.elements[&id];
+                    assert!(item.interactive && item.bounds.x >= right, "{id}");
+                    right = item.bounds.x + item.bounds.width;
+                }
+                app.update(|cx| {
+                    win.update(cx, |view, window, cx| {
+                        view.edgeless_toggle_shape_picker(window, cx);
+                    })
+                })
+                .unwrap();
+            }
+
+            click(&app, win, &hw, &platform, "chrome.edgeless_toolbar.link");
+            let closed = frame(&app, win, &hw);
+            assert!(closed.elements.contains_key("edgeless.link_picker"));
+            for menu in ["shape_picker", "mindmap_menu"] {
+                assert!(
+                    !closed
+                        .elements
+                        .contains_key(&format!("chrome.edgeless_toolbar.{menu}"))
+                );
+            }
+            app.update(|cx| {
+                win.update(cx, |view, _, _| {
+                    assert_eq!(view.edgeless.authoring.tool, EdgelessTool::Select);
+                })
+            })
+            .unwrap();
+        }
+
+        let (platform, app, win, hw) = start_edgeless_toolbar_view();
+        app.update(|cx| {
+            win.update(cx, |view, window, cx| {
+                view.edgeless_set_selection(["mm-c1".into()], cx);
+                let event = ui::KeyDownEvent {
+                    keystroke: ui::Keystroke {
+                        modifiers: ui::Modifiers::default(),
+                        key: "x".into(),
+                        key_char: Some("x".into()),
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                assert!(view.edgeless_key_down(&event, window, cx));
+                assert!(view.edgeless.authoring.inline_edit.is_some());
+            })
+        })
+        .unwrap();
+        click(&app, win, &hw, &platform, "chrome.edgeless_toolbar.link");
+        app.update(|cx| win.update(cx, |view, _, _| {
+            assert!(view.edgeless.authoring.inline_edit.is_none());
+            assert!(view.edgeless.authoring.link_picker.is_some());
+            let element = find_surface_element(view.snapshot.as_deref().unwrap(), "mm-c1")
+                .unwrap()
+                .1;
+            assert!(matches!(&element.kind, SurfaceElementKind::Shape(shape) if shape.text.plain == "x"));
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn creation_toolbar_actions_dismiss_the_link_picker() {
+        use blocksuite_playground_doc::read::MindmapStyle;
+
+        use crate::edgeless::{
+            edgeless_canvas_media_tests::{click, frame, keystroke},
+            edgeless_toolbar_tests::start_edgeless_toolbar_view,
+        };
+
+        let shape = EdgelessTool::Shape(ShapePreset::Rect);
+        for (button, active, expected, panel) in [
+            ("select", EdgelessTool::Select, EdgelessTool::Select, None),
+            (
+                "mindmap",
+                EdgelessTool::Select,
+                EdgelessTool::Mindmap(MindmapStyle::One),
+                Some("mindmap_menu"),
+            ),
+            ("shape", EdgelessTool::Select, shape, Some("shape_picker")),
+            ("shape", shape, shape, Some("shape_picker")),
+            (
+                "present",
+                EdgelessTool::Select,
+                EdgelessTool::Present,
+                Some("presentation"),
+            ),
+        ] {
+            let (platform, app, win, hw) = start_edgeless_toolbar_view();
+            click(&app, win, &hw, &platform, "chrome.edgeless_toolbar.link");
+            assert!(
+                frame(&app, win, &hw)
+                    .elements
+                    .contains_key("edgeless.link_picker")
+            );
+
+            if active != EdgelessTool::Select {
+                app.update(|cx| {
+                    win.update(cx, |view, _, cx| {
+                        view.set_edgeless_authoring_tool(active);
+                        cx.notify();
+                    })
+                })
+                .unwrap();
+            }
+            click(
+                &app,
+                win,
+                &hw,
+                &platform,
+                &format!("chrome.edgeless_toolbar.{button}"),
+            );
+
+            let after = frame(&app, win, &hw);
+            assert!(
+                !after.elements.contains_key("edgeless.link_picker"),
+                "{button} from {active:?}"
+            );
+            if let Some(panel) = panel {
+                assert!(
+                    after
+                        .elements
+                        .contains_key(&format!("chrome.edgeless_toolbar.{panel}")),
+                    "{panel}"
+                );
+            }
+            app.update(|cx| {
+                win.update(cx, |view, _, _| {
+                    assert!(view.edgeless.authoring.link_picker.is_none());
+                    assert_eq!(view.edgeless.authoring.tool, expected);
+                })
+            })
+            .unwrap();
+            let (key, next_tool) = if expected == EdgelessTool::Present {
+                ("escape", EdgelessTool::Select)
+            } else {
+                ("h", EdgelessTool::Hand)
+            };
+            keystroke(&app, win, &hw, &platform, key, ui::Modifiers::default());
+            app.update(|cx| {
+                win.update(cx, |view, _, _| {
+                    assert_eq!(view.edgeless.authoring.tool, next_tool);
+                })
+            })
+            .unwrap();
+        }
+    }
 
     #[test]
     fn surface_crud_and_atomic_undo_redo_in_page_doc_session() {
