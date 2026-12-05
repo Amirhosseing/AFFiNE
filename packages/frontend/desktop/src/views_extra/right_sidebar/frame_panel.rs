@@ -53,8 +53,8 @@ struct PreviewEnv {
     direction: Direction,
     fonts: (u64, usize),
     /// Store metadata revision (`store.derived.meta_rev`). Linked document cards read titles
-    /// from the directory that `DesktopDirectory::refresh` rebuilds on this revision. A text edit
-    /// changes `store.env_rev` but not this revision, so it keeps the canvas.
+    /// from the directory that `DesktopDirectory::refresh` rebuilds on this revision.
+    /// Text edits that leave the revision unchanged reuse the canvas.
     directory: u64,
     /// The editor that supplies titles and media, with its `preview_revisions`.
     editor: Option<(EntityId, (u64, u64))>,

@@ -142,14 +142,15 @@ impl SidebarFolderTree {
 /// Ordered document lists and sidebar counts of one metadata revision.
 #[derive(Debug, Default)]
 pub(crate) struct DocViews {
-    pub(crate) visible: Vec<String>,
+    pub(crate) visible: Arc<[String]>,
     /// Favorites that the sidebar shows, in favorite order.
     pub(crate) favorites: Vec<FavoriteRef>,
-    pub(crate) trashed: Vec<String>,
-    pub(crate) journals: Vec<String>,
+    pub(crate) trashed: Arc<[String]>,
+    pub(crate) journals: Arc<[String]>,
     pub(crate) tags: Vec<VisibleTag>,
     /// Matching visible document count of each collection, in `DesktopDocStore::collections` order.
     pub(crate) collection_counts: Vec<usize>,
+    collection_ids: Vec<OnceLock<Arc<[String]>>>,
     /// Whether a saved collection filters by a custom property.
     uses_property_filters: bool,
     pub(crate) folders: SidebarFolderTree,
@@ -161,9 +162,17 @@ pub(crate) struct DocViews {
 pub(crate) struct VisibleTag {
     pub(crate) definition: WorkspaceTag,
     pub(crate) docs: Vec<String>,
+    explorer_ids: OnceLock<Arc<[String]>>,
 }
 
 impl VisibleTag {
+    pub(crate) fn explorer_ids(&self) -> Arc<[String]> {
+        Arc::clone(
+            self.explorer_ids
+                .get_or_init(|| self.docs.as_slice().into()),
+        )
+    }
+
     pub(crate) fn color(&self, theme: &ThemeTokens) -> u32 {
         resolve_tag_color(&self.definition.color, theme)
     }
@@ -183,6 +192,7 @@ fn visible_tags(store: &DesktopDocStore, visible: &[&DesktopDocMeta]) -> Vec<Vis
                 VisibleTag {
                     definition: tag.clone(),
                     docs: Vec::new(),
+                    explorer_ids: OnceLock::new(),
                 },
             )
         }));
@@ -197,6 +207,7 @@ fn visible_tags(store: &DesktopDocStore, visible: &[&DesktopDocMeta]) -> Vec<Vis
                         color: format!("#{rgb:06x}"),
                     },
                     docs: Vec::new(),
+                    explorer_ids: OnceLock::new(),
                 },
             )
         }));
@@ -216,6 +227,7 @@ fn visible_tags(store: &DesktopDocStore, visible: &[&DesktopDocMeta]) -> Vec<Vis
                         color: String::new(),
                     },
                     docs: Vec::new(),
+                    explorer_ids: OnceLock::new(),
                 })
             };
             if tag.docs.last() != Some(&doc.id) {
@@ -228,7 +240,9 @@ fn visible_tags(store: &DesktopDocStore, visible: &[&DesktopDocMeta]) -> Vec<Vis
 
 impl DocViews {
     fn build(store: &DesktopDocStore) -> Self {
-        let ids = |metas: Vec<&DesktopDocMeta>| metas.into_iter().map(|m| m.id.clone()).collect();
+        let ids = |metas: Vec<&DesktopDocMeta>| -> Arc<[String]> {
+            metas.into_iter().map(|m| m.id.clone()).collect()
+        };
         let mut visible: Vec<&DesktopDocMeta> = store
             .docs
             .values()
@@ -277,6 +291,7 @@ impl DocViews {
             journals: ids(journals),
             tags,
             collection_counts,
+            collection_ids: store.collections.iter().map(|_| OnceLock::new()).collect(),
             uses_property_filters: store.saved_property_filters(),
             filter_scope: OnceLock::new(),
             dated_filter_scope: Mutex::new(None),
@@ -383,7 +398,6 @@ impl DesktopDocStore {
 
     /// Record a change to document metadata, membership, or ordering.
     pub(crate) fn touch_meta(&mut self) {
-        self.env_rev += 1;
         self.derived.meta_rev += 1;
     }
 
@@ -453,6 +467,27 @@ impl DesktopDocStore {
         self.derived.count(|w| w.view_builds += 1);
         *self.derived.views.borrow_mut() = Some((rev, Arc::clone(&views)));
         views
+    }
+
+    pub(crate) fn collection_doc_ids(&self, col_id: &str) -> Arc<[String]> {
+        let Some(index) = self
+            .collections
+            .iter()
+            .position(|collection| collection.id == col_id)
+        else {
+            return Arc::default();
+        };
+        let views = self.views();
+        let load = || {
+            self.docs_for_collection(col_id)
+                .into_iter()
+                .map(|doc| doc.id.clone())
+                .collect()
+        };
+        views
+            .collection_ids
+            .get(index)
+            .map_or_else(load, |ids| Arc::clone(ids.get_or_init(load)))
     }
 
     /// Search visible documents using `WeightedSearchEngine`. When weighted search finds no

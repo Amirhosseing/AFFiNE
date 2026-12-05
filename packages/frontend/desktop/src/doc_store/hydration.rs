@@ -163,8 +163,6 @@ impl DesktopDocStore {
         self.enqueue_doc_update(doc_id, update.to_vec());
         if title_changed || refs_changed {
             self.touch_meta();
-        } else {
-            self.env_rev += 1;
         }
         true
     }

@@ -228,7 +228,6 @@ pub struct DesktopDocStore {
     pub link_graph: LinkGraph,
     pub search_engine: WeightedSearchEngine,
     pub next_seq: u64,
-    pub env_rev: u64,
     pub(crate) workspace_buckets: BTreeMap<usize, WorkspaceBucket>,
     pub(crate) derived: DerivedCache,
     pub(crate) writer: Option<SessionWriter>,

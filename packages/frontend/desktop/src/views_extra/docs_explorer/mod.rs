@@ -14,6 +14,8 @@ mod rows;
 mod tests;
 mod text_field;
 
+use std::sync::Arc;
+
 use affine_store::directory::DocMode;
 use ui::{
     App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, RenderOnce,
@@ -45,7 +47,7 @@ use super::{
 };
 use crate::{
     DesktopFlexExt as _, DesktopPalette,
-    doc_store::{DesktopDocMeta, ExplorerOrder, ExplorerRouteScope, ExplorerViewMode, PageWidth},
+    doc_store::{ExplorerOrder, ExplorerRouteScope, ExplorerViewMode, PageWidth},
     split_view::DesktopRoute,
     workbench::DesktopShellView,
 };
@@ -54,7 +56,7 @@ pub(crate) fn render_doc_list_view(
     pane_idx: usize,
     heading: &str,
     _subtitle: &str,
-    docs: Vec<&DesktopDocMeta>,
+    ids: Arc<[String]>,
     pane_width: f32,
     palette: DesktopPalette,
     cx: &mut Context<DesktopShellView>,
@@ -63,7 +65,7 @@ pub(crate) fn render_doc_list_view(
         pane_idx,
         pane_width,
         heading: heading.into(),
-        ids: docs.into_iter().map(|doc| doc.id.clone()).collect(),
+        ids,
         palette,
         shell: cx.entity(),
     })
@@ -73,7 +75,7 @@ struct DocsExplorer {
     pane_idx: usize,
     pane_width: f32,
     heading: SharedString,
-    ids: Vec<String>,
+    ids: Arc<[String]>,
     palette: DesktopPalette,
     shell: ui::Entity<DesktopShellView>,
 }
@@ -159,14 +161,7 @@ impl RenderOnce for DocsExplorer {
         let overview = on_route == DesktopRoute::AllDocs && destination != Destination::Docs;
 
         let effective_ids = if !overview && let Some(ref col_id) = active_pinned_col {
-            self.shell
-                .read(app)
-                .state
-                .store
-                .docs_for_collection(col_id)
-                .into_iter()
-                .map(|doc| doc.id.clone())
-                .collect()
+            self.shell.read(app).state.store.collection_doc_ids(col_id)
         } else {
             self.ids
         };

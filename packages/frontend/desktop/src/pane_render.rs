@@ -1,6 +1,8 @@
 //! Per-pane content renderer: mounts real interactive `Entity<PlaygroundView>` for
 //! live Page / Edgeless editing, and scrollable list/Trash views for secondary routes.
 
+use std::sync::Arc;
+
 use ui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 use ui_tokens::ThemeMode;
 
@@ -120,7 +122,7 @@ pub(crate) fn render_pane_content(
             pane_idx,
             "All Docs",
             "All active collaborative documents in this workspace.",
-            store.visible_docs(),
+            Arc::clone(&store.views().visible),
             pane_width,
             palette,
             cx,
@@ -138,23 +140,29 @@ pub(crate) fn render_pane_content(
                 pane_idx,
                 name,
                 "Smart collection filtered dynamically by rules.",
-                store.docs_for_collection(&col_id),
+                store.collection_doc_ids(&col_id),
                 pane_width,
                 palette,
                 cx,
             )
             .into_any_element()
         }
-        DesktopRoute::Tag(tag) => render_doc_list_view(
-            pane_idx,
-            &store.tag_label(&tag),
-            "Documents carrying this workspace tag.",
-            store.docs_for_tag(&tag),
-            pane_width,
-            palette,
-            cx,
-        )
-        .into_any_element(),
+        DesktopRoute::Tag(tag) => {
+            let views = store.views();
+            let ids = views
+                .tag(&tag)
+                .map_or_else(Arc::default, |tag| tag.explorer_ids());
+            render_doc_list_view(
+                pane_idx,
+                views.tag_label(&tag),
+                "Documents carrying this workspace tag.",
+                ids,
+                pane_width,
+                palette,
+                cx,
+            )
+            .into_any_element()
+        }
         DesktopRoute::Trash => {
             render_trash_view(pane_idx, store, scroll_y, palette, cx).into_any_element()
         }

@@ -279,7 +279,6 @@ impl DesktopDocStore {
             link_graph: LinkGraph::default(),
             search_engine: WeightedSearchEngine::default(),
             next_seq: 100,
-            env_rev: 1,
             workspace_buckets: BTreeMap::new(),
             derived: crate::doc_store::DerivedCache::default(),
             writer: None,

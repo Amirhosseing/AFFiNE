@@ -38,7 +38,7 @@ impl CachedExplorerOrder {
 pub(super) struct ExplorerOrderCache {
     views: Arc<DocViews>,
     props: Rc<ExplorerPropertySnapshot>,
-    input_ids: Vec<String>,
+    input_ids: Arc<[String]>,
     filter: Option<DocMode>,
     order: DocOrder,
     ascending: bool,
@@ -58,7 +58,7 @@ impl ExplorerOrderCache {
     pub(super) fn resolve(
         slot: &RefCell<Option<Self>>,
         store: &mut DesktopDocStore,
-        input_ids: Vec<String>,
+        input_ids: Arc<[String]>,
         filter: Option<DocMode>,
         order: DocOrder,
         ascending: bool,
@@ -82,7 +82,7 @@ impl ExplorerOrderCache {
             BTreeSet::new()
         };
         let mut cached_props: Option<Rc<ExplorerPropertySnapshot>> = None;
-        if let Some(cached) = slot.borrow().as_ref()
+        if let Some(cached) = slot.borrow_mut().as_mut()
             && Arc::ptr_eq(&cached.views, &views)
         {
             if cached.filter == filter
@@ -94,8 +94,10 @@ impl ExplorerOrderCache {
                 && cached.selected_grouped == selected_grouped
                 && cached.today_date == today_date
                 && cached.theme == theme
-                && cached.input_ids == input_ids
+                && (Arc::ptr_eq(&cached.input_ids, &input_ids)
+                    || cached.input_ids.as_ref() == input_ids.as_ref())
             {
+                cached.input_ids = input_ids;
                 return CachedExplorerOrder {
                     order_ids: Rc::clone(&cached.order_ids),
                     row_keys: Rc::clone(&cached.row_keys),
@@ -181,7 +183,18 @@ mod tests {
         order: DocOrder,
         ascending: bool,
     ) -> CachedExplorerOrder {
-        let ids = store.views().visible.clone();
+        let ids = Arc::clone(&store.views().visible);
+        resolve_ids(slot, store, ids, filter, order, ascending)
+    }
+
+    fn resolve_ids(
+        slot: &RefCell<Option<ExplorerOrderCache>>,
+        store: &mut DesktopDocStore,
+        ids: Arc<[String]>,
+        filter: Option<DocMode>,
+        order: DocOrder,
+        ascending: bool,
+    ) -> CachedExplorerOrder {
         let empty_set = BTreeSet::new();
         ExplorerOrderCache::resolve(
             slot,
@@ -197,6 +210,37 @@ mod tests {
             "2026-12-03",
             ThemeMode::Light,
         )
+    }
+
+    #[test]
+    fn explorer_order_cache_adopts_equal_input_slices() {
+        let mut store = DesktopDocStore::seed_showcase("2026-12-03");
+        let slot = RefCell::new(None);
+        let visible = Arc::clone(&store.views().visible);
+        let initial = resolve_visible(&slot, &mut store, None, DocOrder::Updated, false);
+        assert!(Arc::ptr_eq(
+            &slot.borrow().as_ref().expect("order cache").input_ids,
+            &visible,
+        ));
+
+        let equal: Arc<[String]> = visible.as_ref().into();
+        assert!(!Arc::ptr_eq(&visible, &equal));
+        for _ in 0..2 {
+            let hit = resolve_ids(
+                &slot,
+                &mut store,
+                Arc::clone(&equal),
+                None,
+                DocOrder::Updated,
+                false,
+            );
+            assert!(Rc::ptr_eq(&initial.order_ids, &hit.order_ids));
+            assert!(Rc::ptr_eq(&initial.row_keys, &hit.row_keys));
+            assert!(Arc::ptr_eq(
+                &slot.borrow().as_ref().expect("order cache").input_ids,
+                &equal,
+            ));
+        }
     }
 
     #[test]
@@ -301,20 +345,13 @@ mod tests {
         assert!(!after_trash.order_ids.contains(&c));
 
         // Changing input_ids without mutating store invalidates via input_ids check.
-        let empty_set = BTreeSet::new();
-        let subset = ExplorerOrderCache::resolve(
+        let subset = resolve_ids(
             &slot,
             &mut store,
-            vec![a.clone(), b.clone()],
+            Arc::from([a.clone(), b.clone()]),
             None,
             DocOrder::Updated,
             false,
-            None,
-            &empty_set,
-            false,
-            &empty_set,
-            "2026-12-03",
-            ThemeMode::Light,
         );
         assert!(!Rc::ptr_eq(&after_trash.order_ids, &subset.order_ids));
         assert_eq!(subset.order_ids.as_slice(), &[a, b]);
