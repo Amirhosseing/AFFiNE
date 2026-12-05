@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -51,6 +51,7 @@ struct TrashSelection {
     /// The multi-select mode of the web trash. It stays on when `Clear` empties the selection.
     select_mode: bool,
     selected: BTreeSet<String>,
+    visible_count: RefCell<Option<(Weak<Vec<DocRowKey>>, usize)>>,
     /// The documents that wait for the permanent delete confirmation.
     pending: Option<Vec<String>>,
     confirmation_focus: Option<ConfirmationFocus>,
@@ -159,9 +160,28 @@ fn resolve_confirmation(
 }
 
 impl TrashSelection {
+    fn visible_count(&self, keys: &Rc<Vec<DocRowKey>>) -> usize {
+        if self.selected.is_empty() {
+            return 0;
+        }
+        if let Some((cached, count)) = self.visible_count.borrow().as_ref()
+            && cached.ptr_eq(&Rc::downgrade(keys))
+        {
+            return *count;
+        }
+        let count = keys
+            .iter()
+            .filter(|key| self.selected.contains(&key.id))
+            .count();
+        self.visible_count
+            .replace(Some((Rc::downgrade(keys), count)));
+        count
+    }
+
     fn leave_select_mode(&mut self) {
         self.select_mode = false;
         self.selected.clear();
+        self.visible_count.get_mut().take();
     }
 
     fn dismiss(&mut self) {
@@ -173,6 +193,7 @@ impl TrashSelection {
             return;
         };
         self.failed = false;
+        self.visible_count.get_mut().take();
         for id in ids {
             if state.permanently_delete_doc(&id) {
                 self.selected.remove(&id);
@@ -190,7 +211,23 @@ struct TrashView {
     shell: Entity<DesktopShellView>,
 }
 
-type TrashAction = fn(&mut TrashSelection, &mut DesktopAppState, Vec<String>);
+enum ActionRows {
+    One(String),
+    Selected(Rc<Vec<DocRowKey>>),
+}
+
+impl ActionRows {
+    fn ids(&self, selection: &TrashSelection) -> Vec<String> {
+        match self {
+            Self::One(id) => vec![id.clone()],
+            Self::Selected(keys) => keys
+                .iter()
+                .filter(|key| selection.selected.contains(&key.id))
+                .map(|key| key.id.clone())
+                .collect(),
+        }
+    }
+}
 
 /// The row keys of the trash, shared while the document views stay the same.
 #[derive(Default)]
@@ -251,17 +288,7 @@ impl TrashControls {
 
     fn action(
         &self,
-        ids: Vec<String>,
-        action: TrashAction,
-    ) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
-        self.rows_action(move || ids.clone(), action)
-    }
-
-    /// Like `action`, but reads the document IDs only on a click.
-    fn rows_action(
-        &self,
-        ids: impl Fn() -> Vec<String> + 'static,
-        action: TrashAction,
+        action: impl Fn(&mut TrashSelection, &mut DesktopAppState) + 'static,
     ) -> impl Fn(&ui::ClickEvent, &mut Window, &mut App) + 'static {
         let this = self.clone();
         move |_, window, app| {
@@ -273,7 +300,8 @@ impl TrashControls {
                     return;
                 }
                 let pending = this.selection.update(cx, |selection, cx| {
-                    action(selection, &mut shell.state, ids());
+                    action(selection, &mut shell.state);
+                    selection.visible_count.get_mut().take();
                     if selection.pending.is_some() && selection.confirmation_focus.is_none() {
                         let focus = ConfirmationFocus {
                             buttons: ConfirmFocus::new(cx),
@@ -346,21 +374,10 @@ impl RenderOnce for TrashView {
         let keys = row_keys.read(app).resolve(store);
         let writable = !store.is_readonly_sqlite();
         let state = controls.selection.read(app);
-        let selected: Vec<_> = if state.selected.is_empty() {
-            Vec::new()
-        } else {
-            keys.iter()
-                .filter(|key| state.selected.contains(&key.id))
-                .map(|key| key.id.clone())
-                .collect()
-        };
+        let selected_count = state.visible_count(&keys);
         let has_rows = !keys.is_empty();
-        let all_selected = has_rows && keys.len() == selected.len();
+        let all_selected = has_rows && keys.len() == selected_count;
         let select_mode = state.select_mode && writable && has_rows;
-        let all_ids = {
-            let keys = Rc::clone(&keys);
-            move || keys.iter().map(|key| key.id.clone()).collect::<Vec<_>>()
-        };
         let mut heading = div()
             .flex()
             .flex_wrap()
@@ -392,11 +409,12 @@ impl RenderOnce for TrashView {
                 .snapshot("desktop.trash.select_all", Some("desktop.trash.view"))
                 .snapshot_text(if all_selected { "Clear" } else { "Select all" })
                 .on_click({
-                    let toggle = controls.rows_action(all_ids, |selection, _, ids| {
-                        if ids.iter().all(|id| selection.selected.contains(id)) {
+                    let keys = Rc::clone(&keys);
+                    let toggle = controls.action(move |selection, _| {
+                        if selection.visible_count(&keys) == keys.len() {
                             selection.selected.clear();
                         } else {
-                            selection.selected = ids.into_iter().collect();
+                            selection.selected = keys.iter().map(|key| key.id.clone()).collect();
                         }
                     });
                     let select_bar = focus.clone();
@@ -451,27 +469,27 @@ impl RenderOnce for TrashView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(format!("{} selected", selected.len()))
+                    .child(format!("{selected_count} selected"))
                     .child(restore_button(
                         "desktop.trash.restore_selected",
                         ui::snap_id!("desktop.trash.restore_selected"),
-                        selected.clone(),
+                        ActionRows::Selected(Rc::clone(&keys)),
                         palette,
-                        writable,
+                        selected_count != 0,
                         &controls,
                     ))
                     .child(delete_button(
                         "desktop.trash.delete_selected",
                         ui::snap_id!("desktop.trash.delete_selected"),
-                        selected,
+                        ActionRows::Selected(Rc::clone(&keys)),
                         palette,
-                        writable,
+                        selected_count != 0,
                         &controls,
                     ))
                     .child(
                         button("desktop.trash.select_done", "Done", palette, writable)
                             .snapshot("desktop.trash.select_done", Some("desktop.trash.view"))
-                            .on_click(controls.action(Vec::new(), |selection, _, _| {
+                            .on_click(controls.action(|selection, _| {
                                 selection.leave_select_mode();
                             })),
                     ),
@@ -546,12 +564,11 @@ fn trash_row(
     let identity = doc_identity(&doc.id);
     let checked = state.selected.contains(&doc.id);
     let toggle = writable.then(|| {
-        let toggle = Rc::new(controls.action(vec![doc.id.clone()], |selection, _, ids| {
+        let id = doc.id.clone();
+        let toggle = Rc::new(controls.action(move |selection, _| {
             selection.select_mode = true;
-            if let Some(id) = ids.into_iter().next()
-                && !selection.selected.remove(&id)
-            {
-                selection.selected.insert(id);
+            if !selection.selected.remove(&id) {
+                selection.selected.insert(id.clone());
             }
         }));
         let select_bar = select_bar.clone();
@@ -612,7 +629,7 @@ fn trash_row(
         .child(restore_button(
             "restore",
             ui::snap_id!("desktop.trash.restore.{}", doc.id),
-            vec![doc.id.clone()],
+            ActionRows::One(doc.id.clone()),
             palette,
             writable,
             controls,
@@ -620,7 +637,7 @@ fn trash_row(
         .child(delete_button(
             "delete",
             ui::snap_id!("desktop.trash.delete.{}", doc.id),
-            vec![doc.id.clone()],
+            ActionRows::One(doc.id.clone()),
             palette,
             writable,
             controls,
@@ -631,20 +648,19 @@ fn trash_row(
 fn restore_button(
     id: &'static str,
     snapshot: ui::SnapshotId,
-    ids: Vec<String>,
+    rows: ActionRows,
     palette: DesktopPalette,
-    writable: bool,
+    enabled: bool,
     controls: &TrashControls,
 ) -> ui::Stateful<Div> {
     // `Clear` keeps the select mode with no documents, and then the bar actions do nothing.
-    let enabled = writable && !ids.is_empty();
     let button =
         button(id, "Restore", palette, enabled).snapshot(snapshot, Some("desktop.trash.view"));
     if !enabled {
         return button;
     }
-    button.on_click(controls.action(ids, |selection, state, ids| {
-        for id in ids {
+    button.on_click(controls.action(move |selection, state| {
+        for id in rows.ids(selection) {
             if state.restore_doc(&id) {
                 selection.selected.remove(&id);
             }
@@ -656,12 +672,11 @@ fn restore_button(
 fn delete_button(
     id: &'static str,
     snapshot: ui::SnapshotId,
-    ids: Vec<String>,
+    rows: ActionRows,
     palette: DesktopPalette,
-    writable: bool,
+    enabled: bool,
     controls: &TrashControls,
 ) -> ui::Stateful<Div> {
-    let enabled = writable && !ids.is_empty();
     let button = button(id, "Delete permanently", palette, enabled)
         .snapshot(snapshot, Some("desktop.trash.view"));
     if !enabled {
@@ -671,7 +686,12 @@ fn delete_button(
     confirmation_trigger(
         button,
         palette,
-        controls.action(ids, |selection, _, ids| selection.pending = Some(ids)),
+        controls.action(move |selection, _| {
+            let ids = rows.ids(selection);
+            if !ids.is_empty() {
+                selection.pending = Some(ids);
+            }
+        }),
     )
 }
 

@@ -32,8 +32,17 @@ impl ScrollRegion {
             .clone()
     }
 
+    pub(super) fn offset(&self) -> f32 {
+        self.axis.get().offset
+    }
+
     pub(super) fn reset(&self) {
         self.axis.set(ScrollAxis::default());
+    }
+
+    pub(super) fn reveal_end(&self) {
+        let max = self.axis.get().max;
+        self.axis.set(ScrollAxis::new(max, max));
     }
 
     pub(super) fn reveal(&self, top: f32, height: f32) {

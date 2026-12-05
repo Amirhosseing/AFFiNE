@@ -1,6 +1,8 @@
 //! Template toggle and template-document picker widgets for workspace settings.
 
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
+
+use affine_store::workspace_db::{WorkspaceDbTableName, YjsTableDoc};
 
 use ui::{
     Anchor, App, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -14,7 +16,93 @@ use super::{
     controls::{FocusStops, ScrollRegion, focus_stop, scroll_area},
     i18n::SettingsStrings,
 };
-use crate::{DesktopFlexExt, DesktopPalette, workbench::DesktopShellView};
+use crate::{
+    DesktopFlexExt, DesktopPalette, doc_store::DesktopDocStore, workbench::DesktopShellView,
+};
+
+const ROW_HEIGHT: f32 = 28.0;
+const ROW_GAP: f32 = 2.0;
+const ROW_STRIDE: f32 = ROW_HEIGHT + ROW_GAP;
+const LIST_PADDING: f32 = 6.0;
+const DIVIDER_HEIGHT: f32 = 1.0;
+const DIVIDER_MARGIN: f32 = 2.0;
+const MAX_VIEWPORT_HEIGHT: f32 = 200.0;
+
+struct TemplateOption {
+    id: String,
+    title: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct TemplateRevision {
+    workspace: String,
+    meta: u64,
+    order: u64,
+    properties: Option<u64>,
+}
+
+impl TemplateRevision {
+    fn matches(&self, store: &DesktopDocStore, properties: Option<u64>) -> bool {
+        self.workspace == store.active_workspace().id
+            && self.meta == store.derived.meta_rev
+            && self.order == store.directory.db().root().revision()
+            && self.properties == properties
+    }
+}
+
+fn template_properties(store: &DesktopDocStore) -> Option<&YjsTableDoc> {
+    store
+        .directory
+        .db()
+        .db_table(WorkspaceDbTableName::DocProperties)
+}
+
+fn template_title<'a>(
+    store: &'a DesktopDocStore,
+    properties: &YjsTableDoc,
+    id: &str,
+) -> Option<&'a str> {
+    let entry = store.get_doc(id)?;
+    (!entry.meta.trashed && properties.get_row_bool(id, "isTemplate") == Some(true))
+        .then_some(entry.meta.title.as_str())
+}
+
+fn display_title<'a>(title: &'a str, untitled: &'a str) -> &'a str {
+    if title.trim().is_empty() {
+        untitled
+    } else {
+        title
+    }
+}
+
+fn registered_templates(
+    store: &DesktopDocStore,
+    properties: Option<&YjsTableDoc>,
+) -> Vec<TemplateOption> {
+    let Some(properties) = properties else {
+        return Vec::new();
+    };
+    store
+        .directory
+        .db()
+        .root()
+        .list_pages()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|page| {
+            let title = template_title(store, properties, &page.id)?.to_owned();
+            Some(TemplateOption { id: page.id, title })
+        })
+        .collect()
+}
+
+fn row_window(len: usize, offset: f32, viewport: f32) -> Range<usize> {
+    const OVERSCAN: usize = 2;
+    let top = (offset - LIST_PADDING).max(0.0);
+    let start = (top / ROW_STRIDE).floor() as usize;
+    let end = ((top + viewport) / ROW_STRIDE).ceil() as usize;
+    start.saturating_sub(OVERSCAN).min(len)..end.saturating_add(OVERSCAN).min(len)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TemplateTarget {
@@ -22,10 +110,39 @@ pub(super) enum TemplateTarget {
     Page,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct TemplateMenuState {
     pub(super) open: Option<TemplateTarget>,
     highlight: usize,
+    options: Option<(TemplateRevision, Rc<Vec<TemplateOption>>)>,
+}
+
+impl TemplateMenuState {
+    fn options(
+        menu: &Entity<Self>,
+        shell: &Entity<DesktopShellView>,
+        app: &mut App,
+    ) -> Rc<Vec<TemplateOption>> {
+        let store = &shell.read(app).state.store;
+        let properties = template_properties(store);
+        let properties_rev = properties.map(YjsTableDoc::revision);
+        if let Some((key, options)) = &menu.read(app).options
+            && key.matches(store, properties_rev)
+        {
+            return Rc::clone(options);
+        }
+        let key = TemplateRevision {
+            workspace: store.active_workspace().id.clone(),
+            meta: store.derived.meta_rev,
+            order: store.directory.db().root().revision(),
+            properties: properties_rev,
+        };
+        let options = Rc::new(registered_templates(store, properties));
+        menu.update(app, |state, _| {
+            state.options = Some((key, Rc::clone(&options)))
+        });
+        options
+    }
 }
 
 pub(super) fn menu_state(window: &mut Window, app: &mut App) -> Entity<TemplateMenuState> {
@@ -123,7 +240,6 @@ pub(super) fn template_selector(
     id: &'static str,
     target: TemplateTarget,
     current_id: Option<&str>,
-    template_docs: &[(String, String)],
     disabled: bool,
     t: &SettingsStrings,
     menu_state: &Entity<TemplateMenuState>,
@@ -142,18 +258,15 @@ pub(super) fn template_selector(
         window,
         app,
     );
-    const ROW_HEIGHT: f32 = 28.0;
-    const ROW_GAP: f32 = 2.0;
-    const LIST_PADDING: f32 = 6.0;
-    const DIVIDER_HEIGHT: f32 = 1.0;
-    const DIVIDER_MARGIN: f32 = 2.0;
-
-    let snapshot_state = menu_state.read(app).clone();
-    let is_open = !disabled && snapshot_state.open == Some(target);
+    let snapshot = menu_state.read(app);
+    let is_open = !disabled && snapshot.open == Some(target);
+    let highlight = snapshot.highlight;
+    let store = &shell.read(app).state.store;
     let current_label = current_id
-        .and_then(|cid| template_docs.iter().find(|(did, _)| did == cid))
-        .map_or(t.none_option, |(_, title)| title.as_str())
+        .and_then(|id| template_title(store, template_properties(store)?, id))
+        .map_or(t.none_option, |title| display_title(title, t.untitled))
         .to_owned();
+    let template_docs = is_open.then(|| TemplateMenuState::options(menu_state, shell, app));
     let stop = (!disabled).then(|| focus_stop(id, stops, window, app));
     let focused = stop.as_ref().is_some_and(|s| s.handle.is_focused(window));
     let keyboard = window.last_input_was_keyboard();
@@ -217,7 +330,6 @@ pub(super) fn template_selector(
                 .text_color(palette.text_secondary),
         );
 
-    let item_count = template_docs.len() + 1;
     if disabled {
         trigger = trigger.opacity(0.5).cursor(ui::CursorStyle::Arrow);
     } else if let Some(stop) = stop.clone() {
@@ -226,7 +338,7 @@ pub(super) fn template_selector(
         let key_menu = menu_state.clone();
         let key_stop = stop.clone();
         let key_apply = apply_choice.clone();
-        let docs_for_keys = template_docs.to_vec();
+        let docs_for_keys = template_docs.clone();
         let click_scroll = tpl_scroll.clone();
         let key_scroll = tpl_scroll.clone();
         trigger = trigger
@@ -256,18 +368,24 @@ pub(super) fn template_selector(
                             cx.notify();
                         });
                     }
-                    "up" | "down" if open => {
+                    "up" | "down" | "home" | "end" if open => {
+                        let Some(docs) = &docs_for_keys else {
+                            return;
+                        };
                         key_menu.update(app, |state, cx| {
-                            let current = state.highlight.min(item_count - 1);
-                            state.highlight = if event.keystroke.key == "up" {
-                                current.checked_sub(1).unwrap_or(item_count - 1)
-                            } else {
-                                (current + 1) % item_count
+                            let last = docs.len();
+                            let current = state.highlight.min(last);
+                            state.highlight = match event.keystroke.key.as_str() {
+                                "up" => current.checked_sub(1).unwrap_or(last),
+                                "down" => (current + 1) % (last + 1),
+                                "end" => last.saturating_sub(1),
+                                _ => 0,
                             };
-                            if !docs_for_keys.is_empty() {
-                                let mut top =
-                                    LIST_PADDING + state.highlight as f32 * (ROW_HEIGHT + ROW_GAP);
-                                if state.highlight == docs_for_keys.len() {
+                            if docs.is_empty() {
+                                key_scroll.reveal_end();
+                            } else {
+                                let mut top = LIST_PADDING + state.highlight as f32 * ROW_STRIDE;
+                                if state.highlight == last {
                                     top += DIVIDER_HEIGHT + 2.0 * DIVIDER_MARGIN + ROW_GAP;
                                 }
                                 key_scroll.reveal(top, ROW_HEIGHT);
@@ -278,9 +396,10 @@ pub(super) fn template_selector(
                     "enter" | "space" => {
                         key_stop.reveal(window);
                         if open {
-                            let idx = key_menu.read(app).highlight;
-                            let chosen = docs_for_keys.get(idx).map(|(id, _)| id.clone());
-                            key_apply(chosen, app);
+                            if let Some(docs) = &docs_for_keys {
+                                let idx = key_menu.read(app).highlight;
+                                key_apply(docs.get(idx).map(|doc| doc.id.clone()), app);
+                            }
                         } else {
                             key_scroll.reset();
                             key_menu.update(app, |state, cx| {
@@ -299,7 +418,7 @@ pub(super) fn template_selector(
     }
 
     wrapper = wrapper.child(trigger);
-    if is_open && let Some(stop) = stop {
+    if let (Some(template_docs), Some(stop)) = (template_docs, stop) {
         let bounds = stop.bounds.get();
         let tokens = crate::theme_tokens_for(mode);
         let panel_bg = crate::rgba_to_hsla(tokens.background_overlay_panel);
@@ -320,12 +439,29 @@ pub(super) fn template_selector(
             .gap(px(ROW_GAP))
             .p(px(LIST_PADDING));
 
-        for (idx, (doc_id, title)) in template_docs.iter().enumerate() {
+        let visible_rows = template_docs.len().max(1) + 1;
+        let content_h = visible_rows as f32 * ROW_STRIDE
+            + 2.0 * LIST_PADDING
+            + DIVIDER_HEIGHT
+            + 2.0 * DIVIDER_MARGIN
+            - ROW_GAP;
+        let viewport_h = content_h.min(MAX_VIEWPORT_HEIGHT);
+        let offset = tpl_scroll.offset().min(content_h - viewport_h);
+        let rows = row_window(template_docs.len(), offset, viewport_h);
+        let mut window_rows = div()
+            .flex()
+            .flex_col()
+            .flex_shrink(0.0)
+            .gap(px(ROW_GAP))
+            .mt(px(rows.start as f32 * ROW_STRIDE))
+            .mb(px((template_docs.len() - rows.end) as f32 * ROW_STRIDE));
+        for idx in rows {
+            let TemplateOption { id: doc_id, title } = &template_docs[idx];
             let selected = current_id == Some(doc_id.as_str());
-            let highlighted = idx == snapshot_state.highlight;
+            let highlighted = idx == highlight;
             let pick = apply_choice.clone();
             let chosen_id = doc_id.clone();
-            items_list = items_list.child(
+            window_rows = window_rows.child(
                 div()
                     .id(SharedString::from(format!("{menu_id}.{doc_id}")))
                     .flex()
@@ -346,7 +482,12 @@ pub(super) fn template_selector(
                     .text_size(px(12.0))
                     .text_color(palette.text_primary)
                     .on_click(move |_, _, app| pick(Some(chosen_id.clone()), app))
-                    .child(div().min_w_0().truncate().child(title.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(display_title(title, t.untitled).to_owned()),
+                    )
                     .children(selected.then(|| {
                         svg()
                             .data(icons::DONE.svg.as_bytes())
@@ -359,6 +500,7 @@ pub(super) fn template_selector(
         if template_docs.is_empty() {
             items_list = items_list.child(
                 div()
+                    .snapshot(ui::snap_id!("{menu_id}.empty"), Some(MODAL_ID))
                     .px(px(8.0))
                     .py(px(6.0))
                     .flex_shrink(0.0)
@@ -366,9 +508,12 @@ pub(super) fn template_selector(
                     .text_color(palette.text_muted)
                     .child(t.no_templates_yet),
             );
+        } else {
+            items_list = items_list.child(window_rows);
         }
         let remove_idx = template_docs.len();
         let remove_pick = apply_choice;
+        let remove_id = SharedString::from(format!("{menu_id}.remove"));
         items_list = items_list
             .child(
                 div()
@@ -379,7 +524,8 @@ pub(super) fn template_selector(
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("{menu_id}.remove")))
+                    .id(remove_id.clone())
+                    .snapshot(remove_id, Some(MODAL_ID))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -388,7 +534,7 @@ pub(super) fn template_selector(
                     .rounded(px(6.0))
                     .flex_shrink(0.0)
                     .cursor_pointer()
-                    .bg(if snapshot_state.highlight == remove_idx {
+                    .bg(if highlight == remove_idx {
                         palette.hover_color
                     } else {
                         ui::transparent_black()
@@ -400,13 +546,12 @@ pub(super) fn template_selector(
                     .child(t.none_option),
             );
 
-        let visible_rows = template_docs.len().max(1) + 1;
-        let viewport_h = (visible_rows as f32 * (ROW_HEIGHT + ROW_GAP)
-            + 2.0 * LIST_PADDING
-            + DIVIDER_HEIGHT
-            + 2.0 * DIVIDER_MARGIN
-            - ROW_GAP)
-            .min(200.0);
+        let mut scroll = scroll_area(scroll_id, &tpl_scroll, items_list);
+        if template_docs.is_empty() {
+            scroll.style().max_size.height = Some(px(MAX_VIEWPORT_HEIGHT).into());
+        } else {
+            scroll = scroll.h(px(viewport_h));
+        }
         let out_scroll = tpl_scroll.clone();
         let menu_box = div()
             .id(menu_id)
@@ -431,7 +576,7 @@ pub(super) fn template_selector(
                     });
                 }
             })
-            .child(scroll_area(scroll_id, &tpl_scroll, items_list).h(px(viewport_h)));
+            .child(scroll);
 
         wrapper = wrapper.child(
             deferred(

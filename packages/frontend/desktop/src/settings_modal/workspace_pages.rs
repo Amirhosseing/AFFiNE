@@ -98,19 +98,6 @@ impl SettingsModal {
         let palette = self.palette;
         let t = strings_for(&state.display_language);
         let template_settings = state.store.template_settings();
-        let template_docs: Vec<(String, String)> = state
-            .store
-            .template_docs()
-            .into_iter()
-            .map(|doc| {
-                let title = if doc.title.trim().is_empty() {
-                    t.untitled.to_owned()
-                } else {
-                    doc.title.clone()
-                };
-                (doc.id.clone(), title)
-            })
-            .collect();
         let active_doc = state
             .split
             .active()
@@ -294,7 +281,6 @@ impl SettingsModal {
             JOURNAL_TEMPLATE_ID,
             TemplateTarget::Journal,
             template_settings.journal_template_id.as_deref(),
-            &template_docs,
             readonly,
             t,
             &tpl_menu,
@@ -348,7 +334,6 @@ impl SettingsModal {
                 PAGE_TEMPLATE_ID,
                 TemplateTarget::Page,
                 template_settings.page_template_id.as_deref(),
-                &template_docs,
                 readonly,
                 t,
                 &tpl_menu,

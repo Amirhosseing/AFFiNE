@@ -421,6 +421,18 @@ mod tests {
             self.window.request_frame();
         }
 
+        fn press_key(&self, name: &'static str) -> bool {
+            let consumed = self.app.update(|cx| {
+                ui::AnyWindowHandle::from(self.handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(ui::Keystroke::parse(name).unwrap(), cx)
+                    })
+                    .unwrap()
+            });
+            self.window.request_frame();
+            consumed
+        }
+
         fn capture(&self, path: &Path) {
             self.shell(|_, window, _| {
                 window
@@ -899,6 +911,110 @@ mod tests {
     }
 
     #[test]
+    fn template_picker_end_reveals_and_selects_the_last_registered_template() {
+        let session = Session::new(1280, 800, ThemeMode::Light);
+        let last = session.shell(|view, _, cx| {
+            let store = &mut view.state.store;
+            let mut last = String::new();
+            for index in 0..1_000 {
+                last = store.create_doc(
+                    format!("Template {:04}", 999 - index),
+                    affine_store::directory::DocMode::Page,
+                    None,
+                    1_900_000_000_000 + index,
+                );
+                assert!(store.set_doc_is_template(&last, true));
+            }
+            cx.notify();
+            last
+        });
+        session.window.request_frame();
+        session.click(Page::Preference.id());
+        session.click("desktop.settings.preference.journal_template");
+        let assert_last_selected = || {
+            session.shell(|view, _, _| {
+                assert_eq!(
+                    view.state
+                        .store
+                        .template_settings()
+                        .journal_template_id
+                        .as_deref(),
+                    Some(last.as_str())
+                );
+            });
+        };
+        session.press_key("end");
+        session.press_key("enter");
+        assert_last_selected();
+
+        session.click("desktop.settings.preference.journal_template");
+        session.press_key("up");
+        session.press_key("enter");
+        session.shell(|view, _, _| {
+            assert!(
+                view.state
+                    .store
+                    .template_settings()
+                    .journal_template_id
+                    .is_none()
+            );
+        });
+
+        session.click("desktop.settings.preference.journal_template");
+        session.press_key("end");
+        let menu = session.bounds("settings-tpl-journal-scroll");
+        session.click_point(point(
+            menu.center().x,
+            menu.origin.y + menu.size.height - px(14.0),
+        ));
+        assert_last_selected();
+    }
+
+    #[test]
+    fn empty_template_picker_shows_and_selects_none_after_arrow_navigation() {
+        let session = Session::new(1280, 800, ThemeMode::Light);
+        session.click(Page::Preference.id());
+        for arrow in ["up", "down"] {
+            session.shell(|view, _, cx| {
+                let store = &mut view.state.store;
+                let mut settings = store.template_settings();
+                settings.journal_template_id = Some("doc-sync".to_owned());
+                assert!(store.set_template_settings(settings));
+                cx.notify();
+            });
+            session.window.request_frame();
+            session.click("desktop.settings.preference.journal_template");
+
+            let assert_rows_fit = || {
+                let viewport = session.bounds("settings-tpl-journal-scroll");
+                let menu_id = "desktop.settings.preference.journal_template.menu";
+                let menu = session.bounds(menu_id);
+                let hint = session.bounds(&format!("{menu_id}.empty"));
+                let none = session.bounds(&format!("{menu_id}.remove"));
+                assert_eq!(menu.size.width, px(210.0));
+                assert!(hint.size.height > px(28.0));
+                assert!(hint.origin.y >= viewport.origin.y);
+                assert!(
+                    none.origin.y + none.size.height <= viewport.origin.y + viewport.size.height
+                );
+            };
+            assert_rows_fit();
+            assert!(session.press_key(arrow));
+            assert_rows_fit();
+            assert!(session.press_key("enter"));
+            session.shell(|view, _, _| {
+                assert!(
+                    view.state
+                        .store
+                        .template_settings()
+                        .journal_template_id
+                        .is_none()
+                );
+            });
+        }
+    }
+
+    #[test]
     fn workspace_preference_properties_backup_and_language_ui_roundtrip() {
         let evidence = std::env::var_os("AFFINE_SETTINGS_EVIDENCE").map(std::path::PathBuf::from);
         if let Some(dir) = &evidence {
@@ -982,21 +1098,6 @@ mod tests {
             let meta = std::fs::metadata(&exported_path).expect("exported .affine file on disk");
             assert!(meta.len() > 0);
             let _ = std::fs::remove_file(&exported_path);
-
-            let nonce = blocksuite_playground_doc::try_random_client_id().expect("nonce");
-            let uniq_dir = std::env::temp_dir().join(format!("affine-uniq-{nonce:x}"));
-            let p1 = super::storage_page::write_unique_backup_in(&uniq_dir, "Demo.affine", b"a")
-                .expect("write 1");
-            let p2 = super::storage_page::write_unique_backup_in(&uniq_dir, "Demo.affine", b"b")
-                .expect("write 2");
-            let p3 = super::storage_page::write_unique_backup_in(&uniq_dir, "Demo.affine", b"c")
-                .expect("write 3");
-            assert_eq!(p1.file_name().unwrap(), "Demo.affine");
-            assert_eq!(p2.file_name().unwrap(), "Demo-2.affine");
-            assert_eq!(p3.file_name().unwrap(), "Demo-3.affine");
-            assert_eq!(std::fs::read(&p1).unwrap(), b"a");
-            assert_eq!(std::fs::read(&p2).unwrap(), b"b");
-            let _ = std::fs::remove_dir_all(&uniq_dir);
 
             app.click(Page::Appearance.id());
             app.click("desktop.settings.appearance.language");

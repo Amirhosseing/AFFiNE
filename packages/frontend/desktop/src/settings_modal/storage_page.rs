@@ -31,39 +31,106 @@ struct ExportFeedback {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn write_unique_backup_in(
+struct UnpublishedBackup(Option<std::path::PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for UnpublishedBackup {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_unique_backup_in(
     dir: &std::path::Path,
     filename: &str,
     bytes: &[u8],
-) -> anyhow::Result<std::path::PathBuf> {
-    use std::io::{ErrorKind, Write as _};
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write as _;
 
+    publish_backup(dir, filename, |file| file.write_all(bytes))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_backup(
+    dir: &std::path::Path,
+    filename: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::{
+        fs::{File, OpenOptions},
+        io::ErrorKind,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+
+    let (temp, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let temp = dir.join(format!(".affine-export-{pid}-{serial}.tmp"));
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let _temp_cleanup = UnpublishedBackup(Some(temp.clone()));
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    result?;
+
+    #[cfg(unix)]
+    let mut try_link = true;
     let stem = filename.strip_suffix(".affine").unwrap_or(filename);
-    let mut index = 1usize;
-    loop {
-        let candidate_name = if index == 1 {
+    for index in 0usize.. {
+        let dest = dir.join(if index == 0 {
             format!("{stem}.affine")
         } else {
             format!("{stem}-{index}.affine")
-        };
-        let dest = dir.join(candidate_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-        {
+        });
+        #[cfg(unix)]
+        if try_link {
+            match std::fs::hard_link(&temp, &dest) {
+                Ok(()) => return Ok(dest),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::Unsupported | ErrorKind::CrossesDevices
+                    ) =>
+                {
+                    try_link = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let mut source = File::open(&temp)?;
+        match options.open(&dest) {
             Ok(mut file) => {
-                file.write_all(bytes)?;
-                file.sync_all()?;
+                let mut cleanup = UnpublishedBackup(Some(dest.clone()));
+                let result = std::io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+                drop(file);
+                result?;
+                cleanup.0 = None;
                 return Ok(dest);
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                index += 1;
-            }
-            Err(err) => return Err(err.into()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
     }
+    Err(std::io::Error::other("No backup name is available"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,5 +310,45 @@ impl SettingsModal {
             }
             sections
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![cfg(not(target_arch = "wasm32"))]
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn failed_backup_write_leaves_the_directory_empty() {
+        let dir = backup_test_directory();
+        let result = publish_backup(&dir, "Demo.affine", |file| {
+            file.write_all(&[0; 4096])?;
+            Err(std::io::Error::other("Injected write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_publishes_complete_bytes_at_the_first_free_name() {
+        let dir = backup_test_directory();
+        std::fs::write(dir.join("Demo.affine"), b"original").unwrap();
+        for (name, bytes) in [("Demo-1.affine", b"first"), ("Demo-2.affine", b"other")] {
+            let path = write_unique_backup_in(&dir, "Demo.affine", bytes).unwrap();
+            assert_eq!(path, dir.join(name));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(std::fs::read(dir.join("Demo.affine")).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn backup_test_directory() -> std::path::PathBuf {
+        let nonce = blocksuite_playground_doc::try_random_client_id().unwrap();
+        let dir = std::env::temp_dir().join(format!("affine-backup-test-{nonce:x}"));
+        std::fs::create_dir(&dir).unwrap();
+        dir
     }
 }
