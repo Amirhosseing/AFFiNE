@@ -426,6 +426,7 @@ export function openWorkspaceIdb(space, env = {}) {
   return new Promise((resolve, reject) => {
     const req = factory.open(dbName, IDB_SCHEMA_VERSION);
     let abortedMissing = false;
+    let rejected = false;
     req.onupgradeneeded = event => {
       const target = /** @type {IDBOpenDBRequest} */ (event.target || req);
       const oldVersion =
@@ -437,8 +438,16 @@ export function openWorkspaceIdb(space, env = {}) {
       }
       upgradeIdbSchema(target.result, oldVersion);
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      // A blocked request can still succeed after the old connection closes.
+      if (rejected) {
+        req.result?.close?.();
+        return;
+      }
+      resolve(req.result);
+    };
     req.onerror = () => {
+      rejected = true;
       if (abortedMissing) {
         const notFound = /** @type {Error & { code?: string }} */ (
           new Error(`IndexedDB ${dbName} does not exist`)
@@ -449,8 +458,10 @@ export function openWorkspaceIdb(space, env = {}) {
       }
       reject(req.error || new Error(`Failed to open IndexedDB ${dbName}`));
     };
-    req.onblocked = () =>
+    req.onblocked = () => {
+      rejected = true;
       reject(new Error(`IndexedDB open blocked for ${dbName}`));
+    };
   });
 }
 

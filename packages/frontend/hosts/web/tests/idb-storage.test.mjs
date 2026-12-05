@@ -16,6 +16,7 @@ import {
   IDB_STORE_NAMES,
   LOCAL_WORKSPACE_CHANGED_CHANNEL,
   LOCAL_WORKSPACE_LOCAL_STORAGE_KEY,
+  openWorkspaceIdb,
   removeLocalWorkspaceId,
   setWebPreference,
   V1_CONST_TIMESTAMP,
@@ -37,6 +38,22 @@ function mockBroadcastChannel(t) {
     globalThis.BroadcastChannel = original;
   });
 }
+
+void test('a blocked workspace open rejects and closes a database that arrives later', async t => {
+  const request = {};
+  const close = t.mock.fn();
+  const opened = openWorkspaceIdb(
+    { flavour: 'local', type: 'workspace', id: 'blocked' },
+    { indexedDB: { open: () => request } }
+  );
+  request.onblocked();
+  await assert.rejects(opened, {
+    message: 'IndexedDB open blocked for local:workspace:blocked',
+  });
+  request.result = { close };
+  request.onsuccess();
+  assert.equal(close.mock.callCount(), 1);
+});
 
 void test('IDB v3 schema freezes at version 3 with all 12 0.27.5 objectStores and indexes', async () => {
   const idb = createMemoryIdbFactory();

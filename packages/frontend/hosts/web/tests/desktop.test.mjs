@@ -1468,3 +1468,275 @@ void test('openDesktopStore rejects unregistered workspaces while lazily opening
     Uint8Array.of(3, 4),
   ]);
 });
+
+for (const recreate of [false, true]) {
+  void test(
+    recreate
+      ? 'desktop uses a new slot when the same workspace opens after deletion'
+      : 'desktop closes a late open from a deleted workspace without writing',
+    async t => {
+      const beforeDelete = createMemoryIdbFactory();
+      const afterDelete = createMemoryIdbFactory();
+      const releaseOpen = Promise.withResolvers();
+      const releaseDelete = Promise.withResolvers();
+      const requests = [];
+      const closed = [];
+      let current = beforeDelete;
+      const indexedDB = {
+        open(name, version) {
+          requests.push('open');
+          const backend = current;
+          const req = { result: null, onsuccess: null, onupgradeneeded: null };
+          const issue = () => {
+            const opened = backend.open(name, version);
+            opened.onupgradeneeded = event => req.onupgradeneeded(event);
+            opened.onsuccess = () => {
+              req.result = opened.result;
+              if (backend === beforeDelete) {
+                t.mock.method(req.result, 'close', () => closed.push(name));
+                void releaseOpen.promise.then(() => req.onsuccess());
+              } else {
+                req.onsuccess();
+              }
+            };
+          };
+          if (backend === beforeDelete) issue();
+          else void releaseDelete.promise.then(issue);
+          return req;
+        },
+        deleteDatabase() {
+          requests.push('delete');
+          current = afterDelete;
+        },
+      };
+      const errors = t.mock.method(console, 'error', () => {});
+      const store = await openDesktopStore([], { indexedDB });
+      store.registerWorkspace('ws');
+      store.pushUpdate('ws', 'page', Uint8Array.of(1));
+      store.putBlob('ws', 'old', Uint8Array.of(2));
+      const deleted = store.flush();
+      store.deleteWorkspace('ws');
+
+      if (recreate) {
+        store.registerWorkspace('ws');
+        store.pushUpdate('ws', 'page', Uint8Array.of(3));
+        store.putBlob('ws', 'new', Uint8Array.of(4));
+      } else {
+        await deleted;
+      }
+      releaseOpen.resolve();
+      await turn();
+      assert.deepEqual(closed, ['local:workspace:ws']);
+
+      // Deliver the replacement only after the old open settles and closes.
+      if (recreate) store.pushUpdate('ws', 'page', Uint8Array.of(5));
+      const flushed = store.flush();
+      assert.deepEqual(
+        requests,
+        recreate ? ['open', 'delete', 'open'] : ['open', 'delete']
+      );
+      releaseDelete.resolve();
+      await Promise.all([deleted, flushed]);
+      assert.equal(errors.mock.callCount(), 0);
+
+      const old = await openDesktopStore(['ws'], { indexedDB: beforeDelete });
+      assert.deepEqual(old.docIds('ws'), []);
+      assert.deepEqual(old.blobIds('ws'), []);
+      if (recreate) {
+        const cold = await openDesktopStore(['ws'], { indexedDB: afterDelete });
+        assert.deepEqual(cold.docFrames('ws', 'page'), [
+          Uint8Array.of(3),
+          Uint8Array.of(5),
+        ]);
+        assert.deepEqual(cold.blobIds('ws'), ['new']);
+        assert.deepEqual(cold.blobBytes('ws', 'new'), Uint8Array.of(4));
+      }
+    }
+  );
+}
+
+void test('desktop saves only the new workspace after a blocked upgrade and same-ID deletion', async () => {
+  const oldDatabase = createMemoryIdbFactory();
+  const newDatabase = createMemoryIdbFactory();
+  const name = 'local:workspace:ws';
+  const v2 = oldDatabase.open(name, 2);
+  const v2Connection = await new Promise(resolve => {
+    v2.onsuccess = () => resolve(v2.result);
+  });
+  const deleted = Promise.withResolvers();
+  const events = [];
+  let upgrade;
+  const indexedDB = {
+    open(name, version) {
+      if (!upgrade) {
+        upgrade = {};
+        return upgrade;
+      }
+      const request = {};
+      void deleted.promise.then(() => {
+        events.push('new open');
+        const opened = newDatabase.open(name, version);
+        opened.onupgradeneeded = request.onupgradeneeded;
+        opened.onsuccess = () => {
+          request.result = opened.result;
+          request.onsuccess();
+        };
+      });
+      return request;
+    },
+    deleteDatabase(dbName) {
+      assert.equal(dbName, name);
+      events.push('delete requested');
+    },
+  };
+
+  const store = await openDesktopStore([], { indexedDB });
+  store.registerWorkspace('ws');
+  store.pushUpdate('ws', 'old-page', Uint8Array.of(1));
+  const oldFlush = store.flush();
+  upgrade.onblocked();
+  store.deleteWorkspace('ws');
+  store.registerWorkspace('ws');
+  store.pushUpdate('ws', 'new-page', Uint8Array.of(2));
+  const newFlush = store.flush();
+  assert.deepEqual(events, ['delete requested']);
+
+  v2Connection.close();
+  const upgraded = oldDatabase.open(name, 3);
+  upgraded.onupgradeneeded = upgrade.onupgradeneeded;
+  await new Promise(resolve => {
+    upgraded.onsuccess = () => {
+      events.push('old open succeeds');
+      upgrade.result = upgraded.result;
+      upgrade.result.close = () => {
+        events.push('delete completes');
+        deleted.resolve();
+      };
+      upgrade.onsuccess();
+      resolve();
+    };
+  });
+  assert.deepEqual(events.slice(0, 3), [
+    'delete requested',
+    'old open succeeds',
+    'delete completes',
+  ]);
+  await Promise.all([oldFlush, newFlush]);
+  assert.equal(events.at(-1), 'new open');
+  const cold = await openDesktopStore(['ws'], { indexedDB });
+  assert.deepEqual(cold.docIds('ws'), ['new-page']);
+  assert.deepEqual(cold.docFrames('ws', 'new-page'), [Uint8Array.of(2)]);
+});
+
+void test('desktop cancels writes to a deleted open workspace while preserving writes and errors in other workspaces', async t => {
+  const indexedDB = createMemoryIdbFactory();
+  const errors = t.mock.method(console, 'error', () => {});
+  t.mock.method(console, 'warn', () => {});
+  const db = await openWorkspaceIdb(
+    { flavour: 'local', type: 'workspace', id: 'deleted' },
+    { indexedDB }
+  );
+  const closed = t.mock.method(db, 'close');
+  const transaction = db.transaction.bind(db);
+  let commit;
+  t.mock.method(db, 'transaction', (stores, mode) => {
+    const tx = transaction(stores, mode);
+    if (mode === 'readwrite') {
+      commit = tx.commit.bind(tx);
+      tx.commit = () => {};
+    }
+    return tx;
+  });
+  const store = await openDesktopStore(['deleted', 'kept'], {
+    indexedDB: {
+      open(name, version) {
+        if (!name.endsWith(':deleted')) return indexedDB.open(name, version);
+        const req = { result: db };
+        queueMicrotask(() => req.onsuccess());
+        return req;
+      },
+    },
+  });
+  store.pushUpdate('deleted', 'in-flight', Uint8Array.of(1));
+  store.pushUpdate('kept', 'page', Uint8Array.of(2));
+  const flushed = store.flush();
+  assert.equal(typeof commit, 'function');
+  store.pushUpdate('deleted', 'queued', Uint8Array.of(3));
+  store.deleteWorkspace('deleted');
+  assert.equal(closed.mock.callCount(), 1);
+  await flushed;
+  assert.equal(errors.mock.callCount(), 0);
+  commit();
+
+  const cold = await openDesktopStore(['kept'], { indexedDB });
+  assert.deepEqual(cold.docFrames('kept', 'page'), [Uint8Array.of(2)]);
+
+  const failure = new DOMException('Storage is full', 'QuotaExceededError');
+  indexedDB.failNextWriteTransaction(failure);
+  store.pushUpdate('kept', 'page', Uint8Array.of(4));
+  await assert.rejects(store.flush(), error => error === failure);
+});
+
+void test('desktop propagates an open error for a current workspace and can reopen it', async t => {
+  const indexedDB = createMemoryIdbFactory();
+  const failure = new Error('Cannot open workspace');
+  const errors = t.mock.method(console, 'error', () => {});
+  let first = true;
+  const store = await openDesktopStore([], {
+    indexedDB: {
+      open(name, version) {
+        if (!first) return indexedDB.open(name, version);
+        first = false;
+        const req = { error: failure };
+        queueMicrotask(() => req.onerror());
+        return req;
+      },
+    },
+  });
+  store.registerWorkspace('ws');
+  store.pushUpdate('ws', 'page', Uint8Array.of(1));
+  await assert.rejects(store.flush(), error => error === failure);
+  assert.equal(errors.mock.callCount(), 1);
+
+  store.pushUpdate('ws', 'page', Uint8Array.of(2));
+  await store.flush();
+  const cold = await openDesktopStore(['ws'], { indexedDB });
+  assert.deepEqual(cold.docFrames('ws', 'page'), [Uint8Array.of(2)]);
+});
+
+void test('desktop releases the start lock when the last workspace awaiting a seed is deleted', async () => {
+  const indexedDB = createMemoryIdbFactory();
+  const mounted = Promise.withResolvers();
+  let released = false;
+  const started = startDesktop(
+    {
+      default: async () => {},
+      web_desktop_workspace_ids: () => ['kept', 'deleted'],
+      wasm_desktop_main: (_dark, _split, _workspace, _doc, store) =>
+        mounted.resolve(store),
+    },
+    [],
+    '',
+    false,
+    {},
+    openDesktopStore,
+    {
+      async request(name, mount) {
+        assert.equal(name, DESKTOP_START_LOCK);
+        const store = await mount();
+        released = true;
+        return store;
+      },
+    },
+    { indexedDB }
+  );
+  const store = await mounted.promise;
+  store.pushUpdate('kept', 'page', Uint8Array.of(1));
+  await store.flush();
+  assert.equal(released, false);
+
+  store.deleteWorkspace('deleted');
+  await turn();
+  assert.equal(released, true);
+  assert.equal(await started, store);
+});

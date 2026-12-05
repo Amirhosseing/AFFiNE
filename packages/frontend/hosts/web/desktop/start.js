@@ -76,29 +76,92 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
   if (!indexedDB || typeof indexedDB.open !== 'function') return null;
   /** @type {() => void} */
   let markSeeded = () => {};
-  const createWorkspaceStorage = id =>
-    createIdbWorkspaceStorage({
-      flavour: 'local',
-      type: 'workspace',
+  /** @typedef {{ docId: string, bin: Uint8Array } | { docId: string, delete: true }} DocOp */
+  /**
+   * @typedef {{
+   *   id: string,
+   *   storage: ReturnType<typeof createIdbWorkspaceStorage>,
+   *   opening: Promise<void> | null | undefined,
+   *   cancelOpen?: () => void,
+   *   ops: DocOp[],
+   *   blobs: Map<string, Uint8Array>,
+   *   deleted: boolean,
+   * }} WorkspaceSlot
+   */
+  /** @type {Map<string, WorkspaceSlot>} */
+  const slots = new Map();
+  /** @param {WorkspaceSlot} slot */
+  const isCurrent = slot => !slot.deleted && slots.get(slot.id) === slot;
+
+  /** @returns {WorkspaceSlot} */
+  const getSlot = id => {
+    const current = slots.get(id);
+    if (current) return current;
+
+    /** @type {WorkspaceSlot} */
+    const slot = {
       id,
-      indexedDB,
-      BroadcastChannelImpl: env.BroadcastChannel,
-      now: env.now,
-      setTimeout: env.setTimeout,
-      clearTimeout: env.clearTimeout,
-      onDocWriteFailure: () => markSeeded(),
+      storage: createIdbWorkspaceStorage({
+        flavour: 'local',
+        type: 'workspace',
+        id,
+        indexedDB,
+        BroadcastChannelImpl: env.BroadcastChannel,
+        now: env.now,
+        setTimeout: env.setTimeout,
+        clearTimeout: env.clearTimeout,
+        onDocWriteFailure: () => {
+          if (isCurrent(slot)) markSeeded();
+        },
+      }),
+      // Undefined before the first open and null after the open succeeds.
+      opening: undefined,
+      ops: [],
+      blobs: new Map(),
+      deleted: false,
+    };
+    slots.set(id, slot);
+    return slot;
+  };
+
+  /** @param {WorkspaceSlot} slot */
+  const openSlot = slot => {
+    /** @type {Promise<void>} */
+    const opening = new Promise((resolve, reject) => {
+      slot.cancelOpen = resolve;
+      void slot.storage.open().then(
+        () => {
+          if (isCurrent(slot)) {
+            slot.opening = null;
+            slot.cancelOpen = undefined;
+            resolve();
+          } else {
+            slot.storage.close();
+          }
+        },
+        error => {
+          if (isCurrent(slot)) {
+            slots.delete(slot.id);
+            slot.cancelOpen = undefined;
+            slot.storage.close();
+            reject(error);
+          }
+        }
+      );
     });
-  /** @type {Map<string, ReturnType<typeof createIdbWorkspaceStorage>>} */
-  const storages = new Map();
+    slot.opening = opening;
+    return opening;
+  };
+
   /** @type {Map<string, Map<string, Uint8Array[]>>} */
   const frames = new Map();
   /** @type {Map<string, Map<string, Uint8Array>>} */
   const initialBlobs = new Map();
   try {
-    for (const id of workspaceIds) {
-      const storage = createWorkspaceStorage(id);
-      storages.set(id, storage);
-      await storage.open();
+    for (const id of new Set(workspaceIds)) {
+      const slot = getSlot(id);
+      await openSlot(slot);
+      const { storage } = slot;
       const docs = await storage.getAllDocsRaw();
       frames.set(id, docs);
       // No document of an empty workspace refers to the stored media.
@@ -109,19 +172,12 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     }
   } catch (error) {
     console.error('AFFiNE Desktop keeps this session in memory only', error);
-    for (const storage of storages.values()) storage.close();
+    for (const { storage } of slots.values()) storage.close();
     return null;
   }
 
-  /** @typedef {{ docId: string, bin: Uint8Array } | { docId: string, delete: true }} DocOp */
-  /** Document changes of each workspace that no transaction carries yet, in call order. */
-  /** @type {Map<string, DocOp[]>} */
-  const queued = new Map();
-  /** Media of each workspace that no transaction carries yet, newest bytes only. */
-  /** @type {Map<string, Map<string, Uint8Array>>} */
-  const pendingBlobs = new Map();
   /** Workspaces with changes since their last write started. */
-  /** @type {Set<string>} */
+  /** @type {Set<WorkspaceSlot>} */
   const ready = new Set();
   /** @type {Set<Promise<void>>} */
   const inFlight = new Set();
@@ -153,16 +209,20 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     });
   };
 
-  const changed = id => {
-    ready.add(id);
+  /** @param {WorkspaceSlot} slot */
+  const changed = slot => {
+    ready.add(slot);
     scheduleFlush();
   };
 
   const enqueue = (workspaceId, op) => {
-    const ops = queued.get(workspaceId) ?? [];
-    ops.push(op);
-    queued.set(workspaceId, ops);
-    changed(workspaceId);
+    const slot = getSlot(workspaceId);
+    slot.ops.push(op);
+    changed(slot);
+  };
+
+  const finishSeed = id => {
+    if (unseeded.delete(id) && !unseeded.size) markSeeded();
   };
 
   /** @type {Set<string>} */
@@ -178,73 +238,66 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
       return false;
     }
   };
-  /** @type {Map<string, Promise<ReturnType<typeof createIdbWorkspaceStorage>>>} */
-  const opening = new Map();
   /**
    * Starts one transaction per workspace with its queued media and document
    * changes. With `retry`, it also writes the changes that a workspace keeps
    * after a quota failure, in the same transaction.
    *
-   * @param {Iterable<string>} ids
+   * @param {Iterable<WorkspaceSlot>} workspaces
    * @param {boolean} [retry]
    */
-  const writeWorkspaces = (ids, retry = false) => {
-    for (const id of ids) {
-      ready.delete(id);
+  const writeWorkspaces = (workspaces, retry = false) => {
+    for (const slot of workspaces) {
+      ready.delete(slot);
+      if (!isCurrent(slot)) continue;
+
       const ops = [
-        ...[...(pendingBlobs.get(id) ?? [])].map(([blobKey, data]) => ({
-          blobKey,
-          data,
-        })),
-        ...(queued.get(id) ?? []),
+        ...[...slot.blobs].map(([blobKey, data]) => ({ blobKey, data })),
+        ...slot.ops,
       ];
-      pendingBlobs.delete(id);
-      queued.delete(id);
-      const openAndWrite = target => {
-        const sent = ops.length ? target.writeDocOpsNow(ops) : null;
-        const replay = retry ? target.retryPausedWrites() : null;
+      slot.blobs.clear();
+      slot.ops.length = 0;
+      const { id, storage } = slot;
+      if (slot.opening === undefined && !isRegisteredWorkspace(id)) {
+        slots.delete(id);
+        writeFailed(new Error(`Unknown desktop workspace ${id}`));
+        continue;
+      }
+      const writeOps = () => {
+        if (!isCurrent(slot)) return null;
+        const sent = ops.length ? storage.writeDocOpsNow(ops) : null;
+        const replay = retry ? storage.retryPausedWrites() : null;
         // A paused workspace keeps `sent` for the replay and rejects it at once.
         if (replay && sent) void sent.catch(() => {});
         return replay ?? sent;
       };
-      const storage = storages.get(id);
+
       let write;
       try {
-        if (!storage) {
-          if (!isRegisteredWorkspace(id)) {
-            writeFailed(new Error(`Unknown desktop workspace ${id}`));
-            continue;
-          }
-          let pendingOpen = opening.get(id);
-          if (!pendingOpen) {
-            const opened = createWorkspaceStorage(id);
-            pendingOpen = opened.open().then(
-              () => {
-                storages.set(id, opened);
-                opening.delete(id);
-                return opened;
-              },
-              error => {
-                opening.delete(id);
-                throw error;
-              }
-            );
-            opening.set(id, pendingOpen);
-          }
-          write = pendingOpen.then(opened => openAndWrite(opened));
-        } else {
-          write = openAndWrite(storage);
+        if (slot.opening === null) {
+          write = writeOps();
+        } else if (ops.length) {
+          write = (slot.opening ?? openSlot(slot)).then(writeOps);
         }
       } catch (error) {
         write = Promise.reject(error);
       }
       if (!write) continue;
-      const written = write.finally(() => inFlight.delete(written));
+      const written = write
+        .then(
+          () => {
+            if (isCurrent(slot)) finishSeed(id);
+          },
+          error => {
+            if (slot.deleted) return;
+            writeFailed(error);
+            throw error;
+          }
+        )
+        .finally(() => inFlight.delete(written));
       inFlight.add(written);
       for (const writes of flushes) writes.add(written);
-      void written.then(() => {
-        if (unseeded.delete(id) && !unseeded.size) markSeeded();
-      }, writeFailed);
+      void written.catch(() => {});
     }
   };
 
@@ -253,7 +306,7 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     flushes.add(writes);
     const flushed = (async () => {
       try {
-        writeWorkspaces(new Set([...storages.keys(), ...ready]), true);
+        writeWorkspaces(slots.values(), true);
         while (writes.size) {
           const batch = [...writes];
           writes.clear();
@@ -287,25 +340,20 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     deleteWorkspace(workspaceId) {
       if (typeof workspaceId !== 'string' || !workspaceId) return;
       explicitlyRegistered.delete(workspaceId);
-      ready.delete(workspaceId);
-      pendingBlobs.delete(workspaceId);
-      queued.delete(workspaceId);
+      const slot = slots.get(workspaceId);
+      if (slot) {
+        slots.delete(workspaceId);
+        slot.deleted = true;
+        ready.delete(slot);
+        slot.ops.length = 0;
+        slot.blobs.clear();
+        slot.storage.close();
+        slot.cancelOpen?.();
+        slot.cancelOpen = undefined;
+      }
       frames.delete(workspaceId);
       initialBlobs.delete(workspaceId);
-      unseeded.delete(workspaceId);
-      const active = storages.get(workspaceId);
-      if (active) {
-        storages.delete(workspaceId);
-        active.close();
-      }
-      const inflightOpen = opening.get(workspaceId);
-      if (inflightOpen) {
-        opening.delete(workspaceId);
-        void inflightOpen.then(
-          opened => opened.close(),
-          () => {}
-        );
-      }
+      finishSeed(workspaceId);
       try {
         env.localStorage?.removeItem(`affine.desktop.tabs.${workspaceId}`);
         env.localStorage?.removeItem(
@@ -315,16 +363,16 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
         // Ignore unavailable localStorage when clearing deleted workspace state.
       }
       try {
+        // IndexedDB queues the next open for this name after this request.
         indexedDB.deleteDatabase?.(`local:workspace:${workspaceId}`);
       } catch {
         // Ignore IDB implementations without deleteDatabase.
       }
     },
     putBlob(workspaceId, blobId, bytes) {
-      const blobs = pendingBlobs.get(workspaceId) ?? new Map();
-      blobs.set(blobId, bytes);
-      pendingBlobs.set(workspaceId, blobs);
-      changed(workspaceId);
+      const slot = getSlot(workspaceId);
+      slot.blobs.set(blobId, bytes);
+      changed(slot);
     },
     retryBlobWrites() {
       void flush();
@@ -365,7 +413,8 @@ export async function openDesktopStore(workspaceIds, env = globalThis) {
     },
     /**
      * Resolves when a write to each workspace that the store held no
-     * document of has committed, or after the first failed write.
+     * document of has committed or the workspace has been deleted, or after
+     * the first failed write.
      */
     seeded,
     /** Starts queued writes now and waits for writes queued during the flush. */
