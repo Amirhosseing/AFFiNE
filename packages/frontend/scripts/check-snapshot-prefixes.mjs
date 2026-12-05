@@ -270,6 +270,13 @@ export const ZERO_IN_PRODUCTION = Object.freeze([
   'desktop.inspector.frame.title.',
   'desktop.sidebar.linked_doc.',
   'edgeless.link_picker',
+  'desktop.settings.about.version.',
+  'desktop.settings.delete_workspace_confirm.body',
+  'desktop.settings.delete_workspace_confirm.close.icon',
+  'desktop.settings.delete_workspace_confirm.description',
+  'desktop.settings.delete_workspace_confirm.title',
+  'desktop.settings.storage.export',
+  'desktop.trash.select.',
 ]);
 
 const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
