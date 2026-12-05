@@ -19,11 +19,29 @@ const MENU_RUNTIME_ID: &str = "settings-lang-menu";
 const STATE_RUNTIME_ID: &str = "settings-lang-state";
 const SCROLL_RUNTIME_ID: &str = "settings-lang-scroll";
 const SCROLL_STATE_RUNTIME_ID: &str = "settings-lang-scroll-state";
+const ROW_HEIGHT: f32 = 28.0;
+const ROW_GAP: f32 = 2.0;
+const LIST_PADDING: f32 = 6.0;
+const MENU_HEIGHT: f32 = 240.0;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct LanguageMenuState {
     pub(super) open: bool,
     highlight: usize,
+}
+
+impl LanguageMenuState {
+    fn show(&mut self, code: &str, scroll: &ScrollRegion) {
+        scroll.reset();
+        self.open = true;
+        self.reveal_highlight(language_index(code), scroll);
+    }
+
+    fn reveal_highlight(&mut self, index: usize, scroll: &ScrollRegion) {
+        self.highlight = index;
+        let top = index as f32 * (ROW_HEIGHT + ROW_GAP);
+        scroll.reveal_on_layout(top, ROW_HEIGHT + 2.0 * LIST_PADDING);
+    }
 }
 
 pub(super) fn menu_state(window: &mut Window, app: &mut App) -> Entity<LanguageMenuState> {
@@ -144,11 +162,11 @@ pub(super) fn selector(
         })
         .on_click(move |_, _, app| {
             click_state.update(app, |menu, cx| {
-                menu.open = !menu.open;
                 if menu.open {
-                    menu.highlight = language_index(&click_code);
-                } else {
+                    menu.open = false;
                     click_scroll.reset();
+                } else {
+                    menu.show(&click_code, &click_scroll);
                 }
                 cx.notify();
             });
@@ -159,62 +177,40 @@ pub(super) fn selector(
             }
             let key = event.keystroke.key.as_str();
             let open = key_state.read(app).open;
-            match key {
-                "escape" if open => {
+            match (open, key) {
+                (true, "escape") => {
                     key_scroll.reset();
                     key_state.update(app, |menu, cx| {
                         menu.open = false;
                         cx.notify();
                     });
                 }
-                "up" if open => {
-                    key_state.update(app, |menu, cx| {
-                        menu.highlight = if menu.highlight == 0 {
-                            lang_count.saturating_sub(1)
-                        } else {
-                            menu.highlight - 1
-                        };
-                        cx.notify();
-                    });
-                }
-                "down" if open => {
-                    key_state.update(app, |menu, cx| {
-                        menu.highlight = (menu.highlight + 1) % lang_count.max(1);
-                        cx.notify();
-                    });
-                }
-                "home" if open => {
-                    key_state.update(app, |menu, cx| {
-                        menu.highlight = 0;
-                        cx.notify();
-                    });
-                }
-                "end" if open => {
-                    key_state.update(app, |menu, cx| {
-                        menu.highlight = lang_count.saturating_sub(1);
-                        cx.notify();
-                    });
-                }
-                "enter" | "space" => {
+                (true, "enter" | "space") => {
                     key_stop.reveal(window);
-                    if open {
-                        let idx = key_state.read(app).highlight;
-                        if let Some(lang) = key_languages.get(idx) {
-                            select_language(&key_shell, &key_state, lang.code, &key_scroll, app);
-                        }
-                    } else {
-                        key_state.update(app, |menu, cx| {
-                            menu.open = true;
-                            menu.highlight = language_index(&key_code);
-                            cx.notify();
-                        });
+                    let idx = key_state.read(app).highlight;
+                    if let Some(lang) = key_languages.get(idx) {
+                        select_language(&key_shell, &key_state, lang.code, &key_scroll, app);
                     }
                 }
-                "down" if !open => {
+                (false, "enter" | "space" | "down") => {
                     key_stop.reveal(window);
                     key_state.update(app, |menu, cx| {
-                        menu.open = true;
-                        menu.highlight = language_index(&key_code);
+                        menu.show(&key_code, &key_scroll);
+                        cx.notify();
+                    });
+                }
+                (true, key) => {
+                    let current = key_state.read(app).highlight;
+                    let last = lang_count.saturating_sub(1);
+                    let next = match key {
+                        "up" => current.checked_sub(1).unwrap_or(last),
+                        "down" => (current + 1) % lang_count.max(1),
+                        "home" => 0,
+                        "end" => last,
+                        _ => return,
+                    };
+                    key_state.update(app, |menu, cx| {
+                        menu.reveal_highlight(next, &key_scroll);
                         cx.notify();
                     });
                 }
@@ -246,8 +242,8 @@ pub(super) fn selector(
             .flex()
             .flex_col()
             .flex_shrink(0.0)
-            .gap(px(2.0))
-            .p(px(6.0));
+            .gap(px(ROW_GAP))
+            .p(px(LIST_PADDING));
         for (idx, lang) in languages.iter().enumerate() {
             let selected = lang.code.eq_ignore_ascii_case(&current_code);
             let highlighted = idx == snapshot_state.highlight;
@@ -266,7 +262,7 @@ pub(super) fn selector(
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .h(px(28.0))
+                    .h(px(ROW_HEIGHT))
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .flex_shrink(0.0)
@@ -319,7 +315,7 @@ pub(super) fn selector(
                     });
                 }
             })
-            .child(scroll_area(SCROLL_RUNTIME_ID, &menu_scroll, list).h(px(240.0)));
+            .child(scroll_area(SCROLL_RUNTIME_ID, &menu_scroll, list).h(px(MENU_HEIGHT)));
 
         wrapper = wrapper.child(
             deferred(
@@ -332,4 +328,163 @@ pub(super) fn selector(
         );
     }
     wrapper
+}
+
+#[cfg(test)]
+mod tests {
+    #![cfg(not(target_family = "wasm"))]
+
+    use std::rc::Rc;
+
+    use ui::{
+        ApplicationHandle, Context, HeadlessPlatform, HeadlessWindow, Keystroke, WindowHandle,
+    };
+    use ui_tokens::ThemeMode;
+
+    use super::*;
+    use crate::{DesktopAppState, DesktopRoute, editor_host::tests::open_test_shell};
+
+    const TRIGGER: &str = "desktop.settings.appearance.language";
+    const MENU: &str = "desktop.settings.appearance.language.menu";
+
+    struct Workbench {
+        platform: Rc<HeadlessPlatform>,
+        app: ApplicationHandle,
+        handle: WindowHandle<DesktopShellView>,
+        window: HeadlessWindow,
+    }
+
+    impl Workbench {
+        fn new(code: &str, theme: ThemeMode) -> Self {
+            let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
+            state.display_language = code.into();
+            state.navigate_active_pane(DesktopRoute::Trash);
+            let (platform, app, handle, window) = open_test_shell(state, 1280, 800);
+            let workbench = Self {
+                platform,
+                app,
+                handle,
+                window,
+            };
+            workbench.frame();
+            workbench.click("desktop.sidebar.settings");
+            workbench.click("desktop.settings.appearance");
+            workbench
+        }
+
+        fn inspect<T>(
+            &self,
+            f: impl FnOnce(&mut DesktopShellView, &mut Window, &mut Context<DesktopShellView>) -> T,
+        ) -> T {
+            self.app
+                .update(|cx| self.handle.update(cx, f).expect("workbench"))
+        }
+
+        fn frame(&self) {
+            self.window.request_frame();
+            self.platform.run_until_parked();
+        }
+
+        fn click(&self, id: &str) {
+            let center = self.inspect(|_, window, _| {
+                let b = window.frame_snapshot().elements[id].bounds;
+                point(px(b.x + b.width / 2.0), px(b.y + b.height / 2.0))
+            });
+            self.window.simulate_click(center);
+            self.frame();
+        }
+
+        fn key(&self, key: &'static str) {
+            self.app.update(|cx| {
+                ui::AnyWindowHandle::from(self.handle)
+                    .update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(Keystroke::parse(key).expect("key"), cx);
+                    })
+                    .expect("workbench");
+            });
+            self.frame();
+        }
+
+        fn tab_to_trigger(&self) {
+            for _ in 0..16 {
+                self.key("tab");
+                if self.inspect(|_, window, _| window.frame_snapshot().elements[TRIGGER].focused) {
+                    return;
+                }
+            }
+            panic!("Tab did not focus the language selector");
+        }
+
+        fn assert_visible(&self, code: &str) {
+            self.inspect(|_, window, _| {
+                let elements = &window.frame_snapshot().elements;
+                let option = elements[&format!("{MENU}.{code}")].bounds;
+                let popup = elements[MENU].bounds;
+                let viewport = elements[SCROLL_RUNTIME_ID].bounds;
+                for bounds in [popup, viewport] {
+                    assert!(
+                        option.y >= bounds.y
+                            && option.y + option.height <= bounds.y + bounds.height,
+                        "{code} row {option:?} is outside {bounds:?}"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn language_menu_keyboard_navigation_reveals_rows_and_selects_language() {
+        let app = Workbench::new("en", ThemeMode::Light);
+        let languages = supported_languages();
+        let first = languages.first().unwrap().code;
+        let last = languages.last().unwrap().code;
+
+        app.click(TRIGGER);
+        app.assert_visible(first);
+        for (key, code) in [("end", last), ("home", first)] {
+            app.key(key);
+            app.assert_visible(code);
+        }
+        for language in languages.iter().skip(1).chain(languages.first()) {
+            app.key("down");
+            app.assert_visible(language.code);
+        }
+        app.key("up");
+        app.assert_visible(last);
+        app.key("enter");
+        app.inspect(|shell, window, _| {
+            assert_eq!(shell.state().display_language, last);
+            assert!(!window.frame_snapshot().elements.contains_key(MENU));
+        });
+
+        app.key("space");
+        app.assert_visible(last);
+        app.key("home");
+        app.assert_visible(first);
+        app.key("escape");
+        app.click(TRIGGER);
+        app.assert_visible(last);
+    }
+
+    #[test]
+    fn language_menu_first_frame_reveals_saved_language() {
+        let languages = supported_languages();
+        let last = languages.last().unwrap().code;
+        let penultimate = languages[languages.len() - 2].code;
+        for (opener, code) in [
+            (None, last),
+            (Some("enter"), penultimate),
+            (Some("space"), last),
+            (Some("down"), last),
+        ] {
+            let app = Workbench::new(code, ThemeMode::Dark);
+            if let Some(key) = opener {
+                app.tab_to_trigger();
+                app.key(key);
+            } else {
+                app.click(TRIGGER);
+            }
+            app.assert_visible(code);
+        }
+    }
 }

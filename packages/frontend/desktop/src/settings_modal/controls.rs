@@ -19,6 +19,7 @@ use crate::{
 pub(super) struct ScrollRegion {
     axis: Rc<Cell<ScrollAxis>>,
     viewport: Rc<Cell<ui::Bounds<ui::Pixels>>>,
+    pending_reveal: Rc<Cell<Option<(f32, f32)>>>,
 }
 
 impl ScrollRegion {
@@ -27,6 +28,7 @@ impl ScrollRegion {
             .use_keyed_state(state_id, app, |_, _| Self {
                 axis: Rc::new(Cell::new(ScrollAxis::default())),
                 viewport: Rc::new(Cell::new(ui::Bounds::default())),
+                pending_reveal: Rc::new(Cell::new(None)),
             })
             .read(app)
             .clone()
@@ -38,6 +40,11 @@ impl ScrollRegion {
 
     pub(super) fn reset(&self) {
         self.axis.set(ScrollAxis::default());
+        self.pending_reveal.set(None);
+    }
+
+    pub(super) fn reveal_on_layout(&self, top: f32, height: f32) {
+        self.pending_reveal.set(Some((top, height)));
     }
 
     pub(super) fn reveal_end(&self) {
@@ -118,10 +125,15 @@ impl ui::Element for ScrollBody {
     ) {
         let viewport = window.content_mask().bounds;
         let max = f32::from(bounds.size.height - viewport.size.height);
-        let axis = ScrollAxis::new(self.region.axis.get().offset, max);
-        self.region.axis.set(axis);
+        self.region
+            .axis
+            .set(ScrollAxis::new(self.region.axis.get().offset, max));
         self.region.viewport.set(viewport);
-        window.with_element_offset(ui::point(px(0.0), px(-axis.offset)), |window| {
+        if let Some((top, height)) = self.region.pending_reveal.take() {
+            self.region.reveal(top, height);
+        }
+        let offset = self.region.axis.get().offset;
+        window.with_element_offset(ui::point(px(0.0), px(-offset)), |window| {
             self.body.prepaint(window, app);
         });
     }

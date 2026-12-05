@@ -1147,6 +1147,12 @@ mod tests {
             ));
             app.shell(|view, _, _| assert_eq!(view.state.display_language, last_lang));
             app.click("desktop.settings.appearance.language");
+            let menu = app.bounds("desktop.settings.appearance.language.menu");
+            let selected = app.bounds(&format!(
+                "desktop.settings.appearance.language.menu.{last_lang}"
+            ));
+            assert!(selected.top() >= menu.top() && selected.bottom() <= menu.bottom());
+            assert!(app.press_key("home"));
             app.click("desktop.settings.appearance.language.menu.en");
             app.shell(|view, _, _| assert_eq!(view.state.display_language, "en"));
         }
