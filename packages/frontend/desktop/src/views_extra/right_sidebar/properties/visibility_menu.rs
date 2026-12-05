@@ -217,11 +217,16 @@ mod tests {
     use crate::{DesktopAppState, DesktopShellView, DocInspectorTab, register_desktop_fonts};
 
     #[test]
-    fn property_popovers_draw_name_field_borders_in_both_focus_states() {
+    fn property_popovers_paint_name_field_focus_border_and_halo() {
         const DOC: &str = "doc-sync";
         const PREFIX: &str = "desktop.inspector.custom";
 
-        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        for (theme, width) in [
+            (ThemeMode::Light, 320),
+            (ThemeMode::Light, 1280),
+            (ThemeMode::Dark, 320),
+            (ThemeMode::Dark, 1280),
+        ] {
             let mut state = DesktopAppState::seed_showcase(theme, "2026-12-02");
             state.open_doc_in_active_pane(DOC);
             state.inspector_tab = Some(DocInspectorTab::Info);
@@ -229,7 +234,7 @@ mod tests {
                 .store
                 .create_custom_property(DOC, "Priority", "text")
                 .expect("create property");
-            let platform = HeadlessPlatform::new(1280, 800, 1.0);
+            let platform = HeadlessPlatform::new(width, 800, 1.0);
             let app = Application::with_platform(platform.clone()).run_embedded(|_| {});
             let handle = app.update(|cx| {
                 register_desktop_fonts(cx).expect("desktop fonts");
@@ -237,7 +242,7 @@ mod tests {
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                             point(px(0.0), px(0.0)),
-                            size(px(1280.0), px(800.0)),
+                            size(px(width as f32), px(800.0)),
                         ))),
                         ..WindowOptions::default()
                     },
@@ -282,6 +287,7 @@ mod tests {
                                 let snapshot = window.frame_snapshot();
                                 let input = &snapshot.elements[&input_id];
                                 assert_eq!(input.focused, focused, "{theme:?} {menu}");
+                                assert_eq!(input.corner_radius, 4.0, "{theme:?} {menu}");
                                 (frame, input.bounds, snapshot.elements[&menu_id].bounds)
                             })
                             .expect("desktop view")
@@ -290,51 +296,79 @@ mod tests {
                 let (resting, bounds, menu_bounds) = capture(false);
                 click(&input_id);
                 let (focused, focused_bounds, _) = capture(true);
-                app.update(|cx| {
-                    AnyWindowHandle::from(handle)
-                        .update(cx, |_, window, cx| {
-                            let escape = Keystroke::parse("escape").expect("escape key");
-                            window.dispatch_keystroke(escape, cx);
-                        })
-                        .expect("desktop view");
-                });
-                platform_window.request_frame();
+                let press = |key| {
+                    app.update(|cx| {
+                        AnyWindowHandle::from(handle)
+                            .update(cx, |_, window, cx| {
+                                window.dispatch_keystroke(Keystroke::parse(key).expect("key"), cx);
+                            })
+                            .expect("desktop view");
+                    });
+                    platform_window.request_frame();
+                };
+                press("tab");
+                let (blurred, blurred_bounds, _) = capture(false);
+                press("escape");
 
-                assert_eq!(bounds, focused_bounds, "{theme:?} {menu}");
-                assert_eq!(bounds.height, 30.0, "{theme:?} {menu}");
-                assert_eq!(bounds.x - menu_bounds.x, 9.0, "{theme:?} {menu}");
-                assert_eq!(
-                    menu_bounds.right() - bounds.right(),
-                    9.0,
-                    "{theme:?} {menu}"
-                );
-                assert_eq!(bounds.y - menu_bounds.y, 9.0, "{theme:?} {menu}");
+                assert_eq!(bounds, focused_bounds);
+                assert_eq!(bounds, blurred_bounds);
+                assert_eq!(bounds.height, 30.0);
+                assert_eq!(bounds.x - menu_bounds.x, 9.0);
+                assert_eq!(menu_bounds.right() - bounds.right(), 9.0);
+                assert_eq!(bounds.y - menu_bounds.y, 9.0);
 
                 let x = bounds.x as u32;
                 let y = bounds.y as u32;
                 let w = bounds.width as u32;
                 let h = bounds.height as u32;
-                let accent = ui::Rgba::from(crate::palette_for(theme).accent);
-                let accent = [accent.r, accent.g, accent.b].map(|channel| (channel * 255.0) as u8);
-                let fill = resting.get_pixel(x + w / 2, y + h / 2);
-                for (x, y) in [
-                    (x + w / 2, y),
-                    (x + w / 2, y + h - 1),
-                    (x, y + h / 2),
-                    (x + w - 1, y + h / 2),
+                let primary = [30, 150, 235];
+                let fill_point = (x + w / 2, y + h / 2);
+                let fill = resting.get_pixel(fill_point.0, fill_point.1);
+                assert_eq!(focused.get_pixel(fill_point.0, fill_point.1), fill);
+                for (x, y, dx, dy) in [
+                    (x + w / 2, y, 0, -1),
+                    (x + w / 2, y + h - 1, 0, 1),
+                    (x, y + h / 2, -1, 0),
+                    (x + w - 1, y + h / 2, 1, 0),
                 ] {
-                    let border = resting.get_pixel(x, y);
-                    assert_ne!(border, fill, "{theme:?} {menu} border at {x}, {y}");
-                    let painted = focused.get_pixel(x, y);
-                    assert!(
-                        painted.0[..3]
-                            .iter()
-                            .zip(accent)
-                            .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
-                        "{theme:?} {menu} focus border at {x}, {y}: {painted:?}"
-                    );
+                    let case = format!("{theme:?} {width}px {menu} at ({x}, {y})");
+                    assert_ne!(resting.get_pixel(x, y), fill, "{case} resting border");
+                    assert_rgb(focused.get_pixel(x, y), primary, &case);
+                    let outside = |distance| {
+                        (
+                            x.checked_add_signed(dx * distance).unwrap(),
+                            y.checked_add_signed(dy * distance).unwrap(),
+                        )
+                    };
+                    let (bg_x, bg_y) = outside(3);
+                    let panel = resting.get_pixel(bg_x, bg_y);
+                    let halo = std::array::from_fn(|i| {
+                        (f32::from(panel.0[i]) * 0.70 + f32::from(primary[i]) * 0.30).round() as u8
+                    });
+                    assert_eq!(focused.get_pixel(bg_x, bg_y), panel, "{case} outside halo");
+                    for distance in [1, 2] {
+                        let (x, y) = outside(distance);
+                        assert_eq!(resting.get_pixel(x, y), panel, "{case} before focus");
+                        assert_eq!(blurred.get_pixel(x, y), panel, "{case} after blur");
+                        assert_ne!(
+                            focused.get_pixel(x, y),
+                            panel,
+                            "{case} halo pixel {distance}"
+                        );
+                        assert_rgb(focused.get_pixel(x, y), halo, &case);
+                    }
                 }
             }
         }
+    }
+
+    fn assert_rgb(pixel: &image::Rgba<u8>, expected: [u8; 3], case: &str) {
+        assert!(
+            pixel.0[..3]
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+            "{case} expected {expected:?}, got {pixel:?}"
+        );
     }
 }

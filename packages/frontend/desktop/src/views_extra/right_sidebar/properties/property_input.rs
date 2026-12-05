@@ -410,6 +410,7 @@ impl Render for PropertyInput {
         }
         let focused = self.focus.handle.is_focused(window);
         let palette = self.palette;
+        let radius = px(4.0);
         let text = if self.multiline {
             self.multiline_field(focused, cx).into_any_element()
         } else {
@@ -426,7 +427,7 @@ impl Render for PropertyInput {
             .child(self.focus.measure())
             .relative()
             .min_h(px(30.0))
-            .rounded(px(4.0))
+            .rounded(radius)
             .cursor(ui::CursorStyle::IBeam)
             .child(text)
             .overflow_hidden()
@@ -458,12 +459,26 @@ impl Render for PropertyInput {
                 "--affine-v2-input-background",
                 tokens.background_primary,
             );
+            let primary = crate::theme_color(tokens, "--affine-v2-button-primary", tokens.primary);
             let border = if focused {
-                palette.accent
+                primary
             } else {
                 crate::theme_color(tokens, "--affine-v2-input-border-default", tokens.border)
             };
-            field.bg(background).border_color(border)
+            // The outline leaves the translucent input background untouched.
+            let spread = px(2.0);
+            div()
+                .relative()
+                .children(focused.then(|| {
+                    div()
+                        .absolute()
+                        .inset(-spread)
+                        .rounded(radius + spread)
+                        .border(spread)
+                        .border_color(primary.opacity(0.30))
+                }))
+                .child(field.bg(background).border_color(border))
+                .into_any_element()
         } else {
             field
                 .border_color(if focused {
@@ -472,6 +487,7 @@ impl Render for PropertyInput {
                     ui::transparent_black()
                 })
                 .hover(move |style| style.bg(palette.hover_color))
+                .into_any_element()
         }
     }
 }
