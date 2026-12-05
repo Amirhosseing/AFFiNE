@@ -25,6 +25,7 @@ pub(super) struct PropertyInput {
     commit: Option<Commit>,
     blur: Option<Subscription>,
     palette: DesktopPalette,
+    framed: bool,
     bounds: Option<Bounds<Pixels>>,
     multiline: bool,
     area: Option<TextAreaLayout>,
@@ -79,6 +80,7 @@ impl PropertyInput {
             placeholder,
             snapshot,
             palette,
+            framed: false,
             commit,
             blur: None,
             bounds: None,
@@ -97,6 +99,11 @@ impl PropertyInput {
 
     pub(super) fn focus_stop(&self) -> PropertyFocusStop {
         self.focus.clone()
+    }
+
+    pub(super) fn frame_for_popover(&mut self, palette: DesktopPalette) {
+        self.palette = palette;
+        self.framed = true;
     }
 
     pub(super) fn text(&self) -> String {
@@ -408,24 +415,18 @@ impl Render for PropertyInput {
         } else {
             self.single_line_field(focused, cx).into_any_element()
         };
-        div()
+        let field = div()
             .id(ui::SharedString::from(self.snapshot.clone()))
             .snapshot(ui::snap_id!("{}", self.snapshot), None)
             .snapshot_focused(focused)
             .track_focus(&self.focus.handle)
             .border_1()
-            .border_color(if focused {
-                palette.accent
-            } else {
-                ui::transparent_black()
-            })
             .min_w_0()
             .w_full()
             .child(self.focus.measure())
             .relative()
             .min_h(px(30.0))
             .rounded(px(4.0))
-            .hover(move |style| style.bg(palette.hover_color))
             .cursor(ui::CursorStyle::IBeam)
             .child(text)
             .overflow_hidden()
@@ -444,7 +445,34 @@ impl Render for PropertyInput {
                     window.request_virtual_keyboard();
                     cx.stop_propagation();
                 }),
-            )
+            );
+        if self.framed {
+            let theme = if palette.bg_canvas.l < 0.5 {
+                ui_tokens::ThemeMode::Dark
+            } else {
+                ui_tokens::ThemeMode::Light
+            };
+            let tokens = crate::theme_tokens_for(theme);
+            let background = crate::theme_color(
+                tokens,
+                "--affine-v2-input-background",
+                tokens.background_primary,
+            );
+            let border = if focused {
+                palette.accent
+            } else {
+                crate::theme_color(tokens, "--affine-v2-input-border-default", tokens.border)
+            };
+            field.bg(background).border_color(border)
+        } else {
+            field
+                .border_color(if focused {
+                    palette.accent
+                } else {
+                    ui::transparent_black()
+                })
+                .hover(move |style| style.bg(palette.hover_color))
+        }
     }
 }
 
