@@ -280,9 +280,7 @@ impl DesktopEditorHost {
             .filter(|mounted| mounted.workspace_id == active)
             .map(|mounted| mounted.doc_id.clone())
             .collect();
-        for doc_id in shown {
-            directory.load_shown_docs(store, &doc_id);
-        }
+        changed |= directory.load_shown_docs(store, shown.iter().map(String::as_str), cx);
         let content_changed = directory.refresh(store);
 
         // 3. Fan out the store changes to the mounted editors.
@@ -293,7 +291,7 @@ impl DesktopEditorHost {
             .chain(self.peek_editor.iter_mut())
             .filter(|mounted| &mounted.workspace_id == workspace_id)
         {
-            if DesktopDirectory::shows_any(store, &mounted.doc_id, &content_changed) {
+            if directory.shows_any(store, &mounted.doc_id, &content_changed) {
                 // A card of this document shows content that changed in another document.
                 mounted
                     .entity
@@ -560,15 +558,19 @@ impl DesktopEditorHost {
         Some(entity)
     }
 
-    /// Load the documents whose content `doc_id` shows before an editor mounts it, so that its
-    /// synced cards and surface references show that content in the first frame.
-    fn load_shown_docs(&mut self, store: &mut DesktopDocStore, doc_id: &str) {
+    /// Load the known targets before the editor mounts.
+    fn load_shown_docs(
+        &mut self,
+        store: &mut DesktopDocStore,
+        doc_id: &str,
+        cx: &Context<DesktopShellView>,
+    ) {
         let workspace_id = store.active_workspace().id.clone();
         let directory = self
             .directories
             .entry(workspace_id.clone())
             .or_insert_with(|| DesktopDirectory::new(workspace_id));
-        directory.load_shown_docs(store, doc_id);
+        directory.load_shown_docs(store, [doc_id], cx);
         directory.refresh_before_mount(store);
     }
 
@@ -590,7 +592,7 @@ impl DesktopEditorHost {
         if store.ensure_doc_hydrated(doc_id).is_err() {
             return None;
         }
-        self.load_shown_docs(store, doc_id);
+        self.load_shown_docs(store, doc_id, cx);
         let origin = self
             .workspace_origins
             .get(&store.active_workspace().id)
@@ -649,7 +651,7 @@ impl DesktopEditorHost {
         if store.ensure_doc_hydrated(doc_id).is_err() {
             return None;
         }
-        self.load_shown_docs(store, doc_id);
+        self.load_shown_docs(store, doc_id, cx);
         let origin = self
             .workspace_origins
             .get(&store.active_workspace().id)
