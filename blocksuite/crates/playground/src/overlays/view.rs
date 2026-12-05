@@ -760,6 +760,7 @@ impl PlaygroundView {
             .then(|| {
                 self.selection_format(layout)
                     .or_else(|| self.standalone_link_selection_format(layout))
+                    .or_else(|| self.table_cell_selection_format(layout))
             })
             .flatten();
         if !self.page_readonly {

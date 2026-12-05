@@ -2,7 +2,7 @@ use ui::Keystroke;
 
 use crate::block_flow::{CodeScroll, FlowLayout, ScrolledCode};
 
-use super::{LinkBar, LinkEditField, Overlays, SlashMenu};
+use super::{BookmarkPrompt, LinkBar, LinkEditField, Overlays, SlashMenu};
 
 /// Text a keystroke types, if it types any. `secondary` is the platform's command
 /// modifier.
@@ -108,7 +108,7 @@ impl Overlays {
     pub fn active_text_field(&self) -> Option<&LinkBar> {
         self.equation_editor()
             .map(|editor| &editor.input)
-            .or_else(|| self.bookmark_prompt().map(|prompt| &prompt.input))
+            .or_else(|| self.bookmark_prompt().map(BookmarkPrompt::active_input))
             .or_else(|| self.code_lang_picker().map(|picker| &picker.input))
             .or_else(|| {
                 let tb = self.open_toolbar()?;
@@ -125,7 +125,9 @@ impl Overlays {
             return self.equation_editor_mut().map(|editor| &mut editor.input);
         }
         if self.bookmark_prompt().is_some() {
-            return self.bookmark_prompt_mut().map(|prompt| &mut prompt.input);
+            return self
+                .bookmark_prompt_mut()
+                .map(BookmarkPrompt::active_input_mut);
         }
         if self.code_lang_picker().is_some() {
             return self.code_lang_picker_mut().map(|picker| &mut picker.input);
@@ -524,6 +526,7 @@ impl Overlays {
         self.image_toolbar_rect = None;
         self.attachment_toolbar_rect = None;
         self.image_submenu_rect = None;
+        self.attachment_submenu_rect = None;
         self.bookmark_toolbar_rect = None;
         self.bookmark_submenu_rect = None;
         self.embed_toolbar_rect = None;

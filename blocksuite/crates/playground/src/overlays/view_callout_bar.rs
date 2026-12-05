@@ -195,7 +195,13 @@ impl PlaygroundView {
             BookmarkToolbarAction::Open => {
                 self.open_editor_url(url, cx);
             }
-            BookmarkToolbarAction::Copy => {
+            BookmarkToolbarAction::CopyAsMarkdown => self.copy_media_block_markdown(block_id, cx),
+            BookmarkToolbarAction::CopyLinkToBlock => self.copy_media_block_link(block_id, cx),
+            BookmarkToolbarAction::CopyBlock => {
+                self.overlays.close_block_submenu();
+                let _ = self.execute_block_menu_action(block_id, BlockMenuAction::Copy, window, cx);
+            }
+            BookmarkToolbarAction::CopyLink | BookmarkToolbarAction::Copy => {
                 if !url.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
                     self.show_timed_context_toast("Link copied", cx);
@@ -205,10 +211,11 @@ impl PlaygroundView {
             BookmarkToolbarAction::Edit => {
                 if !self.page_readonly {
                     self.overlays
-                        .open_bookmark_edit_prompt(block_id.to_string(), url, now_ms);
+                        .open_bookmark_edit_prompt(block_id.to_owned(), url, now_ms);
                     cx.notify();
                 }
             }
+            BookmarkToolbarAction::EditDescription => self.open_media_card_alias(block_id, cx),
             BookmarkToolbarAction::Caption => {
                 if !self.page_readonly {
                     self.dispatch_overlay_event(

@@ -1,7 +1,8 @@
 //! Floating / bottom-docked selection toolbar for `affine:bookmark` blocks
-//! (`overlay.bookmark_toolbar`): `Open`, `Edit`, view switcher (`Inline` / active `Card` /
-//! conditional `Embed`), Page-mode card style (`Horizontal` / `List`), `Caption`, `Copy`,
-//! `Duplicate`, and `Delete`, aligned with BlockSuite `0.27.5` `bookmark/configs/toolbar.ts`.
+//! (`overlay.bookmark_toolbar`): `Open`, `Copy link`, `Edit`, view switcher (`Inline` / active
+//! `Card` / conditional `Embed`), Page-mode card style (`Horizontal` / `List`), `Caption`, and
+//! the `Copy` / `Copy as Markdown` / `Copy link to block` / `Duplicate` / `Delete` menu, aligned
+//! with BlockSuite `0.27.5` `bookmark/configs/toolbar.ts` and the AFFiNE linkable card actions.
 
 use blocksuite_playground_doc::read::BlockContent;
 use ui::{AnyElement, ClickEvent, Context, FontWeight, MouseButton, div, prelude::*, px};
@@ -12,14 +13,15 @@ use crate::{
 };
 
 use super::{
-    BlockToolbarSubmenu, ChromeIcon, MenuActionVariant, OverlayEvent, OverlayHost, OverlayScene,
-    Overlays, POPOVER_EDGE_MARGIN, Placement, TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_BTN,
-    TOOLBAR_CHROME_BTN_RADIUS, TOOLBAR_CHROME_GAP, TOOLBAR_CHROME_HEIGHT, TOOLBAR_CHROME_ICON,
-    TOOLBAR_CHROME_OFFSET, TOOLBAR_CHROME_PX, TOOLBAR_MENU_ICON, TOOLBAR_MENU_MIN_W,
-    TOOLBAR_MENU_PADDING, TOOLBAR_MENU_ROW_H, TOOLBAR_SEP_SLOT, append_toolbar_groups, chrome_icon,
-    chrome_link_color, dismiss_submenu_outside, embed_view_kind_for_url, emit, hostname_preview,
-    icon, menu_horizontal_separator, place_popover, toolbar_chrome_container,
-    toolbar_dropdown_panel, toolbar_icon_button, toolbar_menu_row,
+    BlockCopyRow, BlockToolbarSubmenu, ChromeIcon, MenuActionVariant, OverlayEvent, OverlayHost,
+    OverlayScene, Overlays, POPOVER_EDGE_MARGIN, Placement, TOOLBAR_CHROME_BORDER,
+    TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS, TOOLBAR_CHROME_GAP, TOOLBAR_CHROME_HEIGHT,
+    TOOLBAR_CHROME_ICON, TOOLBAR_CHROME_OFFSET, TOOLBAR_CHROME_PX, TOOLBAR_MENU_ICON,
+    TOOLBAR_MENU_MIN_W, TOOLBAR_MENU_PADDING, TOOLBAR_MENU_ROW_H, TOOLBAR_SEP_SLOT,
+    append_toolbar_groups, block_copy_rows, chrome_icon, chrome_link_color,
+    dismiss_submenu_outside, embed_view_kind_for_url, emit, hostname_preview, icon,
+    menu_horizontal_separator, place_popover, toolbar_chrome_container, toolbar_dropdown_panel,
+    toolbar_icon_button, toolbar_menu_row,
 };
 
 /// Card visual style for `affine:bookmark` (`prop:style`).
@@ -76,8 +78,17 @@ impl BookmarkCardStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookmarkToolbarAction {
     Open,
-    Copy,
+    /// Copy the bookmark URL.
+    CopyLink,
+    /// Edit the bookmark URL.
     Edit,
+    /// Edit the card title and description.
+    EditDescription,
+    /// Copy the bookmark URL from the touch toolbar.
+    Copy,
+    CopyBlock,
+    CopyAsMarkdown,
+    CopyLinkToBlock,
     ConvertToInline,
     ConvertToEmbed,
     SetStyle(BookmarkCardStyle),
@@ -127,7 +138,9 @@ impl Overlays {
         let touch = scene.is_touch || scene.form_factor != crate::block_flow::FormFactor::Desktop;
         let vp = scene.popover_viewport();
         let max_w = (vp.w - 2.0 * POPOVER_EDGE_MARGIN).max(200.0);
-        let desktop_raw = if can_embed { 474.0_f32 } else { 426.0_f32 };
+        let link_group_w = 2.0 * TOOLBAR_CHROME_BTN + TOOLBAR_CHROME_GAP;
+        let link_group_slot = link_group_w + TOOLBAR_SEP_SLOT + 2.0 * TOOLBAR_CHROME_GAP;
+        let desktop_raw = link_group_slot + if can_embed { 474.0_f32 } else { 426.0_f32 };
         let hover_bg = palette.hover;
 
         if touch || max_w < desktop_raw {
@@ -143,7 +156,8 @@ impl Overlays {
             );
         }
 
-        // Desktop `ToolbarChrome`: [hostname preview] │ Card view ▾ │ Style ▾ │ Caption │ ⋮ More
+        // Desktop `ToolbarChrome`:
+        // [hostname preview] │ Copy link, Edit │ Card view ▾ │ Style ▾ │ Caption │ ⋮ More
         let block_id_owned = block_id.to_string();
         let host = hostname_preview(url);
         let btn = TOOLBAR_CHROME_BTN;
@@ -165,8 +179,8 @@ impl Overlays {
             &self.block_submenu,
             Some(BlockToolbarSubmenu::BookmarkMore(id)) if id == block_id
         );
-        let group_widths = [preview_w, view_w, style_w, btn, btn];
-        let inner_w = group_widths.iter().sum::<f32>() + 4.0 * sep_w + 8.0 * group_gap;
+        let group_widths = [preview_w, link_group_w, view_w, style_w, btn, btn];
+        let inner_w = group_widths.iter().sum::<f32>() + 5.0 * sep_w + 10.0 * group_gap;
         let width = (inner_w + 2.0 * (TOOLBAR_CHROME_PX + TOOLBAR_CHROME_BORDER))
             .min(max_w)
             .round();
@@ -212,6 +226,43 @@ impl Overlays {
             .child(host)
             .into_any_element();
         cursor_x += preview_w + group_gap + sep_w + group_gap;
+
+        let mut link_group = Vec::with_capacity(2);
+        for (id, snap, label, glyph, action) in [
+            (
+                "bm-tb-copy-link",
+                ui::snap_id!("overlay.bookmark_toolbar.copy_link"),
+                "Copy link",
+                icon("CopyIcon", TOOLBAR_CHROME_ICON, palette.icon).into_any_element(),
+                BookmarkToolbarAction::CopyLink,
+            ),
+            (
+                "bm-tb-edit",
+                ui::snap_id!("overlay.bookmark_toolbar.edit"),
+                "Edit Description",
+                chrome_icon(ChromeIcon::Edit, TOOLBAR_CHROME_ICON, palette.icon),
+                BookmarkToolbarAction::EditDescription,
+            ),
+        ] {
+            link_group.push(toolbar_icon_button(
+                id,
+                snap,
+                "overlay.bookmark_toolbar",
+                label,
+                FlowRect::new(cursor_x, btn_y, btn, btn),
+                false,
+                true,
+                glyph,
+                OverlayEvent::BookmarkToolbarAction {
+                    block_id: block_id_owned.clone(),
+                    action,
+                },
+                palette,
+                cx,
+            ));
+            cursor_x += btn + group_gap;
+        }
+        cursor_x += sep_w + group_gap;
 
         let view_ink = if view_open {
             palette.brand
@@ -349,6 +400,7 @@ impl Overlays {
             ),
             vec![
                 vec![preview_chip],
+                link_group,
                 vec![view_btn],
                 vec![style_btn],
                 vec![cap_btn],
@@ -484,8 +536,9 @@ impl Overlays {
             }
             out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
         } else if more_open {
+            let rows = block_copy_rows(scene);
             let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
-                + 3.0 * TOOLBAR_MENU_ROW_H
+                + (rows.len() + 1) as f32 * TOOLBAR_MENU_ROW_H
                 + 9.0)
                 .round();
             let anchor = self.toolbar_bounds.anchor(
@@ -513,15 +566,14 @@ impl Overlays {
                 "overlay.bookmark_toolbar",
                 palette,
             );
-            for (suffix, label, icon_name, action) in [
-                ("copy", "Copy", "CopyIcon", BookmarkToolbarAction::Copy),
-                (
-                    "duplicate",
-                    "Duplicate",
-                    "DuplicateIcon",
-                    BookmarkToolbarAction::Duplicate,
-                ),
-            ] {
+            for row in rows {
+                let (suffix, label, icon_name) = row.label();
+                let action = match row {
+                    BlockCopyRow::Copy => BookmarkToolbarAction::CopyBlock,
+                    BlockCopyRow::CopyAsMarkdown => BookmarkToolbarAction::CopyAsMarkdown,
+                    BlockCopyRow::CopyLinkToBlock => BookmarkToolbarAction::CopyLinkToBlock,
+                    BlockCopyRow::Duplicate => BookmarkToolbarAction::Duplicate,
+                };
                 panel = panel.child(toolbar_menu_row(
                     format!("bm-more-{suffix}"),
                     ui::snap_id!("overlay.bookmark_toolbar.{suffix}"),

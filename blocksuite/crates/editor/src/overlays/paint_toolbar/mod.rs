@@ -74,10 +74,20 @@ impl Overlays {
         let active_submenu = if link_only { None } else { toolbar.submenu };
         let wide = viewport.w >= 460.0;
         let text_actions = toolbar.selection.kind != SelectionFormatKind::Blocks;
-        let whole_blocks = toolbar.selection.kind != SelectionFormatKind::Text;
-        let show_more = !scene.suppress_floating_format_buttons && (wide || whole_blocks);
-        let show_convert = wide || !text_actions;
-        let compact_blocks = !wide && whole_blocks && text_actions;
+        let whole_blocks = matches!(
+            toolbar.selection.kind,
+            SelectionFormatKind::TextBlocks | SelectionFormatKind::Blocks
+        );
+        // A table cell selection offers the inline marks, the link, and highlight only.
+        let cell_text = toolbar.selection.kind == SelectionFormatKind::TableCellText;
+        // Only a single-block text selection carries its selected text.
+        let multi_block_text = toolbar.selection.kind == SelectionFormatKind::Text
+            && toolbar.selection.selected_text.is_none();
+        let block_actions = whole_blocks || multi_block_text;
+        let show_more =
+            !scene.suppress_floating_format_buttons && !cell_text && (wide || block_actions);
+        let show_convert = !cell_text && (wide || !text_actions);
+        let compact_blocks = !wide && block_actions && text_actions;
 
         // Compute exact content width for grouped ToolbarChrome layout.
         let btn = TOOLBAR_CHROME_BTN;
@@ -103,7 +113,7 @@ impl Overlays {
         let chrome_px = if wide { TOOLBAR_CHROME_PX } else { 4.0_f32 };
         let sep_w = TOOLBAR_SEP_SLOT;
 
-        let inline_count = if wide { 7usize } else { 6usize };
+        let inline_count = if wide && !cell_text { 7usize } else { 6usize };
         let mut group_count = 0usize;
         let mut items_total = 0.0_f32;
         let mut add_group = |w: f32| {
@@ -111,8 +121,10 @@ impl Overlays {
             items_total += w;
         };
         if text_actions {
-            add_group(menu_btn_w);
-            add_group(menu_btn_w);
+            if !cell_text {
+                add_group(menu_btn_w);
+                add_group(menu_btn_w);
+            }
             add_group(inline_count as f32 * btn + (inline_count - 1) as f32 * inner_gap);
             add_group(menu_btn_w);
         }
@@ -280,40 +292,44 @@ impl Overlays {
 
             let mut groups = Vec::new();
             if text_actions {
-                let turn_active = active_submenu == Some(ToolbarSubmenu::TurnInto);
-                let turn_ink = if turn_active {
-                    palette.brand
-                } else {
-                    palette.icon
-                };
-                let turn_icon_name = current_turn_into_id
-                    .and_then(slash_item_by_id)
-                    .map_or("TextIcon", |item| item.icon);
-                let g_turn = vec![make_menu_btn(
-                    FormatAction::TurnInto,
-                    turn_active,
-                    cursor_x,
-                    icon(turn_icon_name, TOOLBAR_CHROME_ICON, turn_ink).into_any_element(),
-                    cx,
-                )];
-                cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
+                if !cell_text {
+                    let turn_active = active_submenu == Some(ToolbarSubmenu::TurnInto);
+                    let turn_ink = if turn_active {
+                        palette.brand
+                    } else {
+                        palette.icon
+                    };
+                    let turn_icon_name = current_turn_into_id
+                        .and_then(slash_item_by_id)
+                        .map_or("TextIcon", |item| item.icon);
+                    let g_turn = vec![make_menu_btn(
+                        FormatAction::TurnInto,
+                        turn_active,
+                        cursor_x,
+                        icon(turn_icon_name, TOOLBAR_CHROME_ICON, turn_ink).into_any_element(),
+                        cx,
+                    )];
+                    cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
 
-                let align_active = active_submenu == Some(ToolbarSubmenu::Align);
-                let align_ink = if align_active {
-                    palette.brand
-                } else {
-                    palette.icon
-                };
-                let g_align = vec![make_menu_btn(
-                    FormatAction::Align,
-                    align_active,
-                    cursor_x,
-                    align_glyph(align.unwrap_or(BlockAlign::Left), align_ink).into_any_element(),
-                    cx,
-                )];
-                cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
+                    let align_active = active_submenu == Some(ToolbarSubmenu::Align);
+                    let align_ink = if align_active {
+                        palette.brand
+                    } else {
+                        palette.icon
+                    };
+                    let g_align = vec![make_menu_btn(
+                        FormatAction::Align,
+                        align_active,
+                        cursor_x,
+                        align_glyph(align.unwrap_or(BlockAlign::Left), align_ink)
+                            .into_any_element(),
+                        cx,
+                    )];
+                    cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
+                    groups.extend([g_turn, g_align]);
+                }
 
-                let inline_actions: &[FormatAction] = if wide {
+                let inline_actions: &[FormatAction] = if wide && !cell_text {
                     &[
                         FormatAction::Bold,
                         FormatAction::Italic,
@@ -397,12 +413,7 @@ impl Overlays {
                 )];
                 cursor_x += menu_btn_w + group_gap + sep_w + group_gap;
 
-                groups.extend([
-                    g_turn,
-                    g_align,
-                    vec![inline_row.into_any_element()],
-                    g_highlight,
-                ]);
+                groups.extend([vec![inline_row.into_any_element()], g_highlight]);
             }
 
             if show_convert {
@@ -577,7 +588,7 @@ impl Overlays {
                     ),
                     viewport,
                     scene.screen_transform.is_none(),
-                    (!show_convert && whole_blocks).then_some(&toolbar.selection),
+                    (!show_convert && block_actions).then_some(&toolbar.selection),
                     &mut self.format_more_menu_scroll,
                     progress,
                     interactive,

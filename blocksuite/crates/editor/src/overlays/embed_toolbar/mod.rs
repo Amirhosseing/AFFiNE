@@ -2,9 +2,13 @@
 //! external embed blocks (YouTube / Figma / GitHub / Loom / Web / Iframe / Html), and
 //! Page-mode `affine:surface-ref` blocks (`surface_ref`), built on the shared `ToolbarChrome`.
 
+mod card_edit;
+mod more_menu;
+
+pub use card_edit::{CardAliasEdit, CardAliasField};
 mod surface_ref;
 
-use blocksuite_playground_doc::read::BlockContent;
+use blocksuite_playground_doc::read::{BlockContent, ExternalEmbedKind};
 use ui::{AnyElement, ClickEvent, Context, FontWeight, MouseButton, div, prelude::*, px};
 
 use crate::{
@@ -28,7 +32,13 @@ pub enum EmbedToolbarAction {
     ConvertToEmbed,
     SetStyle(BookmarkCardStyle),
     Caption,
+    /// Copy the card's link: the document URL of a linked or synced doc, else the embed URL.
+    CopyLink,
+    /// Edit the card title and description.
+    Edit,
     Copy,
+    CopyAsMarkdown,
+    CopyLinkToBlock,
     /// Copy the `?mode=edgeless` link to the whiteboard element of an `affine:surface-ref`.
     CopyOriginalLink,
     Duplicate,
@@ -125,6 +135,28 @@ impl Overlays {
             ),
             _ => return Vec::new(),
         };
+        // AFFiNE linkable card actions: `Copy link` and `Edit` on linked docs and on card
+        // embeds, `Copy link` alone on synced docs, `Copy original link` on an iframe.
+        let (copy_link_label, has_edit) = match &node.content {
+            BlockContent::EmbedLinkedDoc { .. } => (Some("Copy link"), true),
+            BlockContent::EmbedSyncedDoc { .. } => (Some("Copy link"), false),
+            BlockContent::ExternalEmbed { kind, url, .. } => match kind {
+                ExternalEmbedKind::Youtube
+                | ExternalEmbedKind::Figma
+                | ExternalEmbedKind::Github
+                | ExternalEmbedKind::Loom => (Some("Copy link"), true),
+                ExternalEmbedKind::Iframe if !url.is_empty() => (Some("Copy original link"), false),
+                _ => (None, false),
+            },
+            _ => (None, false),
+        };
+        let touch = scene.is_touch || scene.form_factor.is_touch_form_factor();
+        let (copy_link_label, has_edit) = if touch {
+            (None, false)
+        } else {
+            (copy_link_label, has_edit)
+        };
+        let link_count = usize::from(copy_link_label.is_some()) + usize::from(has_edit);
         let target_mode = node
             .props
             .get("prop:params")
@@ -135,7 +167,6 @@ impl Overlays {
             BookmarkCardStyle::from_wire(node.props.get("prop:style").and_then(|v| v.as_str()));
         let block_id_owned = block_id.to_string();
         let vp = scene.popover_viewport();
-        let touch = scene.is_touch || scene.form_factor.is_touch_form_factor();
         let btn = if touch { 44.0 } else { TOOLBAR_CHROME_BTN };
         let group_gap = if touch || vp.w < 460.0 {
             2.0
@@ -200,6 +231,9 @@ impl Overlays {
         }
         if preview_w > 0.0 {
             add_group(preview_w);
+        }
+        if link_count > 0 {
+            add_group(link_count as f32 * btn + (link_count - 1) as f32 * group_gap);
         }
         add_group(view_w);
         if style_w > 0.0 {
@@ -367,6 +401,49 @@ impl Overlays {
                 .into_any_element();
             groups.push(vec![el]);
             cursor_x += preview_w + group_gap + sep_w + group_gap;
+        }
+
+        if link_count > 0 {
+            let mut link_group = Vec::with_capacity(link_count);
+            let copy_link = copy_link_label.map(|label| {
+                (
+                    "embed-tb-copy-link",
+                    ui::snap_id!("overlay.embed_toolbar.copy_link"),
+                    label,
+                    icon("CopyIcon", TOOLBAR_CHROME_ICON, palette.icon).into_any_element(),
+                    EmbedToolbarAction::CopyLink,
+                )
+            });
+            let edit = has_edit.then(|| {
+                (
+                    "embed-tb-edit",
+                    ui::snap_id!("overlay.embed_toolbar.edit"),
+                    "Edit Description",
+                    chrome_icon(ChromeIcon::Edit, TOOLBAR_CHROME_ICON, palette.icon),
+                    EmbedToolbarAction::Edit,
+                )
+            });
+            for (id, snap, label, glyph, action) in copy_link.into_iter().chain(edit) {
+                link_group.push(toolbar_icon_button(
+                    id,
+                    snap,
+                    "overlay.embed_toolbar",
+                    label,
+                    FlowRect::new(cursor_x, btn_y, btn, btn),
+                    false,
+                    true,
+                    glyph,
+                    OverlayEvent::EmbedToolbarAction {
+                        block_id: block_id_owned.clone(),
+                        action,
+                    },
+                    palette,
+                    cx,
+                ));
+                cursor_x += btn + group_gap;
+            }
+            groups.push(link_group);
+            cursor_x += sep_w + group_gap;
         }
 
         let toggle_view_ev = if open_menu_open {
@@ -669,79 +746,7 @@ impl Overlays {
             }
             out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
         } else if more_open {
-            let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
-                + 3.0 * TOOLBAR_MENU_ROW_H
-                + 9.0)
-                .round();
-            let anchor = self.toolbar_bounds.anchor(
-                "embed",
-                "embed-tb-more",
-                rect,
-                TOOLBAR_MENU_MIN_W,
-                scene.direction,
-            );
-            let menu_placed = place_popover(
-                anchor,
-                (TOOLBAR_MENU_MIN_W, menu_h),
-                vp,
-                Placement::BelowStart,
-                4.0,
-                POPOVER_EDGE_MARGIN,
-            );
-            self.embed_submenu_rect = Some(menu_placed.rect);
-            let mut panel = toolbar_dropdown_panel(
-                "embed-more-menu",
-                menu_placed.rect,
-                1.0,
-                true,
-                ui::snap_id!("overlay.embed_toolbar.more_menu"),
-                "overlay.embed_toolbar",
-                palette,
-            );
-            for (suffix, label, icon_name, action) in [
-                ("copy", "Copy", "CopyIcon", EmbedToolbarAction::Copy),
-                (
-                    "duplicate",
-                    "Duplicate",
-                    "DuplicateIcon",
-                    EmbedToolbarAction::Duplicate,
-                ),
-            ] {
-                panel = panel.child(toolbar_menu_row(
-                    format!("embed-more-{suffix}"),
-                    ui::snap_id!("overlay.embed_toolbar.more.{suffix}"),
-                    "overlay.embed_toolbar.more_menu",
-                    label,
-                    icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
-                    false,
-                    MenuActionVariant::Normal,
-                    true,
-                    OverlayEvent::EmbedToolbarAction {
-                        block_id: block_id_owned.clone(),
-                        action,
-                    },
-                    palette,
-                    cx,
-                ));
-            }
-            panel = panel.child(menu_horizontal_separator(palette));
-            panel = panel.child(toolbar_menu_row(
-                "embed-more-delete",
-                ui::snap_id!("overlay.embed_toolbar.more.delete"),
-                "overlay.embed_toolbar.more_menu",
-                "Delete",
-                icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
-                false,
-                MenuActionVariant::Destructive,
-                true,
-                OverlayEvent::EmbedToolbarAction {
-                    block_id: block_id_owned,
-                    action: EmbedToolbarAction::Delete,
-                },
-                palette,
-                cx,
-            ));
-            out.push(dismiss_submenu_outside(panel, rect, cx).into_any_element());
+            out.push(self.render_embed_more_menu(scene, rect, block_id, palette, cx));
         }
 
         out

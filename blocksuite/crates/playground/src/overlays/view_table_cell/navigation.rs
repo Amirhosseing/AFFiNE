@@ -26,7 +26,7 @@ impl PlaygroundView {
         }
         let m = e.keystroke.modifiers;
         let cmd = m.secondary(cx);
-        if composing || (e.prefer_character_input && key != "escape") {
+        if composing || (e.prefer_character_input && !matches!(key, "escape" | "tab")) {
             if key == "escape" {
                 let _ = self.table_cell_input(window, cx, |cell| {
                     cell.input.cancel_preedit();
@@ -81,6 +81,7 @@ impl PlaygroundView {
                     return true;
                 }
                 "escape" => {}
+                "tab" => return false,
                 "v" | "z" | "y" if cmd => {}
                 _ => return true,
             }
@@ -108,7 +109,11 @@ impl PlaygroundView {
                 }
                 true
             }
-            "tab" => true,
+            "tab" if m.control || m.platform || m.alt || m.function => false,
+            "tab" => {
+                self.focus_table_cell_in_row_order(!m.shift, window, cx);
+                true
+            }
             "enter" => {
                 let _ = self.table_cell_edit(window, cx, |c| c.input.replace(None, "\n"));
                 true
@@ -388,6 +393,37 @@ impl PlaygroundView {
         let r_idx = rows.iter().position(|r| r == &cell.row_id)?;
         let c_idx = cols.iter().position(|c| c == &cell.column_id)?;
         Some((cell.block_id.clone(), rows, cols, r_idx, c_idx))
+    }
+
+    /// Move the focus to the next (`forward`) or previous cell in row-major order, with the
+    /// caret at the end of its text. The last cell (for `forward`) and the first cell keep
+    /// the focus. This changes focus only and writes nothing.
+    fn focus_table_cell_in_row_order(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((block_id, rows, cols, r, c)) = self.focused_table_grid() else {
+            return;
+        };
+        let index = r * cols.len() + c;
+        let target = if forward {
+            Some(index + 1).filter(|next| *next < rows.len() * cols.len())
+        } else {
+            index.checked_sub(1)
+        };
+        if let Some(target) = target {
+            let (row, col) = (target / cols.len(), target % cols.len());
+            self.focus_table_cell_at_edge(
+                block_id,
+                rows[row].clone(),
+                cols[col].clone(),
+                true,
+                window,
+                cx,
+            );
+        }
     }
 
     pub(super) fn focus_table_cell_at_edge(

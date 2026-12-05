@@ -87,11 +87,12 @@ impl FlowPass<'_> {
 
     pub(super) fn embed_linked_doc_body(
         &mut self,
-        block_id: &str,
+        node: &BlockNode,
         page_id: &str,
         caption: &str,
         width: f32,
     ) -> BlockBody {
+        let block_id = &node.id;
         let doc_id = EditorDocId::from(page_id);
         let preview = self
             .input
@@ -107,11 +108,20 @@ impl FlowPass<'_> {
             .get(page_id)
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty());
-        let resolved_title = title_from_preview.or(title_from_map).unwrap_or("Untitled");
+        let alias = |key| {
+            node.props
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        let resolved_title = alias("prop:title")
+            .or(title_from_preview)
+            .or(title_from_map)
+            .unwrap_or("Untitled");
 
-        let snippet = preview
-            .as_ref()
-            .map(|p| p.snippet.trim().to_string())
+        let snippet = alias("prop:description")
+            .map(str::to_owned)
+            .or_else(|| preview.as_ref().map(|p| p.snippet.trim().to_string()))
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 self.input

@@ -17,6 +17,8 @@ pub enum SelectionFormatKind {
     Text,
     TextBlocks,
     Blocks,
+    /// Text inside one table cell: inline marks, links, and highlight colors only.
+    TableCellText,
 }
 
 /// Copy, duplicate, or delete a block from a toolbar.
@@ -31,6 +33,11 @@ pub enum BlockMenuAction {
 /// editor's document session as one undo step.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocEdit {
+    SetCardAlias {
+        block_id: String,
+        title: Option<String>,
+        description: Option<String>,
+    },
     SetProp {
         block_id: String,
         key: &'static str,
@@ -71,6 +78,8 @@ pub enum DocEdit {
         /// abort stale display-text replacement if a peer modified or partially unlinked the span.
         expected_prev_text: Option<String>,
         /// Optional updated display text from the dual-field `Text` + `Link` editor.
+        /// Exact link ranges originally selected in a table cell.
+        expected_prev_links: Option<super::SelectionLinkSpans>,
         display_text: Option<String>,
     },
     /// Convert the current text selection into an inline LaTeX equation and open `EquationEditor`.
@@ -340,6 +349,11 @@ pub enum OverlayEvent {
     },
     /// Commit the bookmark URL prompt (no-op if empty/invalid or unchanged).
     BookmarkApply,
+    CardAliasClick {
+        field: super::CardAliasField,
+        offset: usize,
+    },
+    CardAliasReset,
     /// Dismiss the bookmark URL prompt without mutating the document.
     CloseBookmarkPrompt,
     /// Select an `affine:image` block in Page mode.

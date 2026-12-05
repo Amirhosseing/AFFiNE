@@ -668,6 +668,10 @@ impl PlaygroundView {
                             cx,
                         );
                     }
+                    ImageToolbarAction::CopyAsMarkdown => {
+                        self.copy_media_block_markdown(block_id, cx)
+                    }
+                    ImageToolbarAction::CopyLinkToBlock => self.copy_media_block_link(block_id, cx),
                     ImageToolbarAction::Copy => {
                         let _ = self.execute_block_menu_action(
                             block_id,

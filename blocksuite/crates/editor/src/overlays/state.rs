@@ -447,6 +447,10 @@ impl Overlays {
                 }
             }
             OverlayEvent::BookmarkApply => self.apply_bookmark(now_ms, &mut effects),
+            OverlayEvent::CardAliasClick { field, offset } => {
+                effects.redraw = self.click_card_alias_field(field, offset);
+            }
+            OverlayEvent::CardAliasReset => self.reset_card_alias(now_ms, &mut effects),
             OverlayEvent::CloseBookmarkPrompt => {
                 if self.close_bookmark_prompt_at(now_ms) {
                     effects.redraw = true;
@@ -629,6 +633,7 @@ impl Overlays {
             effects.handled = true;
             effects.redraw = true;
             match key {
+                "tab" if self.toggle_card_alias_field() => {}
                 "enter" => match field_kind {
                     ActiveFieldKind::Equation => {
                         if shift {

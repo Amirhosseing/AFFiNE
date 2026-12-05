@@ -510,6 +510,11 @@ impl<'a> FlowPass<'a> {
                 },
                 _ => 0,
             };
+            let linked_doc_alias = matches!(&node.content, BlockContent::EmbedLinkedDoc { .. })
+                .then(|| {
+                    ["prop:title", "prop:description"]
+                        .map(|key| node.props.get(key).and_then(|value| value.as_str()))
+                });
             let caption_draft_for_node = self.caption_draft.filter(|d| d.block_id == node.id);
             let fingerprint = (
                 &node.content,
@@ -529,7 +534,7 @@ impl<'a> FlowPass<'a> {
                     embed_card_state,
                     local_collapsed,
                     image_preview_sig,
-                    extra_prop_sig,
+                    (extra_prop_sig, linked_doc_alias),
                     caption_draft_for_node,
                 ),
             );

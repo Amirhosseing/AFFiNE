@@ -327,7 +327,11 @@ impl PlaygroundView {
         }
     }
 
-    fn copy_markdown(&mut self, slice: Option<crate::clipboard::Slice>, cx: &mut Context<Self>) {
+    pub(in crate::overlays) fn copy_markdown(
+        &mut self,
+        slice: Option<crate::clipboard::Slice>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(markdown) = slice
             .map(|slice| slice.to_markdown_with(&|r| Some(self.reference_markdown_link(r))))
             .filter(|text| !text.is_empty())
@@ -337,7 +341,11 @@ impl PlaygroundView {
         }
     }
 
-    fn copy_page_block_link(&mut self, ids: &[String], cx: &mut Context<Self>) {
+    pub(in crate::overlays) fn copy_page_block_link(
+        &mut self,
+        ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
         if self.mode != crate::PlaygroundMode::Page || ids.is_empty() {
             return;
         }

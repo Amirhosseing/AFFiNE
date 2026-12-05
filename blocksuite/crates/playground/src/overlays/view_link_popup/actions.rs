@@ -234,6 +234,7 @@ impl PlaygroundView {
                             },
                             align: None,
                             selected_text: None,
+                            link_spans: None,
                             current_turn_into_id: None,
                             can_create_table: false,
                         };

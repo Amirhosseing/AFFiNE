@@ -387,7 +387,7 @@ impl FlowPass<'_> {
             ),
             BlockContent::EmbedLinkedDoc {
                 page_id, caption, ..
-            } => self.embed_linked_doc_body(&node.id, page_id, caption, width),
+            } => self.embed_linked_doc_body(node, page_id, caption, width),
             BlockContent::EmbedSyncedDoc { page_id, caption } => {
                 self.embed_synced_doc_body(&node.id, page_id, caption, width)
             }

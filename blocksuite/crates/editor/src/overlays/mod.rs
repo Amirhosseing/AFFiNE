@@ -71,7 +71,7 @@ pub use drag::{
     resolve_marquee_selection, resolve_tree_drop_target,
 };
 use drag::{BlockDrag, DropIndicatorMotion, PageMarquee};
-pub use embed_toolbar::EmbedToolbarAction;
+pub use embed_toolbar::{CardAliasEdit, CardAliasField, EmbedToolbarAction};
 pub use embed_url::{card_embed_kind_for_url, embed_view_kind_for_url};
 pub use equation::{EquationEditor, EquationTarget};
 use helpers::place_touch_docked_toolbar;
@@ -130,7 +130,8 @@ pub use table_cell::{
 };
 pub use toolbar::{
     ActiveSelection, FormatAction, FormatMoreAction, LinkBar, LinkEditField, MarkState,
-    SelectionFormat, ToolbarSubmenu, marks_in_range, normalize_url,
+    SelectionFormat, SelectionLinkSpans, ToolbarSubmenu, link_spans_in_range, marks_in_range,
+    normalize_url,
 };
 pub use toolbar_chrome::*;
 pub use transform::OverlayScreenTransform;
@@ -483,6 +484,7 @@ pub struct Overlays {
     pub(super) image_toolbar_rect: Option<FlowRect>,
     pub(super) attachment_toolbar_rect: Option<FlowRect>,
     pub(super) image_submenu_rect: Option<FlowRect>,
+    pub(super) attachment_submenu_rect: Option<FlowRect>,
     pub(super) bookmark_toolbar_rect: Option<FlowRect>,
     pub(super) bookmark_submenu_rect: Option<FlowRect>,
     pub(super) embed_toolbar_rect: Option<FlowRect>,
@@ -541,6 +543,7 @@ impl Overlays {
             self.image_toolbar_rect,
             self.attachment_toolbar_rect,
             self.image_submenu_rect,
+            self.attachment_submenu_rect,
             self.bookmark_toolbar_rect,
             self.bookmark_submenu_rect,
             self.embed_toolbar_rect,
@@ -605,6 +608,41 @@ impl Overlays {
             None => false,
         }
     }
+}
+
+/// A row of the clipboard group in a block toolbar `More` menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockCopyRow {
+    Copy,
+    CopyAsMarkdown,
+    CopyLinkToBlock,
+    Duplicate,
+}
+
+impl BlockCopyRow {
+    /// The snapshot suffix, the label, and the icon of the row.
+    pub(crate) fn label(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Copy => ("copy", "Copy", "CopyIcon"),
+            Self::CopyAsMarkdown => ("copy_markdown", "Copy as Markdown", "CopyIcon"),
+            Self::CopyLinkToBlock => ("copy_link_to_block", "Copy link to block", "LinkIcon"),
+            Self::Duplicate => ("duplicate", "Duplicate", "DuplicateIcon"),
+        }
+    }
+}
+
+/// The clipboard rows of a block toolbar `More` menu, in the AFFiNE order. A block link
+/// opens a Page block, so a block inside an Edgeless note offers none.
+pub(crate) fn block_copy_rows(scene: &OverlayScene<'_>) -> Vec<BlockCopyRow> {
+    let mut rows = vec![BlockCopyRow::Copy];
+    if !scene.is_touch && !scene.form_factor.is_touch_form_factor() {
+        rows.push(BlockCopyRow::CopyAsMarkdown);
+        if scene.screen_transform.is_none() {
+            rows.push(BlockCopyRow::CopyLinkToBlock);
+        }
+    }
+    rows.push(BlockCopyRow::Duplicate);
+    rows
 }
 
 #[cfg(test)]

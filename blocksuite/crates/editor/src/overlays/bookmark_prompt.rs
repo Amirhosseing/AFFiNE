@@ -26,8 +26,9 @@ fn prompt_http_url(raw: &str) -> Option<String> {
 }
 
 /// Mode of the single-line block prompt (`Bookmark` URL creation/edit, `Embed` URL, or `@reference` alias).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BookmarkPromptKind {
+    CardAlias(super::CardAliasEdit),
     /// Insert an `affine:bookmark` card after `block_id` (optionally replacing an empty
     /// Slash-trigger paragraph).
     BookmarkUrl {
@@ -230,6 +231,11 @@ impl Overlays {
         let raw = prompt.input.clone().into_committed_text();
         let block_id = prompt.block_id.clone();
         match &prompt.kind {
+            BookmarkPromptKind::CardAlias(edit) => {
+                if !Self::save_card_alias(prompt, edit, effects) {
+                    return;
+                }
+            }
             BookmarkPromptKind::BookmarkUrl { remove_empty_block } => {
                 if let Some(url) = prompt_http_url(&raw) {
                     effects.edits.push(DocEdit::Bookmark {
@@ -333,6 +339,13 @@ impl Overlays {
         {
             return self.render_linked_doc_title_prompt(scene, palette, now_ms, window, cx);
         }
+        if self
+            .bookmark
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, BookmarkPromptKind::CardAlias(_)))
+        {
+            return self.render_card_alias_prompt(scene, palette, now_ms, window, cx);
+        }
         let prompt = self.bookmark.as_mut()?;
         prompt.rect = None;
         let progress = prompt.presence.progress(now_ms);
@@ -394,6 +407,7 @@ impl Overlays {
                 "overlay.bookmark_prompt.apply",
                 "overlay.bookmark_prompt.cancel",
             ),
+            BookmarkPromptKind::CardAlias(_) => return None,
             BookmarkPromptKind::IframeUrl => (
                 SlashEmbedKind::Iframe.placeholder(),
                 "overlay.bookmark_prompt",

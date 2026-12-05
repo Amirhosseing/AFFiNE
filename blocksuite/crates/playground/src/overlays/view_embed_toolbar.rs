@@ -213,6 +213,124 @@ impl PlaygroundView {
         }
     }
 
+    pub(in crate::overlays) fn copy_media_block_markdown(
+        &mut self,
+        block_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_block_submenu();
+        let slice = self.slice_for_block_ids(&[block_id.to_owned()]);
+        self.copy_markdown(slice, cx);
+        cx.notify();
+    }
+
+    pub(in crate::overlays) fn copy_media_block_link(
+        &mut self,
+        block_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.close_block_submenu();
+        self.copy_page_block_link(&[block_id.to_owned()], cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_media_card_alias(&mut self, block_id: &str, cx: &mut Context<Self>) {
+        if self.page_readonly
+            || (self.mode == crate::PlaygroundMode::Edgeless && self.edgeless_readonly)
+        {
+            return;
+        }
+        let Some(node) = self.page_snapshot().and_then(|page| page.block(block_id)) else {
+            return;
+        };
+        let stored_value = |key| {
+            node.props
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let stored = (stored_value("prop:title"), stored_value("prop:description"));
+        let linked_doc = if let BlockContent::EmbedLinkedDoc { page_id, .. } = &node.content {
+            Some(page_id.as_str())
+        } else {
+            None
+        };
+        let preview = linked_doc.and_then(|id| {
+            self.doc_directory()
+                .doc_preview(&crate::directory::EditorDocId::from(id))
+        });
+        let title = stored
+            .0
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| preview.as_ref().map(|preview| preview.title.clone()))
+            .unwrap_or_default();
+        let description = stored
+            .1
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| preview.map(|preview| preview.snippet))
+            .unwrap_or_default();
+        let is_linked_doc = linked_doc.is_some();
+        let now = self.now_ms(cx);
+        self.overlays.close_block_submenu();
+        self.overlays.open_card_alias_prompt(
+            block_id.to_owned(),
+            (title, description),
+            stored,
+            is_linked_doc,
+            now,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn set_media_card_alias(
+        &mut self,
+        block_id: &str,
+        title: Option<String>,
+        description: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> blocksuite_playground_doc::DocResult {
+        if !self
+            .page_snapshot()
+            .and_then(|page| page.block(block_id))
+            .is_some_and(|block| {
+                matches!(
+                    block.content,
+                    BlockContent::Bookmark { .. }
+                        | BlockContent::EmbedLinkedDoc { .. }
+                        | BlockContent::ExternalEmbed { .. }
+                )
+            })
+        {
+            return Ok(());
+        }
+        let before = self.selection_snapshot();
+        let now = self.now_ms(cx) as u64;
+        let page = self.page_mut()?;
+        let commit = page.structural_edit(now, |page| {
+            for (key, value) in [("prop:title", title), ("prop:description", description)] {
+                page.set_block_prop(
+                    block_id,
+                    key,
+                    SessionValue::Any(value.map_or(Any::Null, Any::String)),
+                    now,
+                )?;
+            }
+            Ok(())
+        })?;
+        if commit.is_some()
+            && let Some(before) = before
+        {
+            page.set_undo_selection_snapshot(before)?;
+        }
+        self.editor.last_typing = None;
+        self.did_edit(commit, None, window, cx);
+        self.editor.reveal = false;
+        Ok(())
+    }
+
     pub(super) fn run_embed_toolbar_action(
         &mut self,
         block_id: &str,
@@ -243,6 +361,36 @@ impl PlaygroundView {
         }
         match action {
             EmbedToolbarAction::CopyOriginalLink => {}
+            EmbedToolbarAction::Edit => self.open_media_card_alias(block_id, cx),
+            EmbedToolbarAction::CopyAsMarkdown => self.copy_media_block_markdown(block_id, cx),
+            EmbedToolbarAction::CopyLinkToBlock => self.copy_media_block_link(block_id, cx),
+            EmbedToolbarAction::CopyLink => {
+                let url = match &node.content {
+                    BlockContent::EmbedLinkedDoc { page_id, .. }
+                    | BlockContent::EmbedSyncedDoc { page_id, .. } => {
+                        let params = node.props.get("prop:params");
+                        let request = super::open_doc_request_from_json_params(
+                            page_id.clone(),
+                            ReferenceOpenMode::ActiveView,
+                            params,
+                        );
+                        Some(self.workspace_link_url(
+                            page_id,
+                            params.and_then(|v| v.get("mode")).and_then(|v| v.as_str()),
+                            &request.block_ids,
+                            &request.element_ids,
+                        ))
+                    }
+                    BlockContent::ExternalEmbed { url, .. } => {
+                        (!url.is_empty()).then(|| url.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(url) = url {
+                    cx.write_to_clipboard(ui::ClipboardItem::new_string(url));
+                    self.show_timed_context_toast("Copied link to clipboard", cx);
+                }
+            }
             EmbedToolbarAction::ToggleOpenMenu => {
                 self.overlays.toggle_embed_open_menu(block_id);
                 cx.notify();
@@ -708,6 +856,325 @@ mod tests {
         session.click(&session.frame(), "overlay.embed_toolbar.more.delete");
         session.view(|view, _| {
             assert!(view.page_snapshot().unwrap().block("sr").is_none());
+        });
+    }
+    #[test]
+    fn linked_card_copy_and_alias_edit_update_the_cached_frame() {
+        use crate::directory::{EditorDocId, EditorDocPreview, InMemoryDocDirectory};
+        use ui::EntityInputHandler;
+
+        let session = surface_ref_page(900, 620, FormFactor::Desktop);
+        session.view(|view, cx| {
+            view.edit_document(cx, |state| {
+                state
+                    .workspace
+                    .page_mut(HOME_PAGE_ID)
+                    .unwrap()
+                    .add_block(
+                        "linked",
+                        BlockSpec::EmbedLinkedDoc {
+                            page_id: "guide".into(),
+                            style: "horizontal".into(),
+                            caption: String::new(),
+                        },
+                        Some("note"),
+                        None,
+                        20,
+                    )
+                    .unwrap();
+            });
+            let mut directory = InMemoryDocDirectory::with_namespace("card-test");
+            directory.upsert_preview(
+                EditorDocId::from("guide"),
+                EditorDocPreview {
+                    title: "Original title".into(),
+                    snippet: "Original description".into(),
+                    updated_at_ms: 0,
+                    revision: 1,
+                },
+            );
+            view.set_doc_directory(Box::new(directory));
+            view.set_block_link_origin(Some("https://example.com"));
+        });
+        let select = || session.overlay(OverlayEvent::SelectBlock("linked".into()));
+        let click = |suffix: &str| {
+            session.click(
+                &session.settle(),
+                &format!("overlay.embed_toolbar.{suffix}"),
+            )
+        };
+        let clipboard = || session.view(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        let body = || {
+            session.frame();
+            session.view(|view, _| {
+                view.flow_layout()
+                    .unwrap()
+                    .block("linked")
+                    .unwrap()
+                    .body
+                    .clone()
+            })
+        };
+        let title = || body().plain.clone();
+        let change = |range, value: &str| {
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.replace_text_in_range(range, value, w, cx);
+                    })
+                    .unwrap()
+            })
+        };
+        select();
+        assert_eq!(title(), "Original title");
+        click("copy_link");
+        assert!(clipboard().contains("/guide"));
+        let expected = session.view(|view, _| view.page_block_url(HOME_PAGE_ID, &["linked"]));
+        for row in ["copy_markdown", "copy_link_to_block"] {
+            click("more");
+            click(&format!("more.{row}"));
+            let copied = clipboard();
+            if row == "copy_markdown" {
+                assert!(
+                    copied.starts_with('[') && copied.contains("](") && copied.ends_with("/guide)")
+                );
+            } else {
+                assert_eq!(copied, expected);
+            }
+        }
+
+        let original = body();
+        click("edit");
+        session.key("tab");
+        change(Some(0..20), "Description only");
+        click("card_edit_prompt.save");
+        assert!(!std::rc::Rc::ptr_eq(&original, &body()));
+        assert_eq!(title(), "Original title");
+        session.undo();
+
+        select();
+        click("edit");
+        change(None, "");
+        let before = session.written();
+        session.overlay(OverlayEvent::BookmarkApply);
+        assert_eq!(session.written(), before);
+        assert_eq!(title(), "Original title");
+        change(None, "Renamed");
+        session.key("tab");
+        change(Some(0..20), "Updated description");
+        click("card_edit_prompt.save");
+        assert_eq!(title(), "Renamed");
+        click("more");
+        click("more.copy_markdown");
+        assert!(clipboard().starts_with("[Renamed]("));
+        session.view(|view, _| {
+            assert_eq!(
+                view.page_snapshot().unwrap().block("linked").unwrap().props["prop:description"],
+                "Updated description"
+            );
+        });
+        session.undo();
+        assert_eq!(title(), "Original title");
+        select();
+        click("edit");
+        change(None, "Renamed");
+        click("card_edit_prompt.save");
+        assert_eq!(title(), "Renamed");
+        select();
+        click("edit");
+        click("card_edit_prompt.reset");
+        assert_eq!(title(), "Original title");
+        session.view(|view, _| {
+            assert!(
+                view.page_snapshot().unwrap().block("linked").unwrap().props["prop:description"]
+                    .is_null()
+            );
+        });
+        session.undo();
+        assert_eq!(title(), "Renamed");
+    }
+    #[test]
+    fn media_more_copies_markdown_for_each_card_type() {
+        use blocksuite_playground_doc::read::ExternalEmbedKind;
+        use ui::ClipboardItem;
+
+        const URL: &str = "https://example.com/source";
+        let cases = [
+            (
+                BlockSpec::Bookmark {
+                    url: URL.into(),
+                    title: Some("Guide".into()),
+                    description: None,
+                },
+                "bookmark_toolbar",
+                "copy_markdown",
+                format!("[Guide]({URL})"),
+            ),
+            (
+                BlockSpec::ExternalEmbed {
+                    kind: ExternalEmbedKind::Youtube,
+                    url: URL.into(),
+                    title: Some("Video".into()),
+                    description: None,
+                    html: None,
+                    caption: String::new(),
+                },
+                "embed_toolbar",
+                "more.copy_markdown",
+                format!("[Video]({URL})"),
+            ),
+            (
+                BlockSpec::EmbedLinkedDoc {
+                    page_id: "guide".into(),
+                    style: "horizontal".into(),
+                    caption: String::new(),
+                },
+                "embed_toolbar",
+                "more.copy_markdown",
+                String::new(),
+            ),
+            (
+                BlockSpec::EmbedSyncedDoc {
+                    page_id: "guide".into(),
+                    caption: String::new(),
+                },
+                "embed_toolbar",
+                "more.copy_markdown",
+                String::new(),
+            ),
+            (
+                BlockSpec::Image {
+                    source_id: "cover".into(),
+                    caption: "Cover".into(),
+                    width: 180.0,
+                    height: 100.0,
+                    xywh: None,
+                },
+                "image_toolbar",
+                "copy_markdown",
+                "![Cover](assets/cover)".into(),
+            ),
+            (
+                BlockSpec::Attachment {
+                    name: "Guide.pdf".into(),
+                    size: 128,
+                    mime_type: "application/pdf".into(),
+                    source_id: "guide-file".into(),
+                    caption: String::new(),
+                    embed: false,
+                },
+                "attachment_toolbar",
+                "more.copy_markdown",
+                "[Guide.pdf](assets/guide-file)".into(),
+            ),
+        ];
+        for (spec, toolbar, row, expected) in cases {
+            let session = surface_ref_page(900, 680, FormFactor::Desktop);
+            session.view(|view, cx| {
+                view.edit_document(cx, |state| {
+                    state
+                        .workspace
+                        .page_mut(HOME_PAGE_ID)
+                        .unwrap()
+                        .add_block("media", spec, Some("note"), Some(0), 20)
+                        .unwrap();
+                });
+                cx.write_to_clipboard(ClipboardItem::new_string("PREVIOUS TEXT".into()));
+            });
+            session.overlay(OverlayEvent::SelectBlock("media".into()));
+            session.click(&session.settle(), &format!("overlay.{toolbar}.more"));
+            session.click(&session.settle(), &format!("overlay.{toolbar}.{row}"));
+            let actual = session.view(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+            let expected = if expected.is_empty() {
+                session.view(|v, _| {
+                    let url = v.workspace_link_url("guide", None, &[] as &[&str], &[] as &[&str]);
+                    format!("[Untitled]({url})")
+                })
+            } else {
+                expected
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn card_alias_fields_place_the_caret_at_a_mouse_hit() {
+        use crate::theme::{FONT_SANS, TYPOGRAPHY};
+        use ui::{EntityInputHandler, TextRun};
+
+        let session = surface_ref_page(900, 620, FormFactor::Desktop);
+        session.view(|view, cx| {
+            view.edit_document(cx, |state| {
+                state
+                    .workspace
+                    .page_mut(HOME_PAGE_ID)
+                    .unwrap()
+                    .add_block(
+                        "bookmark",
+                        BlockSpec::Bookmark {
+                            url: "https://example.com".into(),
+                            title: Some("ABCDEFGH".into()),
+                            description: Some("12345678".into()),
+                        },
+                        Some("note"),
+                        Some(0),
+                        20,
+                    )
+                    .unwrap();
+            })
+        });
+        session.overlay(OverlayEvent::SelectBlock("bookmark".into()));
+        session.click(&session.settle(), "overlay.bookmark_toolbar.edit");
+        for (field, text, insert) in [("title", "ABCDEFGH", "!"), ("description", "12345678", "?")]
+        {
+            let bounds = element(
+                &session.settle(),
+                &format!("overlay.embed_toolbar.card_edit_prompt.{field}"),
+            )
+            .bounds;
+            let advance = session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |_, window, _| {
+                        let line = window.text_system().shape_line(
+                            text.into(),
+                            px(TYPOGRAPHY.font_sm_px),
+                            &[TextRun {
+                                len: text.len(),
+                                font: ui::font(FONT_SANS),
+                                color: ui::rgb(0).into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            None,
+                        );
+                        f32::from(line.x_for_index(4))
+                    })
+                    .unwrap()
+            });
+            let x = bounds.x + 11.0 + advance;
+            let y = bounds.y + bounds.height * 0.5;
+            session.press(x, y, 1);
+            session.release(x, y);
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |v, w, cx| {
+                        v.replace_text_in_range(None, insert, w, cx);
+                    })
+                    .unwrap()
+            });
+        }
+        session.click(
+            &session.settle(),
+            "overlay.embed_toolbar.card_edit_prompt.save",
+        );
+        session.view(|v, _| {
+            let node = v.page_snapshot().unwrap().block("bookmark").unwrap();
+            assert_eq!(node.props["prop:title"], "ABCD!EFGH");
+            assert_eq!(node.props["prop:description"], "1234?5678");
         });
     }
 }

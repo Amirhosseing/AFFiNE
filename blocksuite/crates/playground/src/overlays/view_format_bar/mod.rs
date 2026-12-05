@@ -23,7 +23,7 @@ use super::{
     marks_in_range, view_link_popup,
 };
 
-fn slice_utf16(text: &str, start: usize, end: usize) -> String {
+pub(super) fn slice_utf16(text: &str, start: usize, end: usize) -> String {
     if start >= end || text.is_empty() {
         return String::new();
     }
@@ -146,6 +146,7 @@ impl PlaygroundView {
             marks,
             align,
             selected_text,
+            link_spans: None,
             current_turn_into_id,
             can_create_table: !single_block
                 && self.page_snapshot().is_some_and(|snapshot| {
@@ -283,6 +284,7 @@ impl PlaygroundView {
                 marks: MarkState::default(),
                 align: None,
                 selected_text: None,
+                link_spans: None,
                 current_turn_into_id: None,
                 can_create_table: false,
             });
@@ -299,6 +301,7 @@ impl PlaygroundView {
             marks,
             align,
             selected_text: None,
+            link_spans: None,
             current_turn_into_id,
             can_create_table: self.page_snapshot().is_some_and(|snapshot| {
                 self.can_convert_to_database(snapshot, &self.editor.block_selection)
@@ -396,3 +399,6 @@ impl PlaygroundView {
         ))
     }
 }
+
+#[cfg(test)]
+mod narrow_creation_tests;

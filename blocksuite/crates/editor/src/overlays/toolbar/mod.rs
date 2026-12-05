@@ -1,3 +1,7 @@
+mod selection;
+
+pub use selection::{SelectionFormat, SelectionLinkSpans, link_spans_in_range};
+
 use std::ops::Range;
 
 use blocksuite_playground_doc::read::{RichText, TextAlign as BlockAlign};
@@ -309,24 +313,6 @@ impl ActiveSelection {
     }
 }
 
-/// What the formatting toolbar reads from the editor's selection for one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SelectionFormat {
-    pub kind: SelectionFormatKind,
-    /// World-space box around the selected text.
-    pub anchor_world: FlowRect,
-    /// Marks every selected unit carries.
-    pub marks: MarkState,
-    /// Alignment the selected blocks share, `None` when they differ.
-    pub align: Option<BlockAlign>,
-    /// Selected plain text for single-block inline selections (seeds the `Text` field in LinkBar).
-    pub selected_text: Option<ui::SharedString>,
-    /// Slash item id of the primary selected block (for `Turn into ▾` icon and selected row).
-    pub current_turn_into_id: Option<&'static str>,
-    /// Whether the selected paragraph and list blocks can become database rows.
-    pub can_create_table: bool,
-}
-
 pub(super) use crate::inline_input::{Utf16ImeBuffer, utf16_to_byte};
 
 /// URL / single-line field attached to the formatting toolbar or equation editor.
@@ -441,6 +427,8 @@ pub(super) struct FormatToolbar {
     /// Original URL when `link` was opened on text carrying a uniform link, so `apply_link`
     /// preserves concurrent collaborator link edits outside sub-ranges still matching it.
     pub(super) link_expected_prev_url: Option<String>,
+    /// The table cell's link spans when the field opened.
+    link_expected_prev_spans: Option<SelectionLinkSpans>,
     /// Block ID when `link` was opened explicitly on a non-toolbar block (e.g. `prop:title`).
     pub(super) standalone_link_block_id: Option<String>,
     pub(super) submenu: Option<ToolbarSubmenu>,
@@ -523,6 +511,7 @@ impl Overlays {
             toolbar.link_initial_text = None;
             toolbar.active_link_field = LinkEditField::Url;
             toolbar.link_expected_prev_url = None;
+            toolbar.link_expected_prev_spans = None;
             toolbar.standalone_link_block_id = None;
             toolbar.submenu = None;
             toolbar.submenu_rect = None;
@@ -589,6 +578,7 @@ impl Overlays {
                     toolbar.link_initial_text = init_text;
                     toolbar.active_link_field = LinkEditField::Url;
                     toolbar.link_expected_prev_url = expected_prev;
+                    toolbar.link_expected_prev_spans = selection.link_spans.clone();
                     toolbar.standalone_link_block_id = None;
                 }
             }
@@ -600,6 +590,7 @@ impl Overlays {
                     link_initial_text: init_text,
                     active_link_field: LinkEditField::Url,
                     link_expected_prev_url: expected_prev,
+                    link_expected_prev_spans: selection.link_spans.clone(),
                     standalone_link_block_id: None,
                     submenu: None,
                     presence: Presence::opening(now_ms),
@@ -641,6 +632,7 @@ impl Overlays {
                     link_initial_text: None,
                     active_link_field: LinkEditField::Url,
                     link_expected_prev_url: None,
+                    link_expected_prev_spans: None,
                     standalone_link_block_id: None,
                     submenu: None,
                     presence: Presence::opening(now_ms),
@@ -654,6 +646,7 @@ impl Overlays {
                 toolbar.link_initial_text = None;
                 toolbar.active_link_field = LinkEditField::Url;
                 toolbar.link_expected_prev_url = None;
+                toolbar.link_expected_prev_spans = None;
                 toolbar.standalone_link_block_id = None;
                 toolbar.submenu = None;
                 toolbar.submenu_rect = None;
@@ -677,6 +670,7 @@ impl Overlays {
                 toolbar.link_text = None;
                 toolbar.link_initial_text = None;
                 toolbar.link_expected_prev_url = None;
+                toolbar.link_expected_prev_spans = None;
                 toolbar.standalone_link_block_id = None;
                 let target = match action {
                     FormatAction::TurnInto => ToolbarSubmenu::TurnInto,
@@ -714,6 +708,7 @@ impl Overlays {
                         toolbar.link_initial_text = None;
                         toolbar.active_link_field = LinkEditField::Url;
                         toolbar.link_expected_prev_url = None;
+                        toolbar.link_expected_prev_spans = None;
                     }
                     None => {
                         let init_url = toolbar.selection.marks.link.clone().unwrap_or_default();
@@ -724,6 +719,7 @@ impl Overlays {
                             .map(|s| s.to_string());
                         toolbar.link_expected_prev_url =
                             (!init_url.is_empty()).then(|| init_url.clone());
+                        toolbar.link_expected_prev_spans = toolbar.selection.link_spans.clone();
                         toolbar.link = Some(LinkBar::new(init_url));
                         toolbar.link_text = init_text.clone().map(LinkBar::new);
                         toolbar.link_initial_text = init_text;
@@ -764,6 +760,7 @@ impl Overlays {
         let initial_text = toolbar.link_initial_text.take();
         toolbar.active_link_field = LinkEditField::Url;
         let expected_prev_url = toolbar.link_expected_prev_url.take();
+        let expected_prev_links = toolbar.link_expected_prev_spans.take();
         let standalone = toolbar.standalone_link_block_id.take().is_some();
         effects.redraw = true;
         let url = normalize_url(&link.into_committed_text());
@@ -779,7 +776,8 @@ impl Overlays {
             effects.edits.push(DocEdit::Link {
                 url: None,
                 expected_prev_url,
-                expected_prev_text: None,
+                expected_prev_text: initial_text.filter(|_| expected_prev_links.is_some()),
+                expected_prev_links,
                 display_text: None,
             });
         } else if !url.is_empty() {
@@ -787,6 +785,7 @@ impl Overlays {
                 url: Some(url),
                 expected_prev_url,
                 expected_prev_text: initial_text,
+                expected_prev_links,
                 display_text,
             });
         }

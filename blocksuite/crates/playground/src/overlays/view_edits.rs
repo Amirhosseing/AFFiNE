@@ -50,7 +50,6 @@ impl PlaygroundView {
     pub(crate) fn selection_snapshot(&self) -> Option<SelectionSnapshot> {
         self.editor.selection.as_ref()?.snapshot(self.page()?).ok()
     }
-
     /// Carry out one overlay edit as a single undo step and publish it.
     pub(super) fn run_overlay_edit(
         &mut self,
@@ -63,8 +62,16 @@ impl PlaygroundView {
         {
             return Ok(());
         }
+        if self.table_cell_overlay_edit(&edit, window, cx) {
+            return Ok(());
+        }
         let now = self.now_ms(cx) as u64;
         match edit {
+            DocEdit::SetCardAlias {
+                block_id,
+                title,
+                description,
+            } => self.set_media_card_alias(&block_id, title, description, window, cx),
             DocEdit::Mark(key) => self.format_mark(key, window, cx),
             DocEdit::TurnInto(command)
                 if matches!(command, SlashCommand::Equation | SlashCommand::Callout) =>
@@ -97,6 +104,7 @@ impl PlaygroundView {
                 expected_prev_url,
                 expected_prev_text,
                 display_text,
+                ..
             } => self.apply_link_with_display_text(
                 url,
                 expected_prev_url,
@@ -318,7 +326,6 @@ impl PlaygroundView {
             }
         }
     }
-
     /// Align the selected paragraph and list blocks, or set or clear the link of the
     /// selected text, in one undo step.
     pub(super) fn format_selection(
@@ -425,7 +432,6 @@ impl PlaygroundView {
         self.did_edit(commit, None, window, cx);
         Ok(())
     }
-
     /// Run a slash menu command on a block in one undo step, the way BlockSuite's menu
     /// does.
     ///
@@ -593,7 +599,6 @@ impl PlaygroundView {
         self.did_edit(commit, None, window, cx);
         Ok(())
     }
-
     /// Creates a new empty document and inserts a standard BlockSuite `LinkedPage` inline
     /// reference chip at `offset`, deleting only the typed `/query` (`strip`) and keeping
     /// surrounding text intact, in a single undoable step.
@@ -622,7 +627,6 @@ impl PlaygroundView {
             cx,
         )
     }
-
     /// Replaces any typed `/query` with `@` at `offset` in a single undoable step and opens
     /// the `@` linked-document picker at the caret.
     pub(super) fn run_linked_doc_slash_command(

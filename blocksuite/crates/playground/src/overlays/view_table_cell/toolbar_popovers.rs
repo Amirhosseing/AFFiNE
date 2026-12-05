@@ -5,7 +5,7 @@ use std::{cell::Cell, rc::Rc};
 use ui::{AnyElement, FontWeight, MouseButton, div, prelude::*, px};
 
 use crate::{
-    PlaygroundMode, PlaygroundView,
+    PlaygroundView,
     block_flow::FlowRect,
     overlays::{
         TOOLBAR_CHROME_BORDER, TOOLBAR_CHROME_RADIUS, TOOLBAR_MENU_MIN_W, TOOLBAR_MENU_PADDING,
@@ -18,7 +18,9 @@ use crate::{
 const AXIS_MENU_NATURAL_H: f32 = 327.0;
 const AXIS_MENU_EDGE_MARGIN: f32 = 8.0;
 const AXIS_MENU_GAP: f32 = 4.0;
-const AXIS_MENU_MIN_SIDE_H: f32 = 160.0;
+/// The smallest height that still shows one menu row inside the panel padding.
+const AXIS_MENU_MIN_SCROLL_H: f32 =
+    TOOLBAR_MENU_ROW_H + 2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER);
 
 const SWATCHES: [(&str, &str, &str, &str); 9] = [
     (
@@ -104,7 +106,7 @@ impl PlaygroundView {
                 (viewport_h - menu_h - AXIS_MENU_EDGE_MARGIN).max(AXIS_MENU_EDGE_MARGIN),
             )
             .round();
-        self.build_table_axis_menu_at(axis, left, top, menu_w, max_height, viewport_w, palette, cx)
+        self.build_table_axis_menu_at(axis, left, top, menu_w, None, palette, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -121,7 +123,7 @@ impl PlaygroundView {
         let menu_w = TOOLBAR_MENU_MIN_W.max(196.0);
         let (left, top, max_height) =
             place_table_axis_menu(axis, anchor, menu_w, top_margin, viewport_w, viewport_h);
-        self.build_table_axis_menu_at(axis, left, top, menu_w, max_height, viewport_w, palette, cx)
+        self.build_table_axis_menu_at(axis, left, top, menu_w, Some(max_height), palette, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -131,8 +133,7 @@ impl PlaygroundView {
         left: f32,
         top: f32,
         menu_w: f32,
-        max_height: f32,
-        viewport_w: f32,
+        scroll_height: Option<f32>,
         palette: &Palette,
         cx: &mut ui::Context<Self>,
     ) -> AnyElement {
@@ -275,9 +276,9 @@ impl PlaygroundView {
                     .child(label),
             );
         }
-        if self.mode != PlaygroundMode::Page || self.uses_touch_table_bar(viewport_w) {
+        let Some(max_height) = scroll_height else {
             return menu.child(contents).into_any_element();
-        }
+        };
         let visible = max_height - 2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER.ceil());
         let offset = self.overlays.table_axis_scroll.clone();
         let max_scroll = Rc::new(Cell::new(0.0));
@@ -342,14 +343,16 @@ fn place_table_axis_menu(
                     max_vp_h,
                 );
             }
+            // Neither side holds the whole menu: the roomier side takes it, scrolling inside,
+            // so the menu never covers the pill that opened it.
             let side_room = room_above.max(room_below);
-            if side_room >= AXIS_MENU_MIN_SIDE_H {
+            if side_room >= AXIS_MENU_MIN_SCROLL_H {
                 let top = if room_above > room_below {
                     top_min.round()
                 } else {
                     below_y.round()
                 };
-                return (left, top, side_room);
+                return (left, top, side_room.floor());
             }
             let menu_h = AXIS_MENU_NATURAL_H.min(max_vp_h);
             let top = below_y
@@ -426,7 +429,41 @@ fn table_axis_swatches(
 
 #[cfg(test)]
 mod tests {
-    use super::SWATCHES;
+    use super::{
+        AXIS_MENU_EDGE_MARGIN, AXIS_MENU_GAP, AXIS_MENU_NATURAL_H, FlowRect, SWATCHES,
+        TableAxisMenu, place_table_axis_menu,
+    };
+
+    #[test]
+    fn column_axis_menu_takes_the_roomier_side_without_covering_its_pill() {
+        // (viewport height, pill top, expected side): `true` is below the pill.
+        let top_margin = 48.0;
+        for (viewport_h, pill_y, below) in [
+            (240.0, 70.0, true),
+            (240.0, 180.0, false),
+            (300.0, 140.0, true),
+            (300.0, 170.0, false),
+        ] {
+            let pill = FlowRect::new(40.0, pill_y, 24.0, 12.0);
+            let (left, top, max_h) = place_table_axis_menu(
+                TableAxisMenu::Column,
+                pill,
+                196.0,
+                top_margin,
+                320.0,
+                viewport_h,
+            );
+            let bottom = top + max_h;
+            assert!(max_h < AXIS_MENU_NATURAL_H, "{viewport_h} {pill_y}");
+            assert!(top >= top_margin && bottom <= viewport_h - AXIS_MENU_EDGE_MARGIN);
+            assert!(left >= AXIS_MENU_EDGE_MARGIN && left + 196.0 <= 320.0);
+            if below {
+                assert_eq!(top, (pill.bottom() + AXIS_MENU_GAP).round());
+            } else {
+                assert!(bottom <= pill.y - AXIS_MENU_GAP);
+            }
+        }
+    }
 
     #[test]
     fn table_axis_swatches_keep_control_ids_and_color_tokens() {

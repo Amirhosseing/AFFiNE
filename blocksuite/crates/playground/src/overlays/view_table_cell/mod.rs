@@ -2,6 +2,7 @@
 
 mod area;
 mod axis_drag;
+mod format_bar;
 mod navigation;
 mod paint;
 mod pointer;
@@ -16,9 +17,9 @@ mod controls_tests;
 
 pub(crate) use pointer::TablePaintFrame;
 
-use std::rc::Rc;
+use std::{ops::Range, rc::Rc};
 
-use blocksuite_editor::inline_input::{TextSplice, utf16_len};
+use blocksuite_editor::inline_input::{TextSplice, Utf16ImeBuffer, utf16_len};
 use blocksuite_playground_doc::read::{BlockContent, TableData};
 use ui::{Context, Window};
 
@@ -36,6 +37,37 @@ pub(crate) enum InlineTargetEnd {
     CommitPreedit,
     /// Drop any active IME preedit without writing (e.g. document switch or remote delete).
     DiscardPreedit,
+}
+
+pub(crate) struct TableCellEdit<'a> {
+    pub(crate) input: TableCellEditInput<'a>,
+}
+
+pub(crate) struct TableCellEditInput<'a> {
+    buffer: &'a mut Utf16ImeBuffer,
+    wrap: Option<(String, &'static str)>,
+}
+
+impl TableCellEditInput<'_> {
+    pub(crate) fn replace(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+    ) -> Option<TextSplice> {
+        if range.is_none()
+            && !self.buffer.composing()
+            && !self.buffer.selection.is_empty()
+            && let Some(close) = rich_edit::closing_bracket(text)
+        {
+            self.wrap = Some((text.to_owned(), close));
+            return None;
+        }
+        self.buffer.replace(range, text)
+    }
+
+    pub(crate) fn unmark(&mut self) -> Option<TextSplice> {
+        self.buffer.unmark()
+    }
 }
 
 impl PlaygroundView {
@@ -305,7 +337,7 @@ impl PlaygroundView {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        f: impl FnOnce(&mut InlineTableCell) -> Option<TextSplice>,
+        f: impl FnOnce(&mut TableCellEdit<'_>) -> Option<TextSplice>,
     ) -> Option<()> {
         if self.table_is_readonly() || self.has_table_area() {
             return None;
@@ -313,7 +345,17 @@ impl PlaygroundView {
         let (block_id, row_id, column_id, splice) = {
             let cell = self.table_cell.as_mut()?;
             cell.goal_x = None;
-            let splice = f(cell);
+            let mut edit = TableCellEdit {
+                input: TableCellEditInput {
+                    buffer: &mut cell.input,
+                    wrap: None,
+                },
+            };
+            let splice = f(&mut edit);
+            if let Some((open, close)) = edit.input.wrap {
+                self.wrap_table_cell_selection(&open, close, window, cx);
+                return Some(());
+            }
             (
                 cell.block_id.clone(),
                 cell.row_id.clone(),
@@ -771,3 +813,10 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod toolbar_tests;
+#[cfg(test)]
+use crate::overlays::{
+    FormatAction, HighlightColor, OverlayEvent, link_spans_in_range, tests::Session,
+};

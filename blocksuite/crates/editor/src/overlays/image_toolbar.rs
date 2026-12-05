@@ -10,12 +10,13 @@ use ui::{
 use crate::theme::Palette;
 
 use super::{
-    BlockToolbarSubmenu, ChromeIcon, MenuActionVariant, OverlayEvent, OverlayHost, OverlayScene,
-    Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN, Placement, TOOLBAR_CHROME_BORDER,
+    BlockCopyRow, BlockToolbarSubmenu, ChromeIcon, MenuActionVariant, OverlayEvent, OverlayHost,
+    OverlayScene, Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN, Placement, TOOLBAR_CHROME_BORDER,
     TOOLBAR_CHROME_BTN, TOOLBAR_CHROME_BTN_RADIUS, TOOLBAR_MENU_ICON, TOOLBAR_MENU_MIN_W,
     TOOLBAR_MENU_PADDING, TOOLBAR_MENU_ROW_H, TOOLBAR_PADDING, TOOLBAR_RADIUS, ToolbarTooltip,
-    align_glyph, chrome_icon, chrome_panel_bg, dismiss_submenu_outside, emit, icon,
-    menu_horizontal_separator, place, place_popover, toolbar_dropdown_panel, toolbar_menu_row,
+    align_glyph, block_copy_rows, chrome_icon, chrome_panel_bg, dismiss_submenu_outside, emit,
+    icon, menu_horizontal_separator, place, place_popover, toolbar_dropdown_panel,
+    toolbar_menu_row,
 };
 
 /// Horizontal side of an `affine:image` corner resize handle (`nw`/`sw` = `Left`, `ne`/`se` = `Right`).
@@ -32,6 +33,8 @@ pub enum ImageToolbarAction {
     Caption,
     Align(BlockAlign),
     Copy,
+    CopyAsMarkdown,
+    CopyLinkToBlock,
     Duplicate,
     TurnIntoCardView,
     Delete,
@@ -500,7 +503,8 @@ impl Overlays {
 
         let mut out = vec![row.into_any_element()];
         if more_open {
-            let row_count = if has_blob { 4 } else { 3 };
+            let rows = block_copy_rows(scene);
+            let row_count = rows.len() + 1 + usize::from(has_blob);
             let sep_count = if has_blob { 2 } else { 1 };
             let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
                 + row_count as f32 * TOOLBAR_MENU_ROW_H
@@ -531,15 +535,14 @@ impl Overlays {
                 "overlay.image_toolbar",
                 palette,
             );
-            for (suffix, label, icon_name, action) in [
-                ("copy", "Copy", "CopyIcon", ImageToolbarAction::Copy),
-                (
-                    "duplicate",
-                    "Duplicate",
-                    "DuplicateIcon",
-                    ImageToolbarAction::Duplicate,
-                ),
-            ] {
+            for row in rows {
+                let (suffix, label, icon_name) = row.label();
+                let action = match row {
+                    BlockCopyRow::Copy => ImageToolbarAction::Copy,
+                    BlockCopyRow::CopyAsMarkdown => ImageToolbarAction::CopyAsMarkdown,
+                    BlockCopyRow::CopyLinkToBlock => ImageToolbarAction::CopyLinkToBlock,
+                    BlockCopyRow::Duplicate => ImageToolbarAction::Duplicate,
+                };
                 panel = panel.child(toolbar_menu_row(
                     format!("img-more-{suffix}"),
                     ui::snap_id!("overlay.image_toolbar.{suffix}"),

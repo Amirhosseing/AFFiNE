@@ -7,12 +7,18 @@ use ui::{
     prelude::*, px,
 };
 
-use crate::theme::{FONT_SANS, Palette, TYPOGRAPHY};
+use crate::{
+    block_flow::FlowRect,
+    theme::{FONT_SANS, Palette, TYPOGRAPHY},
+};
 
 use super::{
-    ChromeIcon, OverlayEvent, OverlayHost, OverlayScene, Overlays, POPOVER_BORDER,
-    POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement, TOOLBAR_BUTTON, TOOLBAR_GAP, TOOLBAR_PADDING,
-    TOOLBAR_RADIUS, TOOLBAR_SEPARATOR_MARGIN, chrome_icon, emit, icon, place, place_popover,
+    BlockCopyRow, BlockToolbarSubmenu, ChromeIcon, MenuActionVariant, OverlayEvent, OverlayHost,
+    OverlayScene, Overlays, POPOVER_BORDER, POPOVER_EDGE_MARGIN, POPOVER_GAP, Placement,
+    TOOLBAR_BUTTON, TOOLBAR_CHROME_BORDER, TOOLBAR_GAP, TOOLBAR_MENU_ICON, TOOLBAR_MENU_MIN_W,
+    TOOLBAR_MENU_PADDING, TOOLBAR_MENU_ROW_H, TOOLBAR_PADDING, TOOLBAR_RADIUS,
+    TOOLBAR_SEPARATOR_MARGIN, block_copy_rows, chrome_icon, dismiss_submenu_outside, emit, icon,
+    menu_horizontal_separator, place, place_popover, toolbar_dropdown_panel, toolbar_menu_row,
 };
 
 /// Actions offered by the floating `overlay.attachment_toolbar` above a selected `affine:attachment`.
@@ -25,6 +31,8 @@ pub enum AttachmentToolbarAction {
     OpenViewer,
     Caption,
     Copy,
+    CopyAsMarkdown,
+    CopyLinkToBlock,
     Duplicate,
     Delete,
 }
@@ -82,8 +90,19 @@ impl Overlays {
         scene: &OverlayScene<'_>,
         palette: &Palette,
         cx: &mut Context<V>,
-    ) -> Option<AnyElement> {
+    ) -> Vec<AnyElement> {
         self.attachment_toolbar_rect = None;
+        self.attachment_submenu_rect = None;
+        self.render_attachment_toolbar_parts(scene, palette, cx)
+            .unwrap_or_default()
+    }
+
+    fn render_attachment_toolbar_parts<V: OverlayHost>(
+        &mut self,
+        scene: &OverlayScene<'_>,
+        palette: &Palette,
+        cx: &mut Context<V>,
+    ) -> Option<Vec<AnyElement>> {
         let block_id = scene.selected_attachment_block?;
         if self
             .bookmark_prompt()
@@ -110,6 +129,12 @@ impl Overlays {
 
         let vp = scene.popover_viewport();
         let touch = scene.is_touch || scene.form_factor.is_touch_form_factor();
+        // A desktop bar keeps the block clipboard actions and `Delete` in its `More` menu.
+        let more_open = !touch
+            && matches!(
+                &self.block_submenu,
+                Some(BlockToolbarSubmenu::AttachmentMore(id)) if id == block_id
+            );
         let compact_labels = touch || vp.w < 420.0;
         let btn_size = if touch { 44.0_f32 } else { TOOLBAR_BUTTON };
         let gap = if touch { 2.0_f32 } else { TOOLBAR_GAP };
@@ -159,7 +184,11 @@ impl Overlays {
                     inner_w += 2.0 * gap + 2.0 * sep_margin + 1.0;
                 }
             }
-            inner_w += 4.0 * btn_size + 3.0 * gap;
+            inner_w += if touch {
+                4.0 * btn_size + 3.0 * gap
+            } else {
+                2.0 * btn_size + gap
+            };
             if !is_pdf {
                 inner_w += btn_size + gap;
             }
@@ -381,31 +410,64 @@ impl Overlays {
                 .into_any_element(),
                 cx,
             ));
-            row = row.child(make_icon_btn(
-                "copy",
-                false,
-                AttachmentToolbarAction::Copy,
-                icon("CopyIcon", icon_sz, palette.icon).into_any_element(),
-                cx,
-            ));
-            row = row.child(make_icon_btn(
-                "duplicate",
-                false,
-                AttachmentToolbarAction::Duplicate,
-                icon("DuplicateIcon", icon_sz, palette.icon).into_any_element(),
-                cx,
-            ));
-            let danger = palette
-                .theme
-                .css_var("--affine-error-color")
-                .unwrap_or(palette.icon);
-            row = row.child(make_icon_btn(
-                "delete",
-                false,
-                AttachmentToolbarAction::Delete,
-                icon("DeleteIcon", icon_sz, danger).into_any_element(),
-                cx,
-            ));
+            if touch {
+                row = row.child(make_icon_btn(
+                    "copy",
+                    false,
+                    AttachmentToolbarAction::Copy,
+                    icon("CopyIcon", icon_sz, palette.icon).into_any_element(),
+                    cx,
+                ));
+                row = row.child(make_icon_btn(
+                    "duplicate",
+                    false,
+                    AttachmentToolbarAction::Duplicate,
+                    icon("DuplicateIcon", icon_sz, palette.icon).into_any_element(),
+                    cx,
+                ));
+                let danger = palette
+                    .theme
+                    .css_var("--affine-error-color")
+                    .unwrap_or(palette.icon);
+                row = row.child(make_icon_btn(
+                    "delete",
+                    false,
+                    AttachmentToolbarAction::Delete,
+                    icon("DeleteIcon", icon_sz, danger).into_any_element(),
+                    cx,
+                ));
+            } else {
+                let toggle = OverlayEvent::ToggleBlockSubmenu(BlockToolbarSubmenu::AttachmentMore(
+                    block_id.to_string(),
+                ));
+                let ink = if more_open {
+                    palette.brand
+                } else {
+                    palette.icon
+                };
+                row = row.child(
+                    div()
+                        .id("att-tb-more")
+                        .flex_none()
+                        .w(px(btn_size))
+                        .h(px(btn_size))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(more_open, |el| el.bg(palette.brand.opacity(0.14)))
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(emit(cx, move |_: &ClickEvent| toggle.clone()))
+                        .snapshot(
+                            "overlay.attachment_toolbar.more",
+                            Some("overlay.attachment_toolbar"),
+                        )
+                        .snapshot_focused(more_open)
+                        .child(chrome_icon(ChromeIcon::MoreVertical, 16.0, ink)),
+                );
+            }
         }
 
         let root = place(rect)
@@ -423,7 +485,92 @@ impl Overlays {
             .items_center()
             .snapshot("overlay.attachment_toolbar", Some("root.canvas"))
             .child(row);
-        Some(root.into_any_element())
+        let mut out = vec![root.into_any_element()];
+        if more_open && !scene.page_readonly {
+            out.push(self.render_attachment_more_menu(scene, rect, block_id, palette, cx));
+        }
+        Some(out)
+    }
+
+    /// The desktop `More` menu under the toolbar at `rect`: the block clipboard rows, then
+    /// `Delete`, as BlockSuite `0.27.5` `attachment/configs/toolbar.ts` places them.
+    fn render_attachment_more_menu<V: OverlayHost>(
+        &mut self,
+        scene: &OverlayScene<'_>,
+        rect: FlowRect,
+        block_id: &str,
+        palette: &Palette,
+        cx: &mut Context<V>,
+    ) -> AnyElement {
+        let rows = block_copy_rows(scene);
+        let menu_h = (2.0 * (TOOLBAR_MENU_PADDING + TOOLBAR_CHROME_BORDER)
+            + (rows.len() + 1) as f32 * TOOLBAR_MENU_ROW_H
+            + 9.0)
+            .round();
+        let placed = place_popover(
+            FlowRect::new(
+                rect.right() - TOOLBAR_MENU_MIN_W,
+                rect.y,
+                TOOLBAR_MENU_MIN_W,
+                rect.h,
+            ),
+            (TOOLBAR_MENU_MIN_W, menu_h),
+            scene.popover_viewport(),
+            Placement::BelowStart,
+            4.0,
+            POPOVER_EDGE_MARGIN,
+        );
+        self.attachment_submenu_rect = Some(placed.rect);
+        let event = |action| OverlayEvent::AttachmentToolbarAction {
+            block_id: block_id.to_string(),
+            action,
+        };
+        let mut panel = toolbar_dropdown_panel(
+            "attachment-more-menu",
+            placed.rect,
+            1.0,
+            true,
+            ui::snap_id!("overlay.attachment_toolbar.more_menu"),
+            "overlay.attachment_toolbar",
+            palette,
+        );
+        for row in rows {
+            let (suffix, label, icon_name) = row.label();
+            let action = match row {
+                BlockCopyRow::Copy => AttachmentToolbarAction::Copy,
+                BlockCopyRow::CopyAsMarkdown => AttachmentToolbarAction::CopyAsMarkdown,
+                BlockCopyRow::CopyLinkToBlock => AttachmentToolbarAction::CopyLinkToBlock,
+                BlockCopyRow::Duplicate => AttachmentToolbarAction::Duplicate,
+            };
+            panel = panel.child(toolbar_menu_row(
+                format!("att-more-{suffix}"),
+                ui::snap_id!("overlay.attachment_toolbar.more.{suffix}"),
+                "overlay.attachment_toolbar.more_menu",
+                label,
+                icon(icon_name, TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
+                false,
+                MenuActionVariant::Normal,
+                true,
+                event(action),
+                palette,
+                cx,
+            ));
+        }
+        panel = panel.child(menu_horizontal_separator(palette));
+        panel = panel.child(toolbar_menu_row(
+            "att-more-delete",
+            ui::snap_id!("overlay.attachment_toolbar.more.delete"),
+            "overlay.attachment_toolbar.more_menu",
+            "Delete",
+            icon("DeleteIcon", TOOLBAR_MENU_ICON, palette.icon).into_any_element(),
+            false,
+            MenuActionVariant::Destructive,
+            true,
+            event(AttachmentToolbarAction::Delete),
+            palette,
+            cx,
+        ));
+        dismiss_submenu_outside(panel, rect, cx).into_any_element()
     }
 }
 

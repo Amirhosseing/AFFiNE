@@ -9,6 +9,13 @@ use y_octo::{Any, TextAttributes, TextDeltaOp, TextInsert};
 use super::{Slice, SliceBlock, sanitize::sanitize_url, text_value};
 use crate::rich_text::{InlineMarkSet, InlineReference};
 
+mod destination;
+mod media;
+
+use destination::{link_destination, split_link_destination};
+
+use media::{escape_link_label, media_to_markdown};
+
 /// Resolves an inline `@reference` to the title and URL of its Markdown link.
 pub type ReferenceLink<'a> = dyn Fn(&InlineReference) -> Option<(String, String)> + 'a;
 
@@ -44,7 +51,9 @@ fn export_block(
     *after_table = table.is_some();
     let indent = "  ".repeat(depth);
     let inline = delta_to_markdown(&block.delta(), reference_link);
+    let media = media_to_markdown(block, reference_link);
     match block.flavour.as_str() {
+        _ if media.is_some() => out.extend(media.map(|media| format!("{indent}{media}"))),
         "affine:code" => {
             let lang = block
                 .props
@@ -210,15 +219,7 @@ fn delta_to_markdown(delta: &[TextDeltaOp], reference_link: &ReferenceLink) -> S
                 .reference
                 .and_then(|reference| reference_link(&reference));
             if let Some((title, _)) = &reference {
-                chunk = title
-                    .chars()
-                    .flat_map(|c| {
-                        matches!(c, '\\' | '[' | ']')
-                            .then_some('\\')
-                            .into_iter()
-                            .chain([c])
-                    })
-                    .collect();
+                chunk = escape_link_label(title);
             }
             if attrs.get("code") == Some(&Any::True) {
                 chunk = format!("`{chunk}`");
@@ -239,7 +240,7 @@ fn delta_to_markdown(delta: &[TextDeltaOp], reference_link: &ReferenceLink) -> S
                     _ => None,
                 });
             if let Some(url) = url {
-                chunk = format!("[{chunk}]({url})");
+                chunk = format!("[{chunk}]({})", link_destination(&url));
             }
         }
         out.push_str(&chunk);
@@ -477,26 +478,6 @@ fn rich_list_block(
     b
 }
 
-/// Split a Markdown link/image destination at its matching `)`, supporting balanced
-/// nested parentheses such as `https://example.com/a_(b)`.
-fn split_balanced_paren(s: &str) -> Option<(&str, &str)> {
-    let mut depth = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    return Some((&s[..idx], &s[idx + 1..]));
-                }
-                depth -= 1;
-            }
-            '\n' => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Parse inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``,
 /// `[text](url)`, `$latex$`) into BlockSuite Y.Text delta operations with strict URL sanitization.
 pub fn parse_inline_markdown(input: &str) -> Vec<TextDeltaOp> {
@@ -606,11 +587,11 @@ pub fn parse_inline_markdown(input: &str) -> Vec<TextDeltaOp> {
         // Image ![alt](url)
         if let Some(after) = rest.strip_prefix("![")
             && let Some((alt, after_alt)) = after.split_once("](")
-            && let Some((url, tail)) = split_balanced_paren(after_alt)
+            && let Some((url, tail)) = split_link_destination(after_alt)
         {
             flush(&mut plain, &mut ops);
             let label = if alt.is_empty() { "image" } else { alt };
-            let format = sanitize_url(url)
+            let format = sanitize_url(&url)
                 .map(|clean| TextAttributes::from([("link".into(), Any::String(clean))]));
             ops.push(TextDeltaOp::Insert {
                 insert: TextInsert::Text(label.to_string()),
@@ -622,10 +603,10 @@ pub fn parse_inline_markdown(input: &str) -> Vec<TextDeltaOp> {
         // Link [label](url) with balanced parentheses support
         if let Some(after) = rest.strip_prefix('[')
             && let Some((label, after_label)) = after.split_once("](")
-            && let Some((url, tail)) = split_balanced_paren(after_label)
+            && let Some((url, tail)) = split_link_destination(after_label)
         {
             flush(&mut plain, &mut ops);
-            let format = sanitize_url(url)
+            let format = sanitize_url(&url)
                 .map(|clean| TextAttributes::from([("link".into(), Any::String(clean))]));
             ops.push(TextDeltaOp::Insert {
                 insert: TextInsert::Text(label.to_string()),

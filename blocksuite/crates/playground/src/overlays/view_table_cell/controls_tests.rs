@@ -8,7 +8,7 @@ use crate::{
     room_client::DocState,
 };
 
-fn open_table(width: u32, height: u32, options: PlaygroundOptions) -> Session {
+pub(super) fn open_table(width: u32, height: u32, options: PlaygroundOptions) -> Session {
     let session = open_with_options(width, height, options);
     let mut state = DocState::new("table-controls", 42).unwrap();
     state
@@ -64,7 +64,7 @@ fn save_evidence(session: &Session, filename: &str) {
 }
 
 /// Coordinates inside a cell, with an inset from its right and bottom edges.
-fn cell_point(session: &Session, index: usize, right: f32, bottom: f32) -> (f32, f32) {
+pub(super) fn cell_point(session: &Session, index: usize, right: f32, bottom: f32) -> (f32, f32) {
     session.view(|view, _| {
         let layout = view.flow_layout().unwrap();
         let block = layout.block("table").unwrap();
@@ -135,7 +135,7 @@ fn table_controls_follow_host_and_embedding_in_narrow_viewports() {
     }
 }
 
-fn table_data(session: &Session) -> TableData {
+pub(super) fn table_data(session: &Session) -> TableData {
     session.view(|view, _| {
         view.page()
             .unwrap()
@@ -382,6 +382,40 @@ fn table_cell_formats_and_wraps_selection_in_single_undo_steps() {
                 .elements
                 .contains_key("overlay.linked_doc_menu")
         );
+    }
+}
+
+#[test]
+fn table_cell_implicit_replacement_wraps_and_explicit_replacement_does_not() {
+    use ui::EntityInputHandler;
+
+    let session = open_table(900, 540, PlaygroundOptions::default());
+    let (x, y) = cell_point(&session, 0, 60.0, 18.0);
+    session.press(x, y, 3);
+    session.release(x, y);
+
+    for (range, expected, selection) in [(None, "[Item]", 1..5), (Some(0..4), "[", 1..1)] {
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |view, window, cx| {
+                    view.table_cell.as_mut().unwrap().input.select_all();
+                    view.replace_text_in_range(range, "[", window, cx);
+                })
+                .unwrap();
+        });
+        let text = || {
+            table_data(&session).cells[&("row-0".into(), "col-0".into())]
+                .text
+                .plain
+                .clone()
+        };
+        assert_eq!(text(), expected);
+        session.view(|view, _| {
+            assert_eq!(view.active_table_cell().unwrap().input.selection, selection);
+        });
+        session.undo();
+        assert_eq!(text(), "Item");
     }
 }
 
